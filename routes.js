@@ -101,7 +101,8 @@ export async function loadTools() {
   if (toolCache) return toolCache;
   const candidates = [
     process.env.CONNECTOR_SUITE_TOOLS,
-    '/Users/zer0y/.local/share/wps-connector/source/apps/shared/toolSchemas.js',
+    // 随插件打包的那份，装插件后就能用，不依赖本机有没有装旧版
+    new URL('./assets/shared/toolSchemas.js', import.meta.url).href,
   ].filter(Boolean);
   for (const spec of candidates) {
     try {

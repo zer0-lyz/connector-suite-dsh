@@ -13,7 +13,12 @@
     "setup.js",
     "setupTool.js",
     "statusTool.js",
+    "bindingStore.js",
+    "sessionStore.js",
+    "toolRunner.js",
+    "clipboard.js",
     "assets/office/manifest.xml",
+    "assets/shared/toolSchemas.js",
     "cordis.patch.yml",
     "README.md"
   ],
