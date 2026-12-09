@@ -251,6 +251,35 @@ await test('未知路径返回 404', async () => {
   assert.equal(res.data.error.code, 'NOT_FOUND');
 });
 
+console.log('面板视图');
+
+await test('未设置时默认连接器页签', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  const res = await call('GET', '/api/sessions/S1/pane-view', { token });
+  assert.equal(res.status, 200);
+  assert.equal(res.data.view, 'connector');
+});
+
+await test('写入并读回页签', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  await call('POST', '/api/sessions/S1/pane-view', { token, body: { view: 'agent' } });
+  const res = await call('GET', '/api/sessions/S1/pane-view', { token });
+  assert.equal(res.data.view, 'agent');
+});
+
+await test('中文别名归一成标准页签名', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  const res = await call('POST', '/api/sessions/S1/pane-view', { token, body: { view: '格式模板' } });
+  assert.equal(res.data.view, 'table-format');
+  const bad = await call('POST', '/api/sessions/S1/pane-view', { token, body: { view: '乱写的' } });
+  assert.equal(bad.data.view, 'connector');
+});
+
+await test('会话不存在时面板视图返回 404', async () => {
+  const res = await call('GET', '/api/sessions/NOPE/pane-view', { token });
+  assert.equal(res.status, 404);
+});
+
 console.log('');
 console.log(failures.length ? `失败 ${failures.length} 项：${failures.join('、')}` : `全部通过（${passed} 项）`);
 process.exit(failures.length ? 1 : 0);

@@ -128,6 +128,30 @@ function requireSession(sessionId) {
   return session;
 }
 
+// ── 面板视图：面板当前停在哪个页签，只存在内存里 ────────────────────────
+const paneViews = new Map();
+
+/** 把面板传来的页签名归一成四个合法值，其余一律回到"连接器"。 */
+function normalizePaneView(view) {
+  const requested = String(view || '').trim().toLowerCase();
+  if (requested === 'agent') return 'agent';
+  if (requested === 'sync' || requested === 'table-sync') return 'sync';
+  if (['table-format', 'table-format-template', '格式模板', '表格格式'].includes(requested)) return 'table-format';
+  return 'connector';
+}
+
+function getPaneView(sessionId) {
+  requireSession(sessionId);
+  return paneViews.get(sessionId) || { view: 'connector', updatedAt: '' };
+}
+
+function setPaneView(sessionId, view) {
+  requireSession(sessionId);
+  const state = { view: normalizePaneView(view), updatedAt: nowIso() };
+  paneViews.set(sessionId, state);
+  return state;
+}
+
 /**
  * 处理一个请求。
  * @param opts.admit  可选。DSH 环境下传入 ctx.connection.requestRejection，沿用 DSH 的安全检查。
@@ -276,6 +300,15 @@ async function dispatch(request, url, path, method) {
       const cleared = await removeBinding(store, session);
       return json(200, { ok: true, session: publicSession(store, session), binding: null, cleared });
     }
+  }
+
+  const paneView = /^\/api\/sessions\/([^/]+)\/pane-view$/.exec(path);
+  if (paneView && method === 'GET') {
+    return json(200, { ok: true, sessionId: paneView[1], ...getPaneView(paneView[1]) });
+  }
+  if (paneView && method === 'POST') {
+    const body = await readJson(request);
+    return json(200, { ok: true, sessionId: paneView[1], ...setPaneView(paneView[1], body.view) });
   }
 
   const scope = /^\/api\/sessions\/([^/]+)\/operation-scope$/.exec(path);
