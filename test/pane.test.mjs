@@ -104,12 +104,14 @@ const call = (path, { method = 'POST', body = {}, admit } = {}) => handlePaneFet
 
 console.log('路由清单');
 
-await test('面板接口清单固定为四条', () => {
+await test('面板接口清单固定为六条', () => {
   assert.deepEqual(PANE_ROUTES, [
     ['pane/status', ['GET']],
     ['pane/documents', ['POST']],
     ['pane/bind', ['POST']],
     ['pane/unbind', ['POST']],
+    ['pane/setup/check', ['GET']],
+    ['pane/setup/run', ['POST']],
   ]);
 });
 
@@ -282,6 +284,180 @@ await test('未知面板接口返回 404', async () => {
   assert.equal(res.status, 404);
   const body = await res.json();
   assert.equal(body.error.code, 'NOT_FOUND');
+});
+
+console.log('一键配置');
+// 配置读写用假实现顶替：真实现会写证书、Office 清单、WPS 注册，
+// 测试里不能碰本机真实位置。写入逻辑本身由 test/setup.test.mjs 在临时主目录里覆盖。
+
+const setupCall = (path, { method = 'POST', body = {}, setup } = {}) => handlePaneFetch(
+  new Request(`http://127.0.0.1${path}`, {
+    method,
+    headers: { 'content-type': 'application/json' },
+    body: method === 'GET' ? undefined : JSON.stringify(body),
+  }),
+  { state: {}, setup },
+);
+
+const fakeStatus = (over = {}) => ({
+  certificate: { state: 'ready', reason: null, ...(over.certificate || {}) },
+  office: over.office || [{ dir: '/x', installed: true }, { dir: '/y', installed: true }],
+  wps: { publishExists: true, authExists: true, registered: true, ...(over.wps || {}) },
+});
+
+await test('检查接口：三项都到位时 ready 为 true', async () => {
+  const res = await setupCall('/api/connector/pane/setup/check', {
+    method: 'GET', setup: { inspectSetup: async () => fakeStatus() },
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ready, true);
+  assert.equal(body.certificate.ok, true);
+  assert.equal(body.certificate.needsTrust, false);
+  assert.equal(body.office.ok, true);
+  assert.equal(body.wps.ok, true);
+});
+
+await test('检查接口：证书存在但系统不认时 needsTrust 为 true', async () => {
+  const res = await setupCall('/api/connector/pane/setup/check', {
+    method: 'GET',
+    setup: { inspectSetup: async () => fakeStatus({ certificate: { state: 'untrusted', reason: '系统尚未信任该证书' } }) },
+  });
+  const body = await res.json();
+  assert.equal(body.ready, false);
+  assert.equal(body.certificate.ok, false);
+  // untrusted 不等于证书坏了，面板要区分这两件事，给不同的说法
+  assert.equal(body.certificate.needsTrust, true);
+  assert.equal(body.certificate.reason, '系统尚未信任该证书');
+});
+
+await test('检查接口：Office 只装了一半时 ready 为 false 并报出比例', async () => {
+  const res = await setupCall('/api/connector/pane/setup/check', {
+    method: 'GET',
+    setup: { inspectSetup: async () => fakeStatus({ office: [{ dir: '/x', installed: true }, { dir: '/y', installed: false }] }) },
+  });
+  const body = await res.json();
+  assert.equal(body.ready, false);
+  assert.equal(body.office.installed, 1);
+  assert.equal(body.office.total, 2);
+  assert.equal(body.office.ok, false);
+});
+
+await test('检查接口：WPS 没注册时 ready 为 false', async () => {
+  const res = await setupCall('/api/connector/pane/setup/check', {
+    method: 'GET', setup: { inspectSetup: async () => fakeStatus({ wps: { registered: false } }) },
+  });
+  const body = await res.json();
+  assert.equal(body.ready, false);
+  assert.equal(body.wps.ok, false);
+});
+
+await test('检查接口只读：不调用执行函数', async () => {
+  let ran = false;
+  const res = await setupCall('/api/connector/pane/setup/check', {
+    method: 'GET',
+    setup: { inspectSetup: async () => fakeStatus(), runSetup: async () => { ran = true; return {}; } },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(ran, false, '检查接口不应该触发任何写入');
+});
+
+await test('执行接口：dryRun 透传，manual 原样返回', async () => {
+  let seen = null;
+  const res = await setupCall('/api/connector/pane/setup/run', {
+    body: { dryRun: true },
+    setup: {
+      loadManifestText: async () => '<OfficeApp><Id>ABC</Id></OfficeApp>',
+      inspectSetup: async () => fakeStatus(),
+      runSetup: async (opts) => {
+        seen = opts;
+        return { ok: true, dryRun: opts.dryRun, steps: [{ step: '证书', changed: false, note: '检查完成' }], manual: ['打开 Excel 点信任'] };
+      },
+    },
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(seen.dryRun, true, 'dryRun 要原样传给后端');
+  assert.equal(body.dryRun, true);
+  assert.deepEqual(body.manual, ['打开 Excel 点信任']);
+  // 执行完要带上最新状态，面板不用再单独查一次
+  assert.equal(body.summary.ready, true);
+});
+
+await test('执行接口：清单读不到时返回 500 且不执行', async () => {
+  let ran = false;
+  const res = await setupCall('/api/connector/pane/setup/run', {
+    body: {},
+    setup: {
+      loadManifestText: async () => null,
+      inspectSetup: async () => fakeStatus(),
+      runSetup: async () => { ran = true; return {}; },
+    },
+  });
+  assert.equal(res.status, 500);
+  const body = await res.json();
+  assert.equal(body.error.code, 'MANIFEST_MISSING');
+  assert.equal(ran, false, '没有清单就不该去写任何东西');
+});
+
+await test('执行接口：把配置地址原样传给后端', async () => {
+  let seen = null;
+  await handlePaneFetch(
+    new Request('http://127.0.0.1/api/connector/pane/setup/run', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
+    }),
+    {
+      state: {},
+      config: { officeBaseUrl: 'https://localhost:49999', wpsAddinUrl: 'http://127.0.0.1:3888' },
+      setup: {
+        loadManifestText: async () => '<Id>ABC</Id>',
+        inspectSetup: async () => fakeStatus(),
+        runSetup: async (opts) => { seen = opts; return { ok: true, steps: [], manual: [] }; },
+      },
+    },
+  );
+  assert.equal(seen.officeBaseUrl, 'https://localhost:49999');
+  assert.equal(seen.wpsAddinUrl, 'http://127.0.0.1:3888');
+  assert.equal(seen.dryRun, false);
+});
+
+await test('执行接口：写状态里的 lastSetupAt / lastSetupOk', async () => {
+  const state = {};
+  await handlePaneFetch(
+    new Request('http://127.0.0.1/api/connector/pane/setup/run', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
+    }),
+    {
+      state,
+      setup: {
+        loadManifestText: async () => '<Id>ABC</Id>',
+        inspectSetup: async () => fakeStatus(),
+        runSetup: async () => ({ ok: false, steps: [{ step: '证书', ok: false, note: '生成失败' }], manual: [] }),
+      },
+    },
+  );
+  assert.ok(state.lastSetupAt, '要记下执行时间');
+  assert.equal(state.lastSetupOk, false, '失败要如实记为 false');
+});
+
+await test('配置接口同样过 DSH 安全检查', async () => {
+  const res = await handlePaneFetch(
+    new Request('http://127.0.0.1/api/connector/pane/setup/run', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
+    }),
+    {
+      admit: () => 403,
+      state: {},
+      setup: {
+        loadManifestText: async () => '<Id>ABC</Id>',
+        inspectSetup: async () => fakeStatus(),
+        runSetup: async () => { throw new Error('不该被执行'); },
+      },
+    },
+  );
+  assert.equal(res.status, 403);
+  const body = await res.json();
+  assert.equal(body.error.code, 'FORBIDDEN');
 });
 
 console.log(`\n${failures.length ? '有失败' : '全部通过'}（${passed} 项）`);

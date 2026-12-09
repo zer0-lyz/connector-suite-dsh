@@ -65,6 +65,11 @@ window.__ModuleLoader__.load({
       pre: { whiteSpace: 'pre-wrap', fontSize: 11, lineHeight: 1.5, margin: 0, wordBreak: 'break-all' },
       toast: { position: 'fixed', top: 14, right: 14, zIndex: 99, padding: '6px 12px', borderRadius: 8, color: '#fff', fontSize: 12, boxShadow: '0 2px 8px rgba(0,0,0,.25)' },
       dot: { width: 8, height: 8, borderRadius: '50%', flexShrink: 0 },
+      stepRow: { display: 'flex', alignItems: 'flex-start', gap: 8, padding: '6px 0', borderBottom: '1px solid var(--dsw-alias-border-l1,#f0f0f0)' },
+      stepName: { width: 78, flexShrink: 0, fontSize: 12 },
+      stepNote: { flex: 1, minWidth: 0, fontSize: 12, color: 'var(--dsw-alias-label-secondary,#666)', wordBreak: 'break-word' },
+      manualList: { margin: '6px 0 0', paddingLeft: 18, fontSize: 12, color: 'var(--dsw-alias-label-secondary,#666)' },
+      okBox: { border: '1px solid var(--dsw-alias-state-success-primary,#2e7d32)', borderRadius: 8, padding: 10, marginBottom: 10 },
     };
 
     const HOST_LABEL = { et: 'WPS 表格', wpp: 'WPS 文字', excel: 'Excel', word: 'Word' };
@@ -103,6 +108,85 @@ window.__ModuleLoader__.load({
         h('path', { d: 'M9 4v16' }));
     }
 
+    // ---------- 一键配置 ----------
+    // 三项检查：证书、Office 加载项清单、WPS 加载项注册。
+    // 每一项的状态文案都是给人看的，不直接把后端的状态码甩出来。
+    const SETUP_ITEMS = [
+      { key: 'certificate', label: '本机证书', okText: '已就绪' },
+      { key: 'office', label: 'Office 加载项', okText: '已就位' },
+      { key: 'wps', label: 'WPS 加载项', okText: '已注册' },
+    ];
+
+    function setupItemText(key, item, setup) {
+      if (!item) return '尚未取得状态';
+      if (key === 'certificate') {
+        if (item.ok) return '已生成并被系统信任';
+        if (item.needsTrust) return '证书在，但系统还没信任（需要管理员权限）';
+        if (item.state === 'missing') return '还没有证书';
+        return item.reason || '证书不可用';
+      }
+      if (key === 'office') {
+        if (item.ok) return '清单已写入 Excel 和 Word';
+        return `写了 ${item.installed} / ${item.total} 个位置`;
+      }
+      if (item.ok) return '已在 WPS 里注册';
+      return '还没注册';
+    }
+
+    function SetupCard(props) {
+      const { setup, busy, onPreview, onRun, preview, running, runResult, error } = props;
+      const items = setup ? SETUP_ITEMS.map((def) => ({
+        ...def,
+        item: setup[def.key],
+        ok: Boolean(setup[def.key] && setup[def.key].ok),
+        text: setupItemText(def.key, setup[def.key], setup),
+      })) : [];
+
+      return h('div', { style: S.card },
+        h('div', { style: S.label }, '本机配置'),
+
+        !setup && h('div', { style: S.hint }, busy ? '正在检查…' : '尚未取得状态'),
+
+        items.map((it) => h('div', { key: it.key, style: { display: 'flex', alignItems: 'center', gap: 8, padding: '3px 0' } },
+          h('span', { style: { ...S.dot, background: it.ok ? 'var(--dsw-alias-state-success-primary,#2e7d32)' : 'var(--dsw-alias-state-error-primary,#c0392b)' } }),
+          h('span', { style: { width: 78, flexShrink: 0, fontSize: 12 } }, it.label),
+          h('span', { style: { ...S.hint, flex: 1, minWidth: 0 } }, it.text))),
+
+        error && h('div', { style: { ...S.hint, color: 'var(--dsw-alias-state-error-primary,#c0392b)', marginTop: 6 } }, error),
+
+        // 已全部到位：只留一个重新检查的入口，不摆按钮让人以为还有事要做。
+        setup && setup.ready && !runResult && h('div', { style: { marginTop: 8 } },
+          h('span', { style: S.badge }, '配置已就绪')),
+
+        setup && !setup.ready && !runResult && h('div', { style: { display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' } },
+          h('button', { style: S.btn, onClick: onPreview, disabled: busy || running }, running ? '处理中…' : '先看看要改什么'),
+          h('button', { style: S.btnPrimary, onClick: onRun, disabled: busy || running }, running ? '处理中…' : '一键配置')),
+
+        // 预览：只说不做，让用户先知道要动哪些文件。
+        preview && !runResult && h('div', { style: { marginTop: 8 } },
+          h('div', { style: S.label }, '预览（不会写入任何文件）'),
+          (preview.steps || []).map((s, i) => h('div', { key: 'p' + i, style: S.stepRow },
+            h('span', { style: S.stepName }, s.step),
+            h('span', { style: S.stepNote }, s.note || (s.changed ? '会改动' : '无需改动')))),
+          h('div', { style: { display: 'flex', gap: 8, marginTop: 8 } },
+            h('button', { style: S.btnPrimary, onClick: onRun, disabled: running }, running ? '配置中…' : '确认执行'))),
+
+        // 执行结果：分三段——做了什么、还剩什么要手工做、现在状态。
+        runResult && h('div', { style: { marginTop: 8 } },
+          h('div', { style: S.label }, '执行结果'),
+          (runResult.steps || []).map((s, i) => h('div', { key: 'r' + i, style: S.stepRow },
+            h('span', { style: { ...S.dot, marginTop: 5, background: s.ok === false ? 'var(--dsw-alias-state-error-primary,#c0392b)' : 'var(--dsw-alias-state-success-primary,#2e7d32)' } }),
+            h('span', { style: S.stepName }, s.step),
+            h('span', { style: S.stepNote }, s.note || (s.changed ? '已改动' : '无需改动')))),
+          (runResult.manual || []).length > 0 && h('div', { style: { marginTop: 8 } },
+            h('div', { style: S.label }, '还需要你手工做'),
+            h('ul', { style: S.manualList },
+              runResult.manual.map((m, i) => h('li', { key: 'm' + i, style: { marginBottom: 4 } }, m)))),
+          runResult.summary && runResult.summary.ready
+            ? h('div', { style: { marginTop: 8 } }, h('span', { style: S.badge }, '配置已就绪'))
+            : h('div', { style: { ...S.hint, marginTop: 8 } }, '配置还没全部到位，按上面的提示处理后再点刷新。')));
+    }
+
     // ---------- 面板 ----------
     function ConnectorPanel() {
       const [threadId, setThreadId] = useState(null);
@@ -112,6 +196,14 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('');
       const [toast, setToast] = useState(null);
       const toastTimer = useRef(null);
+
+      // 一键配置：状态、预览结果、执行结果三样分开存，
+      // 因为它们回答的是三个不同的问题（现在怎样 / 要改什么 / 改完怎样）。
+      const [setup, setSetup] = useState(null);
+      const [preview, setPreview] = useState(null);
+      const [runResult, setRunResult] = useState(null);
+      const [setupBusy, setSetupBusy] = useState(false);
+      const [setupError, setSetupError] = useState('');
 
       const toast2 = useCallback((msg, kind) => {
         setToast({ msg, kind });
@@ -137,6 +229,7 @@ window.__ModuleLoader__.load({
         const id = tid === undefined ? threadId : tid;
         setBusy(true);
         setError('');
+        setSetupError('');
         try {
           const st = await callPane('/pane/status');
           setStatus(st);
@@ -145,6 +238,13 @@ window.__ModuleLoader__.load({
             setDocuments(Array.isArray(list.documents) ? list.documents : []);
           } else {
             setDocuments([]);
+          }
+          // 配置检查和上面两项互不依赖，单独失败不该让文档列表也显示不出来。
+          try {
+            setSetup(await callPane('/pane/setup/check'));
+          } catch (err) {
+            setSetup(null);
+            setSetupError(String(err && err.message || err));
           }
         } catch (err) {
           setError(String(err && err.message || err));
@@ -184,6 +284,35 @@ window.__ModuleLoader__.load({
       const bound = documents.filter((d) => d.boundToThisThread);
       const bridges = (status && status.bridges) || [];
 
+      // 预览：后端 dryRun 只检查不写，拿到"将要做什么"给用户先看。
+      const previewSetup = async () => {
+        setSetupBusy(true);
+        setSetupError('');
+        try {
+          const result = await callPane('/pane/setup/run', { dryRun: true });
+          setPreview(result);
+        } catch (err) {
+          setSetupError('预览失败：' + String(err && err.message || err));
+        }
+        setSetupBusy(false);
+      };
+
+      // 真正执行。成功后用后端带回来的最新状态刷新，不让界面和实际不一致。
+      const runSetupNow = async () => {
+        setSetupBusy(true);
+        setSetupError('');
+        try {
+          const result = await callPane('/pane/setup/run', {});
+          setRunResult(result);
+          setPreview(null);
+          if (result.summary) setSetup(result.summary);
+          toast2(result.ok ? '配置已执行' : '配置有步骤没成功', result.ok ? 'ok' : 'danger');
+        } catch (err) {
+          setSetupError('配置失败：' + String(err && err.message || err));
+        }
+        setSetupBusy(false);
+      };
+
       return h('div', { style: S.root },
         toast && h('div', { style: { ...S.toast, background: toast.kind === 'danger' ? 'var(--dsw-alias-state-error-primary,#c0392b)' : 'var(--dsw-alias-state-success-primary,#2e7d32)' } }, toast.msg),
 
@@ -207,6 +336,11 @@ window.__ModuleLoader__.load({
             h('span', { style: { flex: 1 } }, b.label),
             h('span', { style: S.hint }, b.reachable ? '正常' : '没连上'))),
           status && status.fixedPortError && h('div', { style: { ...S.hint, marginTop: 6 } }, '固定端口异常：' + status.fixedPortError)),
+
+        h(SetupCard, {
+          setup, busy, running: setupBusy, preview, runResult, error: setupError,
+          onPreview: previewSetup, onRun: runSetupNow,
+        }),
 
         h('div', { style: S.card },
           h('div', { style: S.label }, '打开着的文档'),

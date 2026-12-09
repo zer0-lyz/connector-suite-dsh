@@ -7,6 +7,8 @@
 // 真正的读写仍然走原版后台（legacyBridge），所以原版面板、加载项、对话三边看到的是同一份绑定。
 import { listDocuments, bindDocument, unbindDocument } from './bindTools.js';
 import { BRIDGES, probeBridge } from './legacyBridge.js';
+import { inspectSetup, runSetup } from './setup.js';
+import { loadManifestText } from './setupTool.js';
 
 const json = (status, body) => new Response(JSON.stringify(body), {
   status,
@@ -24,7 +26,32 @@ export const PANE_ROUTES = [
   ['pane/documents', ['POST']],
   ['pane/bind', ['POST']],
   ['pane/unbind', ['POST']],
+  // 一键配置：检查只读、执行会写本机文件，所以分成两条。
+  ['pane/setup/check', ['GET']],
+  ['pane/setup/run', ['POST']],
 ];
+
+/** 把配置状态整理成面板直接能画的结构。 */
+function summarizeSetup(status) {
+  const cert = status.certificate || {};
+  const certState = cert.state || 'missing';
+  // 证书只要不是 ready 就算没到位；untrusted 的意思是证书在但系统不认，
+  // 面板要提示的是"还差一步信任"，不是"证书坏了"。
+  const officeInstalled = status.office.filter((x) => x.installed).length;
+  const officeTotal = status.office.length;
+  return {
+    ready: certState === 'ready' && officeInstalled === officeTotal && Boolean(status.wps.registered),
+    certificate: {
+      state: certState,
+      reason: cert.reason || null,
+      ok: certState === 'ready',
+      // untrusted 单独标出来，面板好给"需要管理员权限"的说法
+      needsTrust: certState === 'untrusted',
+    },
+    office: { installed: officeInstalled, total: officeTotal, ok: officeInstalled === officeTotal },
+    wps: { registered: Boolean(status.wps.registered), ok: Boolean(status.wps.registered) },
+  };
+}
 
 async function readJson(request) {
   try { return await request.json(); } catch { return {}; }
@@ -63,8 +90,10 @@ function requireThreadId(body) {
  * @param request 标准 Request
  * @param opts.admit  DSH 的安全检查（ctx.connection.requestRejection）
  * @param opts.state  插件运行状态，用来回报固定端口等信息
+ * @param opts.config 插件配置：officeBaseUrl / wpsAddinUrl
+ * @param opts.setup  覆盖配置读写实现（测试用）：{ inspectSetup, runSetup, loadManifestText }
  */
-export async function handlePaneFetch(request, { admit, state = {} } = {}) {
+export async function handlePaneFetch(request, { admit, state = {}, config = {}, setup = null } = {}) {
   const url = new URL(request.url || '/', 'http://127.0.0.1');
   const path = url.pathname.replace(/^\/api\/connector/, '');
   const method = (request.method || 'GET').toUpperCase();
@@ -81,6 +110,11 @@ export async function handlePaneFetch(request, { admit, state = {} } = {}) {
   }
 
   try {
+    // 配置读写默认走真实实现；测试时传 setup 进来顶替，避免真的写本机文件。
+    const inspect = setup?.inspectSetup || inspectSetup;
+    const run = setup?.runSetup || runSetup;
+    const loadManifest = setup?.loadManifestText || loadManifestText;
+
     if (path === '/pane/status' && method === 'GET') {
       const bridges = await Promise.all(BRIDGES.map(async (bridge) => ({
         id: bridge.id,
@@ -123,6 +157,32 @@ export async function handlePaneFetch(request, { admit, state = {} } = {}) {
     if (path === '/pane/unbind' && method === 'POST') {
       const threadId = requireThreadId(await readJson(request));
       return json(200, await unbindDocument({ threadId }));
+    }
+
+    // 只读：当前配置到位情况。面板每次刷新都会调，所以不做任何写入。
+    if (path === '/pane/setup/check' && method === 'GET') {
+      const status = await inspect({ wpsAddinUrl: config.wpsAddinUrl });
+      return json(200, { ok: true, ...summarizeSetup(status) });
+    }
+
+    // 执行一键配置。dryRun 只预览不写，面板先跑一次预览给用户看再确认。
+    if (path === '/pane/setup/run' && method === 'POST') {
+      const body = await readJson(request);
+      const manifestText = await loadManifest();
+      if (!manifestText) {
+        return fail(500, 'MANIFEST_MISSING', '插件目录里找不到 assets/office/manifest.xml，无法写入 Office 加载项清单');
+      }
+      const result = await run({
+        officeBaseUrl: config.officeBaseUrl,
+        wpsAddinUrl: config.wpsAddinUrl,
+        manifestText,
+        dryRun: body?.dryRun === true,
+      });
+      state.lastSetupAt = new Date().toISOString();
+      state.lastSetupOk = result.ok;
+      // manual 里是需要用户自己做的动作（点信任、退出重开 WPS、证书要管理员权限），
+      // 原样交给面板去显示。
+      return json(200, { ...result, summary: summarizeSetup(await inspect({ wpsAddinUrl: config.wpsAddinUrl })) });
     }
 
     return fail(404, 'NOT_FOUND', `面板接口不存在：${method} ${path}`);

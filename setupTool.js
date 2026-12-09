@@ -7,8 +7,8 @@ import { runSetup, inspectSetup } from './setup.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-/** 读取随插件分发的 Office 加载项清单。 */
-async function loadManifestText() {
+/** 读取随插件分发的 Office 加载项清单。面板接口和对话工具共用。 */
+export async function loadManifestText() {
   try {
     return await readFile(join(here, 'assets', 'office', 'manifest.xml'), 'utf8');
   } catch {

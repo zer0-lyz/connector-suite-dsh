@@ -79,7 +79,11 @@ export function apply(ctx, config = {}) {
             try {
               // 面板接口自己处理，不走加载项那套标识检查。
               return isPane
-                ? await handlePaneFetch(request, { admit, state })
+                ? await handlePaneFetch(request, {
+                  admit,
+                  state,
+                  config: { officeBaseUrl: config.officeBaseUrl, wpsAddinUrl: config.wpsAddinUrl },
+                })
                 : await handleConnectorFetch(request, { admit, origin });
             } catch (error) {
               ctx.logger?.error?.(`connector-suite: ${error?.message || error}`);
