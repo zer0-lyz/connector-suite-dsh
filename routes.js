@@ -12,7 +12,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   createStore, nowIso, queryBool, normalizeHost, documentKeyFor, publicSession,
   registerSession, heartbeatSession, takeNextCommand, completeCommand,
-  listSessions, commandDebugSummary, pruneOfflineSessions,
+  listSessions, commandDebugSummary, pruneOfflineSessions, reconcileSessions,
 } from './sessionStore.js';
 import {
   loadBindings, persistBindings, persistAgentProviderState, removeBinding,
@@ -367,6 +367,14 @@ async function dispatch(request, url, path, method) {
     // token 跟着注册结果一起给：taskpane 注册完才拿得到会话号，只回 session 的话它没有标识可带。
     return json(200, { ok: true, token: processToken, session: publicSession(store, session) });
   }
+  // 加载项上报"我还开着哪些文档"。之前只有活跃文档会被注册、关掉的文档也不会注销，
+  // 所以面板列出的文件和 WPS 里实际开着的不一致。这条接口按上报的清单对齐。
+  if (path === '/api/sessions/reconcile' && method === 'POST') {
+    const body = await readJson(request);
+    const result = reconcileSessions(store, body);
+    for (const session of result.sessions) paneViews.delete(session.sessionId);
+    return json(200, { ok: true, ...result, count: result.sessions.length });
+  }
 
   // ── 会话级接口（带会话号）──
   const binding = /^\/api\/sessions\/([^/]+)\/binding$/.exec(path);
@@ -634,7 +642,7 @@ export async function runTool(toolName, input = {}) {
  * 两条监听共用的请求处理：把 node 的 req/res 包成 WHATWG Request 交给同一套逻辑，
  * 再把 Response 写回去。http 和 https 只有"怎么建 server"不同，路由、静态、标识检查完全一样。
  */
-function createRequestListener(host, port) {
+function createRequestListener(host, port, paneHandler = null) {
   return async (req, res) => {
     try {
       const url = new URL(req.url || '/', `http://${host}:${port}`);
@@ -646,7 +654,13 @@ function createRequestListener(host, port) {
       }
       const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
       const request = new Request(url, { method: req.method, headers, body: hasBody ? req : undefined, duplex: 'half' });
-      const response = await handleConnectorFetch(request, { origin: null });
+      // 面板接口和加载项接口走两套逻辑：面板不要访问标识，加载项要。
+      // 面板路径在 DSH 端口上叫 /api/connector/pane/…，固定端口上沿用同一个名字，
+      // 这样面板换端口时只要换前缀，不用改路径。
+      const isPane = paneHandler && url.pathname.startsWith(`${ROUTE_PREFIX}/pane/`);
+      const response = isPane
+        ? await paneHandler(request)
+        : await handleConnectorFetch(request, { origin: null });
       res.writeHead(response.status, Object.fromEntries(response.headers));
       res.end(Buffer.from(await response.arrayBuffer()));
     } catch (error) {
@@ -659,10 +673,11 @@ function createRequestListener(host, port) {
 /**
  * 在固定端口上开监听，把请求交给同一套处理逻辑。
  * 加载项永远访问这个固定端口，不需要知道 DSH 这次用的是哪个端口。
+ * @param paneHandler 可选。面板接口的处理函数，传了才响应 /api/connector/pane/…
  * @returns 关闭函数
  */
-export async function listenFixedPort(port, host = '127.0.0.1') {
-  const server = createServer(createRequestListener(host, port));
+export async function listenFixedPort(port, host = '127.0.0.1', paneHandler = null) {
+  const server = createServer(createRequestListener(host, port, paneHandler));
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
   return () => new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections?.(); });
 }
@@ -673,9 +688,9 @@ export async function listenFixedPort(port, host = '127.0.0.1') {
  * 证书读不到就抛出去，由调用方决定降级——Office 侧不能用了但 WPS 侧照常。
  * @returns 关闭函数
  */
-export async function listenFixedPortHttps(port, { host = '127.0.0.1', certPath, keyPath } = {}) {
+export async function listenFixedPortHttps(port, { host = '127.0.0.1', certPath, keyPath, paneHandler = null } = {}) {
   const [cert, key] = [readFileSync(certPath), readFileSync(keyPath)];
-  const server = createHttpsServer({ cert, key }, createRequestListener(host, port));
+  const server = createHttpsServer({ cert, key }, createRequestListener(host, port, paneHandler));
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
   return () => new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections?.(); });
 }

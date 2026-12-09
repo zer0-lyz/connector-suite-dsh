@@ -37,7 +37,13 @@ const WPS_CONNECTOR_WPP_HEARTBEAT_INTERVAL_MS = 10000;
 const WPS_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS = 5000;
 const WPS_CONNECTOR_AUTOSTART_DELAY_MS = 3000;
 const WPS_CONNECTOR_IDENTITY_REFRESH_INTERVAL_MS = 15000;
+// 报"还开着哪些文档"的间隔。文档开关都要靠它才能在面板上反映出来。
+const WPS_CONNECTOR_RECONCILE_INTERVAL_MS = 3000;
+const WPS_CONNECTOR_WPP_RECONCILE_INTERVAL_MS = 6000;
 let wpsConnectorBridgeUrl = resolveWpsConnectorBridgeUrl();
+// 本进程的身份。服务端按它判断"哪些会话是这个加载项报的"，
+// 文档关掉以后才能只清掉自己报的那几条，不误伤另一个进程（比如 Office 加载项）的会话。
+const WPS_CONNECTOR_CLIENT_ID = `wps-client-${wpsConnectorUuid()}`;
 let wpsConnectorSessionId = "";
 let wpsConnectorCurrentDocumentKey = "";
 let wpsConnectorStarted = false;
@@ -51,6 +57,8 @@ let wpsConnectorStartPromise = null;
 let wpsConnectorAutoStartTimer = null;
 let wpsConnectorAutoStartScheduled = false;
 let wpsConnectorLastIdentityRefreshAt = 0;
+let wpsConnectorReconcileTimer = null;
+let wpsConnectorReconcileInFlight = false;
 const wpsConnectorCommentIdMap = {};
 const wpsConnectorRangeIdMap = {};
 const wpsConnectorFallbackDocumentKeys = {};
@@ -132,6 +140,58 @@ function wpsConnectorColumnName(index) {
 }
 function wpsConnectorA1(row, column) {
   return `${wpsConnectorColumnName(column)}${row}`;
+}
+
+// ── 矩阵与区域尺寸 ──────────────────────────────────────────────────────
+// WPS 对 range.Value2 = 矩阵 的处理是"按区域尺寸截断或铺满"，不是"按矩阵写入"：
+//   · 区域比矩阵小 → 多出来的单元格被静默丢掉，还返回成功；
+//   · 区域比矩阵大 → 同一个值铺满整个区域。
+// 两种都不是调用方想要的结果，所以写入前先把区域对齐到矩阵尺寸。
+function wpsConnectorMatrixSize(matrix) {
+  const normalized = wpsConnectorNormalizeValues(matrix === undefined || matrix === null ? [[null]] : matrix);
+  let columnCount = 0;
+  for (const row of normalized) {
+    columnCount = Math.max(columnCount, Array.isArray(row) ? row.length : 1);
+  }
+  return { normalized, rowCount: Math.max(1, normalized.length), columnCount: Math.max(1, columnCount) };
+}
+function wpsConnectorRangeSize(range) {
+  const rows = Number(wpsConnectorMember(wpsConnectorMember(range, "Rows"), "Count"));
+  const columns = Number(wpsConnectorMember(wpsConnectorMember(range, "Columns"), "Count"));
+  return {
+    rowCount: Number.isFinite(rows) && rows > 0 ? rows : 1,
+    columnCount: Number.isFinite(columns) && columns > 0 ? columns : 1,
+  };
+}
+function wpsConnectorRangeAnchor(range) {
+  const row = Number(wpsConnectorMember(range, "Row"));
+  const column = Number(wpsConnectorMember(range, "Column"));
+  return {
+    row: Number.isFinite(row) && row > 0 ? row : 1,
+    column: Number.isFinite(column) && column > 0 ? column : 1,
+  };
+}
+/**
+ * 返回一个尺寸与矩阵完全一致的区域。
+ * 尺寸本来就一致时原样返回；不一致时按左上角锚点重新取区域，
+ * 并把实际写入地址一起带出去，调用方能在返回值里看到写到了哪里。
+ */
+function wpsConnectorRangeForMatrix(sheet, range, matrix, field) {
+  const want = wpsConnectorMatrixSize(matrix);
+  const have = wpsConnectorRangeSize(range);
+  if (have.rowCount === want.rowCount && have.columnCount === want.columnCount) {
+    return { range, address: "", resized: false };
+  }
+  const anchor = wpsConnectorRangeAnchor(range);
+  const address = `${wpsConnectorA1(anchor.row, anchor.column)}:${wpsConnectorA1(anchor.row + want.rowCount - 1, anchor.column + want.columnCount - 1)}`;
+  let resized = null;
+  try { resized = sheet.Range(address); } catch {}
+  if (!resized) {
+    wpsConnectorFail("ET_RANGE_RESIZE_FAILED", `${field} 的尺寸 ${want.rowCount}×${want.columnCount} 与地址区域 ${have.rowCount}×${have.columnCount} 不一致，且无法按 ${address} 重新取区域。`, {
+      field, address, requestedAddress: wpsConnectorMember(range, "Address") || "", rowCount: want.rowCount, columnCount: want.columnCount,
+    });
+  }
+  return { range: resized, address, resized: true };
 }
 const WPS_CONNECTOR_ET_CHART_TYPE_CONSTANTS = {
   column: 51,
@@ -678,6 +738,15 @@ function wpsConnectorDetectHost(app) {
   try { if (app.ActiveDocument || app.Documents) return "wpp"; } catch {}
   return "wps";
 }
+/** 取出某个文字文档的身份信息。document 是宿主里的 Document 对象。 */
+function wpsConnectorWppDocumentIdentityOf(document) {
+  return {
+    name: String(wpsConnectorCall(document?.Name) || wpsConnectorCall(document?.FullName) || ""),
+    fullPath: String(wpsConnectorCall(document?.FullName) || ""),
+    windowTitle: String(wpsConnectorCall(document?.Name) || ""),
+    runtimeKey: wpsConnectorRuntimeDocumentKey("wpp", document),
+  };
+}
 function wpsConnectorDocumentIdentity(app, host) {
   try {
     if (host === "et") {
@@ -691,12 +760,7 @@ function wpsConnectorDocumentIdentity(app, host) {
         const count = Number(wpsConnectorMember(documents, "Count") || 0);
         if (count === 1) document = wpsConnectorMember(documents, "Item", 1) || documents?.Item?.(1);
       }
-      return {
-        name: String(wpsConnectorCall(document?.Name) || wpsConnectorCall(document?.FullName) || ""),
-        fullPath: String(wpsConnectorCall(document?.FullName) || ""),
-        windowTitle: String(wpsConnectorCall(document?.Name) || ""),
-        runtimeKey: wpsConnectorRuntimeDocumentKey(host, document),
-      };
+      return wpsConnectorWppDocumentIdentityOf(document);
     }
   } catch (error) {
     return { name: "", error: error.message };
@@ -844,6 +908,7 @@ async function wpsConnectorRegister(options = {}) {
       documentKey,
       activeContext,
       capabilities,
+      clientId: WPS_CONNECTOR_CLIENT_ID,
       clientVersion: WPS_CONNECTOR_CLIENT_VERSION,
       clientBuild: WPS_CONNECTOR_CLIENT_BUILD,
     }),
@@ -859,37 +924,7 @@ async function wpsConnectorRegister(options = {}) {
   };
   if (typeof window !== "undefined") window.wpsConnectorSessionInfo = wpsConnectorSessionInfo;
   wpsConnectorLastIdentityRefreshAt = Date.now();
-  if (host === "et" && !background) await wpsConnectorRegisterOpenEtWorkbooks(app, sessionId, capabilities);
   return json.session;
-}
-async function wpsConnectorRegisterOpenEtWorkbooks(app, currentSessionId, capabilities) {
-  const workbooks = app?.Workbooks;
-  const count = Number(wpsConnectorMember(workbooks, "Count") || 0);
-  for (let index = 1; index <= count; index += 1) {
-    let workbook;
-    try { workbook = wpsConnectorMember(workbooks, "Item", index) || workbooks.Item(index); } catch { continue; }
-    if (!workbook) continue;
-    let sheet = null;
-    try { sheet = workbook.ActiveSheet || wpsConnectorMember(workbook.Worksheets, "Item", 1); } catch {}
-    const documentIdentity = wpsConnectorEtWorkbookIdentity(workbook, sheet);
-    const documentKey = wpsConnectorDocumentKey("et", documentIdentity);
-    const sessionId = `wps-et-${wpsConnectorHash(documentKey)}`;
-    if (sessionId === currentSessionId) continue;
-    await wpsConnectorRequest("/api/sessions/register", {
-      method: "POST",
-      body: JSON.stringify({
-        sessionId,
-        host: "et",
-        documentName: documentIdentity.name,
-        documentIdentity,
-        documentKey,
-        activeContext: null,
-        capabilities,
-        clientVersion: WPS_CONNECTOR_CLIENT_VERSION,
-        clientBuild: WPS_CONNECTOR_CLIENT_BUILD,
-      }),
-    }).catch(() => null);
-  }
 }
 async function wpsConnectorEnsureSession() {
   const { documentKey, sessionId } = wpsConnectorScope();
@@ -897,6 +932,106 @@ async function wpsConnectorEnsureSession() {
     return wpsConnectorRegister();
   }
   return wpsConnectorSessionInfo;
+}
+
+/**
+ * 本进程现在开着哪些文档。
+ *
+ * 面板要列的是"你开着哪些文件"，不是"你正在看哪个文件"。所以这里枚举宿主里
+ * 全部打开的文档（表格是 Workbooks，文字是 Documents），每个都算出会话号，
+ * 一起报给服务端；文档关掉以后自然就不在清单里，服务端据此把旧会话清掉。
+ */
+function wpsConnectorOpenDocuments(host) {
+  const documents = [];
+  const app = wpsConnectorApp();
+  try {
+    if (host === "et") {
+      const workbooks = app?.Workbooks;
+      const count = Number(wpsConnectorMember(workbooks, "Count") || 0);
+      for (let index = 1; index <= count; index += 1) {
+        let workbook;
+        try { workbook = wpsConnectorMember(workbooks, "Item", index) || workbooks.Item(index); } catch { continue; }
+        if (!workbook) continue;
+        let sheet = null;
+        try { sheet = workbook.ActiveSheet || wpsConnectorMember(workbook.Worksheets, "Item", 1); } catch {}
+        const identity = wpsConnectorEtWorkbookIdentity(workbook, sheet);
+        const documentKey = wpsConnectorDocumentKey("et", identity);
+        documents.push({
+          sessionId: `wps-et-${wpsConnectorHash(documentKey)}`,
+          documentName: identity.name,
+          documentKey,
+          documentIdentity: identity,
+        });
+      }
+    } else if (host === "wpp") {
+      const collection = app?.Documents;
+      const count = Number(wpsConnectorMember(collection, "Count") || 0);
+      for (let index = 1; index <= count; index += 1) {
+        let document;
+        try { document = wpsConnectorMember(collection, "Item", index) || collection.Item(index); } catch { continue; }
+        if (!document) continue;
+        const identity = wpsConnectorWppDocumentIdentityOf(document);
+        const documentKey = wpsConnectorDocumentKey("wpp", identity);
+        documents.push({
+          sessionId: `wps-wpp-${wpsConnectorHash(documentKey)}`,
+          documentName: identity.name,
+          documentKey,
+          documentIdentity: identity,
+        });
+      }
+    }
+  } catch (error) {
+    console.error(error);
+  }
+  return documents;
+}
+
+/** 把"还开着哪些文档"报给服务端，换回每个文档对上的会话号。 */
+async function wpsConnectorReconcile() {
+  const host = wpsConnectorSessionInfo?.host || (wpsConnectorSessionId.match(/^wps-([^-]+)/)?.[1] || "");
+  if (host !== "et" && host !== "wpp") return null;
+  const documents = wpsConnectorOpenDocuments(host);
+  if (!documents.length) return null;
+  let json;
+  try {
+    json = await wpsConnectorRequest("/api/sessions/reconcile", {
+      method: "POST",
+      body: JSON.stringify({
+        clientId: WPS_CONNECTOR_CLIENT_ID,
+        host,
+        documents,
+        clientVersion: WPS_CONNECTOR_CLIENT_VERSION,
+        clientBuild: WPS_CONNECTOR_CLIENT_BUILD,
+      }),
+    });
+  } catch (error) {
+    // 老服务端没有这条接口。不影响读写，只是文档列表会继续按旧逻辑走。
+    if (error?.code !== "ROUTE_NOT_FOUND" && error?.httpStatus !== 404) throw error;
+    return null;
+  }
+  // 用户切了标签页以后，"当前活跃文档"会变。活跃文档决定命令发到哪个会话，
+  // 所以这里按服务端返回的清单重新认一次活跃文档的会话号。
+  const active = wpsConnectorScope();
+  const matched = (json.sessions || []).find((session) => session.documentKey === active.documentKey);
+  if (matched) {
+    wpsConnectorSessionId = matched.sessionId;
+    wpsConnectorCurrentDocumentKey = active.documentKey;
+    wpsConnectorSessionInfo = {
+      ...(wpsConnectorSessionInfo || {}),
+      status: "已注册",
+      sessionId: matched.sessionId,
+      host: matched.host || active.host,
+      documentName: matched.documentName || active.documentIdentity.name,
+      documentKey: matched.documentKey || active.documentKey,
+      clientVersion: WPS_CONNECTOR_CLIENT_VERSION,
+      clientBuild: WPS_CONNECTOR_CLIENT_BUILD,
+    };
+    if (typeof window !== "undefined") {
+      window.wpsConnectorSessionInfo = wpsConnectorSessionInfo;
+      window.dispatchEvent?.(new CustomEvent("wpsConnectorStateChanged"));
+    }
+  }
+  return json;
 }
 function wpsConnectorTargetPath(target = {}) {
   const identity = target.documentIdentity || {};
@@ -1765,12 +1900,21 @@ async function wpsConnectorEtReadRange(input = {}) {
   return result;
 }
 function wpsConnectorEtWriteRange(input = {}) {
-  const { sheet, range, address } = wpsConnectorRange(input);
-  let values = input.values !== undefined ? wpsConnectorRequireMatrix(input.values, "values") : null;
+  const { sheet, range: requestedRange, address: requestedAddress } = wpsConnectorRange(input);
+  const values = input.values !== undefined ? wpsConnectorRequireMatrix(input.values, "values") : null;
+  const explicitFormulas = input.formulas !== undefined ? wpsConnectorRequireMatrix(input.formulas, "formulas") : null;
+  // 尺寸以"真正会被写入的那个矩阵"为准：values 在就按 values，否则按显式 formulas。
+  const sizingMatrix = values || explicitFormulas;
+  // 地址是 A1 单格、矩阵是 13×8 时，WPS 只写左上角一格并返回成功。
+  // 这里先把区域对齐到矩阵尺寸，写到哪片区域一并回给调用方。
+  const fitted = sizingMatrix
+    ? wpsConnectorRangeForMatrix(sheet, requestedRange, sizingMatrix, values ? "values" : "formulas")
+    : { range: requestedRange, address: "", resized: false };
+  const range = fitted.range;
+  const address = fitted.address || requestedAddress;
   let formulasApplied = false;
   let numberFormatsApplied = false;
-  if (values) range.Value2 = values;
-  const explicitFormulas = input.formulas !== undefined ? wpsConnectorRequireMatrix(input.formulas, "formulas") : null;
+  if (values) range.Value2 = wpsConnectorNormalizeValues(values);
   const formulas = explicitFormulas || (input.treatLeadingEqualsAsFormula !== false && values ? wpsConnectorLeadingEqualsToFormulas(values) : null);
   if (formulas) formulasApplied = wpsConnectorApplyFormulaMatrix(sheet, range, formulas);
   if (Array.isArray(input.formulaRanges)) {
@@ -1781,9 +1925,24 @@ function wpsConnectorEtWriteRange(input = {}) {
     }
     formulasApplied = true;
   }
-  if (input.numberFormats) numberFormatsApplied = wpsConnectorSetMatrixProperty(range, "NumberFormatLocal", wpsConnectorRequireMatrix(input.numberFormats, "numberFormats"));
+  if (input.numberFormats) {
+    // numberFormats 与 values 同尺寸才对得上，尺寸不同也按矩阵重新取区域，
+    // 否则 WPS 会把同一个格式铺满整个区域（或者丢掉多出来的行）。
+    const formatFitted = wpsConnectorRangeForMatrix(sheet, range, wpsConnectorRequireMatrix(input.numberFormats, "numberFormats"), "numberFormats");
+    numberFormatsApplied = wpsConnectorSetMatrixProperty(formatFitted.range, "NumberFormatLocal", wpsConnectorRequireMatrix(input.numberFormats, "numberFormats"));
+  }
   const shape = wpsConnectorRangeShape(range, values || formulas || [[null]]);
-  return { host: "et", sheetName: String(wpsConnectorCall(sheet.Name) || input.sheetName || ""), address, rowCount: shape.rowCount, columnCount: shape.columnCount, formulasApplied, numberFormatsApplied };
+  return {
+    host: "et",
+    sheetName: String(wpsConnectorCall(sheet.Name) || input.sheetName || ""),
+    address,
+    requestedAddress,
+    addressResized: fitted.resized,
+    rowCount: shape.rowCount,
+    columnCount: shape.columnCount,
+    formulasApplied,
+    numberFormatsApplied,
+  };
 }
 function wpsConnectorColorValue(value) {
   const text = String(value || "").replace("#", "");
@@ -5431,6 +5590,23 @@ function wpsConnectorCurrentHeartbeatDelay() {
   const host = wpsConnectorSessionInfo?.host || (wpsConnectorSessionId.match(/^wps-([^-]+)/)?.[1] || "");
   return host === "wpp" ? WPS_CONNECTOR_WPP_HEARTBEAT_INTERVAL_MS : WPS_CONNECTOR_HEARTBEAT_INTERVAL_MS;
 }
+function wpsConnectorCurrentReconcileDelay() {
+  const host = wpsConnectorSessionInfo?.host || (wpsConnectorSessionId.match(/^wps-([^-]+)/)?.[1] || "");
+  // 文字枚举 Documents 比表格枚举 Workbooks 重，间隔放长一点。
+  return host === "wpp" ? WPS_CONNECTOR_WPP_RECONCILE_INTERVAL_MS : WPS_CONNECTOR_RECONCILE_INTERVAL_MS;
+}
+function wpsConnectorScheduleReconcile(delay) {
+  if (wpsConnectorReconcileTimer) clearTimeout(wpsConnectorReconcileTimer);
+  wpsConnectorReconcileTimer = setTimeout(async () => {
+    if (wpsConnectorReconcileInFlight) return wpsConnectorScheduleReconcile(wpsConnectorCurrentReconcileDelay());
+    wpsConnectorReconcileInFlight = true;
+    try { await wpsConnectorReconcile(); } catch (error) { console.error(error); }
+    finally {
+      wpsConnectorReconcileInFlight = false;
+      if (wpsConnectorStarted) wpsConnectorScheduleReconcile(wpsConnectorCurrentReconcileDelay());
+    }
+  }, Math.max(1000, Number(delay) || wpsConnectorCurrentReconcileDelay()));
+}
 function wpsConnectorScheduleHeartbeat(delay) {
   if (wpsConnectorHeartbeatTimer) clearTimeout(wpsConnectorHeartbeatTimer);
   wpsConnectorHeartbeatTimer = setTimeout(async () => {
@@ -5456,9 +5632,13 @@ async function wpsConnectorStart(options = {}) {
   if (wpsConnectorStartPromise) return wpsConnectorStartPromise;
   wpsConnectorStartPromise = (async () => {
     await wpsConnectorRegister({ background: options.background !== false });
+    // 注册完立刻报一次"开着哪些文档"，面板第一次刷新就能看到全部文件，
+    // 不用等第一次心跳（文字的心跳间隔是 10 秒）。
+    try { await wpsConnectorReconcile(); } catch (error) { console.error(error); }
     wpsConnectorStarted = true;
     wpsConnectorSchedulePoll(250);
     wpsConnectorScheduleHeartbeat(wpsConnectorCurrentHeartbeatDelay());
+    wpsConnectorScheduleReconcile(wpsConnectorCurrentReconcileDelay());
   })();
   try {
     return await wpsConnectorStartPromise;

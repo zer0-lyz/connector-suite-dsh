@@ -326,6 +326,106 @@ await test('接口：/api/tools/office/{名} 转发到会话，未知名 404 TOO
   assert.equal(unknown.data.error.code, 'TOOL_NOT_FOUND');
 });
 
+// ── 5. 文档清单对齐（面板列表与实际打开的文件一致）─────────────────────
+await test('reconcile：同一个客户端关掉文档后旧会话被清掉', async () => {
+  reset();
+  const token = await handshakeToken();
+  // 打开着 255、256 和一张表
+  const first = await call('POST', '/api/sessions/reconcile', {
+    token,
+    body: {
+      clientId: 'wps-client-a',
+      host: 'wpp',
+      documents: [
+        { sessionId: 'wps-wpp-255', documentName: '文字文稿(255).docx', documentKey: '/tmp/255.docx' },
+        { sessionId: 'wps-wpp-256', documentName: '文字文稿(256).docx', documentKey: '/tmp/256.docx' },
+      ],
+    },
+  });
+  assert.equal(first.status, 200);
+  assert.equal(first.data.count, 2);
+  assert.deepEqual(first.data.removed, []);
+
+  // 256 关掉了，再报一次：只剩 255，256 的会话要被删掉
+  const second = await call('POST', '/api/sessions/reconcile', {
+    token,
+    body: {
+      clientId: 'wps-client-a',
+      host: 'wpp',
+      documents: [{ sessionId: 'wps-wpp-255', documentName: '文字文稿(255).docx', documentKey: '/tmp/255.docx' }],
+    },
+  });
+  assert.equal(second.data.count, 1);
+  assert.deepEqual(second.data.removed, ['wps-wpp-256']);
+
+  const listed = await call('GET', '/api/sessions', { token });
+  const ids = listed.data.sessions.map((s) => s.sessionId);
+  assert.ok(ids.includes('wps-wpp-255'), '还开着的文档必须在列表里');
+  assert.ok(!ids.includes('wps-wpp-256'), '关掉的文档不能继续显示在线');
+});
+
+await test('reconcile：另一个客户端的会话不受影响', async () => {
+  reset();
+  const token = await handshakeToken();
+  await call('POST', '/api/sessions/reconcile', {
+    token,
+    body: {
+      clientId: 'wps-client-a',
+      host: 'et',
+      documents: [{ sessionId: 'wps-et-a1', documentName: 'A.xlsx', documentKey: '/tmp/a.xlsx' }],
+    },
+  });
+  await call('POST', '/api/sessions/reconcile', {
+    token,
+    body: {
+      clientId: 'wps-client-b',
+      host: 'et',
+      documents: [{ sessionId: 'wps-et-b1', documentName: 'B.xlsx', documentKey: '/tmp/b.xlsx' }],
+    },
+  });
+  // A 只剩别的文档了，B 的会话不能被连带清掉
+  const result = await call('POST', '/api/sessions/reconcile', {
+    token,
+    body: {
+      clientId: 'wps-client-a',
+      host: 'et',
+      documents: [{ sessionId: 'wps-et-a2', documentName: 'A2.xlsx', documentKey: '/tmp/a2.xlsx' }],
+    },
+  });
+  assert.deepEqual(result.data.removed, ['wps-et-a1']);
+  const ids = (await call('GET', '/api/sessions', { token })).data.sessions.map((s) => s.sessionId);
+  assert.ok(ids.includes('wps-et-b1'), '别的加载项进程报的会话必须留着');
+});
+
+await test('reconcile：文档另存成新文件后旧会话消失、新会话按未绑定出现', async () => {
+  reset();
+  const token = await handshakeToken();
+  // 先按旧路径注册并绑到对话 T-1
+  const old = (await register(token, { documentKey: '/tmp/235.xlsx', documentName: '工作簿(235).xlsx' })).data.session;
+  const bound = await call('POST', `/api/sessions/${old.sessionId}/binding`, {
+    token,
+    body: { binding: { threadId: 'T-1', threadTitle: '评估对话' } },
+  });
+  assert.equal(bound.status, 200);
+
+  // 另存成新路径：这是另一个文件，绑定不该自动继承（否则会误绑到别的文件上），
+  // 但旧会话必须从列表里消失，不能继续显示成"已绑定"。
+  const result = await call('POST', '/api/sessions/reconcile', {
+    token,
+    body: {
+      clientId: 'wps-client-a',
+      host: 'et',
+      documents: [{ sessionId: 'wps-et-new', documentName: '工作簿(236).xlsx', documentKey: '/tmp/236.xlsx' }],
+    },
+  });
+  assert.equal(result.data.count, 1);
+  assert.equal(result.data.sessions[0].documentName, '工作簿(236).xlsx');
+  assert.equal(result.data.sessions[0].binding, null, '新文件是另一个文档，不能继承旧文件的绑定');
+
+  const ids = (await call('GET', '/api/sessions', { token })).data.sessions.map((s) => s.sessionId);
+  assert.ok(!ids.includes(old.sessionId), '旧文件的会话必须清掉');
+});
+
 // ── 汇总 ────────────────────────────────────────────────────────────────
 const failed = results.filter((r) => !r.ok);
 for (const r of results) {

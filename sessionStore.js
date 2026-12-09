@@ -279,6 +279,7 @@ export function registerSession(store, body = {}) {
     clientBuild: body.clientBuild || previous?.clientBuild || '',
     queue: previous?.queue || [],
     binding: previous?.binding || null,
+    clientId: body.clientId || previous?.clientId || '',
     commandPollSeen: false,
     lastCommandPollAt: null,
     lastCommandCompletedAt: null,
@@ -302,6 +303,7 @@ export function heartbeatSession(store, session, body = {}) {
   session.activeContext = body.activeContext || session.activeContext;
   session.clientVersion = body.clientVersion || session.clientVersion || '';
   session.clientBuild = body.clientBuild || session.clientBuild || '';
+  if (body.clientId) session.clientId = body.clientId;
   if (body.documentIdentity || body.documentName || body.documentPath || body.host) {
     session.documentIdentity = body.documentIdentity || session.documentIdentity;
     session.documentName = body.documentName || session.documentName;
@@ -309,6 +311,81 @@ export function heartbeatSession(store, session, body = {}) {
     session.documentKey = documentKeyFor(session);
   }
   return session;
+}
+
+/**
+ * 加载项上报"我现在还开着哪些文档"。
+ *
+ * 加载项是按宿主进程运行的，一个 WPS 表格进程可能同时开着好几个工作簿。
+ * 之前只有"当前活跃文档"会被注册，同一个进程里另外几个文档在面板上看不到；
+ * 文档关掉以后会话也一直留着，面板会把已经关掉的文件继续列成"在线"。
+ * 这里用客户端上报的存活清单对齐：清单外的会话直接删掉，清单内的补登记。
+ *
+ * 返回值告诉加载项每个文档对上了哪个会话号——面板按会话号显示，编号变了显示会跳。
+ */
+export function reconcileSessions(store, body = {}) {
+  const clientId = normalizeText(body.clientId);
+  const host = normalizeHost(body.host);
+  const documents = Array.isArray(body.documents) ? body.documents : [];
+  const seen = new Set();
+  const sessions = [];
+
+  for (const document of documents) {
+    const documentKey = canonicalDocumentKey(document.documentKey);
+    if (!documentKey) continue;
+    const sessionId = document.sessionId
+      || `wps-${host}-${hashKey(documentKey)}`;
+    if (seen.has(sessionId)) continue;
+    seen.add(sessionId);
+    const existing = store.sessions.get(sessionId);
+    const session = registerSession(store, {
+      sessionId,
+      host,
+      documentName: document.documentName || existing?.documentName || '',
+      documentKey,
+      documentIdentity: document.documentIdentity || existing?.documentIdentity || null,
+      capabilities: document.capabilities || existing?.capabilities || [],
+      clientVersion: body.clientVersion,
+      clientBuild: body.clientBuild,
+      clientId,
+    });
+    session.status = 'online';
+    session.lastSeenAt = nowIso();
+    session.binding = findBindingByDocumentKey(store, session) || null;
+    sessions.push(publicSession(store, session));
+  }
+
+  // 清单之外的旧会话要清掉：文档已经关了。
+  // 三条判定：同 clientId 的（这个加载项进程自己报的）；同 host 且没记 clientId 的
+  // （改造之前注册的遗留会话，不清掉的话面板会一直显示已经关掉的文件）；
+  // 没传 clientId 时退化成按 host 清。
+  const stale = [];
+  for (const [sessionId, session] of store.sessions.entries()) {
+    if (seen.has(sessionId)) continue;
+    if (clientId && session.clientId === clientId) stale.push(sessionId);
+    else if (session.host === host && !session.clientId) stale.push(sessionId);
+    else if (!clientId && session.host === host) stale.push(sessionId);
+  }
+  for (const sessionId of stale) store.sessions.delete(sessionId);
+
+  return { sessions, removed: stale };
+}
+
+/** 与加载项侧 wpsConnectorHash 同算法，保证两边算出的会话号一致。 */
+function hashKey(text) {
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function findBindingByDocumentKey(store, session) {
+  const key = canonicalDocumentKey(documentKeyFor(session));
+  return (store.bindings?.bindings || []).find(
+    (binding) => canonicalDocumentKey(binding.documentKey) === key,
+  ) || null;
 }
 
 /** 加载项来取下一条命令。 */
