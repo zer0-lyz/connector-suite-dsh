@@ -1,31 +1,50 @@
 {
-  "name": "@local/connector-suite-dsh",
+  "name": "@zer0y/dsh-connector-suite",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
-  "description": "Connector Suite 的 DeepSeek Harness 插件形态：在 DSH 进程内提供加载项接口，不依赖独立后台程序",
+  "description": "在 DeepSeek Harness 里读写你打开的 Office 和 WPS 表格与文档。装上插件即可使用，不需要独立后台程序。",
   "exports": {
     ".": "./index.js"
   },
   "files": [
     "index.js",
     "routes.js",
+    "sessionStore.js",
+    "bindingStore.js",
+    "toolRunner.js",
+    "clipboard.js",
     "setup.js",
     "setupTool.js",
     "statusTool.js",
-    "bindingStore.js",
-    "sessionStore.js",
-    "toolRunner.js",
-    "clipboard.js",
-    "assets/office/manifest.xml",
+    "assets/icon.svg",
     "assets/shared/toolSchemas.js",
+    "assets/office/manifest.xml",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "dsh": {
     "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "engines": {
+      "dsh": ">=0.2.0"
     }
+  },
+  "author": "zer0y",
+  "icon": "assets/icon.svg",
+  "main": "index.js",
+  "keywords": [
+    "office",
+    "wps",
+    "excel",
+    "word",
+    "spreadsheet",
+    "document",
+    "connector"
+  ],
+  "engines": {
+    "node": ">=20"
   }
 }

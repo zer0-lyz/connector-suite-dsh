@@ -15,12 +15,12 @@
 ### 方式二：本地链接（开发用）
 
 1. 在 profile 的 `package.json` 的 `dependencies` 里加一行：
-   `"@local/connector-suite-dsh": "link:/本机插件目录绝对路径"`
+   `"@zer0y/dsh-connector-suite": "link:/本机插件目录绝对路径"`
 2. 在 `cordis.patch.yml` 末尾追加：
    ```yaml
    - insert:
        - id: connector-suite-dsh
-         name: '@local/connector-suite-dsh'
+         name: '@zer0y/dsh-connector-suite'
          config: {}
    ```
 3. 重启 DSH。
