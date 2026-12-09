@@ -3,6 +3,9 @@ import {
 } from './routes.js';
 import { registerStatusTool } from './statusTool.js';
 import { registerSetupTools } from './setupTool.js';
+import { registerBindTools } from './bindTools.js';
+import { registerDocumentTools } from './documentTools.js';
+import { handlePaneFetch, PANE_ROUTES } from './paneRoutes.js';
 
 export const name = 'connector-suite-dsh';
 // connection：路由登记（connection.fetch）和安全检查（requestRejection）都从这里拿。
@@ -39,6 +42,8 @@ const DSH_ROUTES = [
   ['deepseek/sessions', ['POST']],
   ['deepseek/tool', ['POST']],
   ['call', ['POST']],
+  // 侧边栏面板用的接口：面板和接口同源，不需要加载项那套握手标识。
+  ...PANE_ROUTES,
 ];
 
 export function apply(ctx, config = {}) {
@@ -54,6 +59,7 @@ export function apply(ctx, config = {}) {
     const disposers = [];
     for (const [name, methods] of DSH_ROUTES) {
       const path = `${ROUTE_PREFIX}/${name}`;
+      const isPane = name.startsWith('pane/');
       try {
         const off = reg.register({
           path,
@@ -62,8 +68,12 @@ export function apply(ctx, config = {}) {
           fetch: async (request) => {
             const origin = typeof request.url === 'string' ? new URL(request.url).origin : null;
             state.dshOrigin = origin;
+            const admit = (r) => ctx.connection.requestRejection?.(r);
             try {
-              return await handleConnectorFetch(request, { admit: (r) => ctx.connection.requestRejection?.(r), origin });
+              // 面板接口自己处理，不走加载项那套标识检查。
+              return isPane
+                ? await handlePaneFetch(request, { admit, state })
+                : await handleConnectorFetch(request, { admit, origin });
             } catch (error) {
               ctx.logger?.error?.(`connector-suite: ${error?.message || error}`);
               return new Response(JSON.stringify({ ok: false, error: { code: 'INTERNAL', message: String(error?.message || error) } }), {
@@ -105,7 +115,25 @@ export function apply(ctx, config = {}) {
     wpsAddinUrl: config.wpsAddinUrl,
   }), 'connector-suite: setup tools');
 
-  // 5. 启动时读磁盘上的绑定和对话状态，并预热工具清单
+  // 5. 对话侧绑定：列出打开的文档、绑定到当前对话、解除绑定。
+  //    用户不用再回 WPS/Office 面板点"保存项目绑定"。
+  ctx.effect(() => registerBindTools(ctx, state), 'connector-suite: bind tools');
+
+  // 6. 文档读写工具：绑定后直接读写 WPS 表格/文字。
+  //    登记要读工具清单，所以是异步的；失败只记日志，不影响其它部分。
+  ctx.effect(() => {
+    let dispose = () => {};
+    let disposed = false;
+    registerDocumentTools(ctx, state).then((off) => {
+      if (disposed) return off();
+      dispose = off;
+    }).catch((error) => {
+      ctx.logger?.warn?.(`connector-suite: 文档工具登记失败：${error?.message || error}`);
+    });
+    return () => { disposed = true; return dispose(); };
+  }, 'connector-suite: document tools');
+
+  // 7. 启动时读磁盘上的绑定和对话状态，并预热工具清单
   ctx.effect(() => {
     ensureLoaded().then(
       () => ctx.logger?.info?.('connector-suite: 绑定数据已载入'),

@@ -1,0 +1,296 @@
+window.__ModuleLoader__.load({
+  id: '@local/connector-suite-dsh',
+  factory(require) {
+    const React = require('react');
+    const h = React.createElement;
+    const { useState, useEffect, useCallback, useRef } = React;
+
+    const NS = 'connector-suite';
+    const PANEL_ID = 'connector-suite';
+    const TAB_ID = '@local/connector-suite-dsh/sidebar';
+    // 后端接口挂在 DSH 自己的端口上，面板和它同源，直接相对路径即可。
+    const PREFIX = '/api/connector';
+    const DIAG_KEY = 'connector-suite:diag';
+
+    // ---------- 自诊断 ----------
+    // 生产环境看不到控制台，面板出问题时把线索写进 localStorage 和 body 属性，
+    // 用户只要把 localStorage['connector-suite:diag'] 的内容发过来就能定位。
+    let diagInfo = { version: 'v1' };
+    function diag(patch) {
+      try {
+        diagInfo = { ...diagInfo, ...patch };
+        if (typeof localStorage !== 'undefined') localStorage.setItem(DIAG_KEY, JSON.stringify(diagInfo).slice(0, 2000));
+        if (typeof document !== 'undefined' && document.body) {
+          document.body.setAttribute('data-cs-diag', JSON.stringify(diagInfo).slice(0, 1200));
+        }
+      } catch (_) {}
+      return diagInfo;
+    }
+
+    // ---------- 错误边界 ----------
+    // DSH 宿主前端的 React 可能是精简 shim（不含 Component）。直接 extends React.Component
+    // 会在模块求值阶段抛 "Class extends value undefined is not a constructor"，连带整个
+    // factory 失败、侧栏入口消失。所以先探测，没有就用最小构造函数兜底。
+    const SafeBase = (React && React.Component) || function ComponentFallback(props) { this.props = props || {}; };
+    class ErrorBoundary extends SafeBase {
+      constructor(props) { super(props); this.state = { err: null }; }
+      static getDerivedStateFromError(err) { return { err }; }
+      componentDidCatch(err) { diag({ renderError: String((err && err.stack) || err).slice(0, 800) }); }
+      render() {
+        if (!this.state.err) return this.props.children;
+        return h('div', { style: S.root },
+          h('div', { style: S.title }, '连接器'),
+          h('div', { style: S.errorBox },
+            h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '面板渲染出错，已捕获，以下是原始信息'),
+            h('pre', { style: S.pre }, String((this.state.err && this.state.err.stack) || this.state.err))));
+      }
+    }
+
+    // ---------- 样式 ----------
+    const S = {
+      root: { padding: '12px 14px', fontSize: 13, lineHeight: 1.6, color: 'var(--dsw-alias-label-primary,#222)', overflow: 'auto', height: '100%', boxSizing: 'border-box' },
+      head: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 },
+      title: { fontSize: 14, fontWeight: 600 },
+      card: { border: '1px solid var(--dsw-alias-border-l1,#e5e5e5)', borderRadius: 8, padding: 10, marginBottom: 10 },
+      label: { fontSize: 12, color: 'var(--dsw-alias-label-secondary,#666)', marginBottom: 4 },
+      hint: { fontSize: 12, color: 'var(--dsw-alias-label-secondary,#888)' },
+      row: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 0', borderBottom: '1px solid var(--dsw-alias-border-l1,#f0f0f0)' },
+      docName: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      badge: { fontSize: 11, padding: '1px 6px', borderRadius: 4, background: 'var(--dsw-alias-state-success-primary,#2e7d32)', color: '#fff', flexShrink: 0 },
+      tag: { fontSize: 11, padding: '1px 6px', borderRadius: 4, background: 'var(--dsw-alias-fill-l2,#f2f2f2)', color: 'var(--dsw-alias-label-secondary,#666)', flexShrink: 0 },
+      btn: { fontSize: 12, padding: '4px 10px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-l1,#ddd)', background: 'transparent', color: 'inherit', cursor: 'pointer', flexShrink: 0 },
+      btnPrimary: { fontSize: 12, padding: '4px 10px', borderRadius: 6, border: 'none', background: 'var(--dsw-alias-state-info-primary,#2f6fed)', color: '#fff', cursor: 'pointer', flexShrink: 0 },
+      errorBox: { border: '1px solid var(--dsw-alias-state-error-primary,#c0392b)', borderRadius: 8, padding: 10, marginBottom: 10 },
+      warnBox: { border: '1px solid var(--dsw-alias-border-l1,#e5e5e5)', borderRadius: 8, padding: 10, marginBottom: 10, background: 'var(--dsw-alias-fill-l1,#fafafa)' },
+      pre: { whiteSpace: 'pre-wrap', fontSize: 11, lineHeight: 1.5, margin: 0, wordBreak: 'break-all' },
+      toast: { position: 'fixed', top: 14, right: 14, zIndex: 99, padding: '6px 12px', borderRadius: 8, color: '#fff', fontSize: 12, boxShadow: '0 2px 8px rgba(0,0,0,.25)' },
+      dot: { width: 8, height: 8, borderRadius: '50%', flexShrink: 0 },
+    };
+
+    const HOST_LABEL = { et: 'WPS 表格', wpp: 'WPS 文字', excel: 'Excel', word: 'Word' };
+    function hostLabel(host) {
+      const key = String(host || '').split('.')[0].toLowerCase();
+      return HOST_LABEL[key] || String(host || '未知');
+    }
+
+    // ---------- 后端调用 ----------
+    async function callPane(path, body) {
+      const init = { method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json' } };
+      if (body !== undefined) init.body = JSON.stringify(body);
+      let response;
+      try {
+        response = await fetch(PREFIX + path, init);
+      } catch (error) {
+        throw new Error('连不上插件接口：' + String(error && error.message || error));
+      }
+      let payload = null;
+      try { payload = await response.json(); } catch { payload = null; }
+      if (!response.ok || !payload || payload.ok === false) {
+        const err = payload && payload.error;
+        throw new Error((err && err.message) || `接口返回 ${response.status}`);
+      }
+      return payload;
+    }
+
+    // ---------- 图标 ----------
+    function PanelIcon(props) {
+      const size = (props && props.size) || 18;
+      const active = props && props.active;
+      const stroke = active ? 'var(--dsw-alias-state-info-primary,#2f6fed)' : 'currentColor';
+      return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke, strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        h('rect', { x: 3, y: 4, width: 18, height: 16, rx: 2 }),
+        h('path', { d: 'M3 10h18' }),
+        h('path', { d: 'M9 4v16' }));
+    }
+
+    // ---------- 面板 ----------
+    function ConnectorPanel() {
+      const [threadId, setThreadId] = useState(null);
+      const [status, setStatus] = useState(null);
+      const [documents, setDocuments] = useState([]);
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState('');
+      const [toast, setToast] = useState(null);
+      const toastTimer = useRef(null);
+
+      const toast2 = useCallback((msg, kind) => {
+        setToast({ msg, kind });
+        if (toastTimer.current) clearTimeout(toastTimer.current);
+        toastTimer.current = setTimeout(() => setToast(null), 3200);
+      }, []);
+      useEffect(() => () => { if (toastTimer.current) clearTimeout(toastTimer.current); }, []);
+
+      // 当前对话身份：唯一合规来源是 ctx.sidebarRight.mounted（见 apply 里挂的读取器）。
+      useEffect(() => {
+        let off = () => {};
+        try {
+          const mounted = panelBridge.mounted();
+          if (mounted && typeof mounted.getSnapshot === 'function') {
+            setThreadId(mounted.getSnapshot() || null);
+            if (typeof mounted.subscribe === 'function') off = mounted.subscribe(() => setThreadId(mounted.getSnapshot() || null));
+          }
+        } catch (err) { diag({ mountedError: String(err && err.message || err) }); }
+        return () => { try { off(); } catch (_) {} };
+      }, []);
+
+      const refresh = useCallback(async (tid) => {
+        const id = tid === undefined ? threadId : tid;
+        setBusy(true);
+        setError('');
+        try {
+          const st = await callPane('/pane/status');
+          setStatus(st);
+          if (id) {
+            const list = await callPane('/pane/documents', { threadId: id });
+            setDocuments(Array.isArray(list.documents) ? list.documents : []);
+          } else {
+            setDocuments([]);
+          }
+        } catch (err) {
+          setError(String(err && err.message || err));
+          diag({ refreshError: String(err && err.message || err).slice(0, 400) });
+        }
+        setBusy(false);
+      }, [threadId]);
+
+      useEffect(() => { refresh(threadId); }, [threadId, refresh]);
+
+      const bind = async (sessionId) => {
+        if (!threadId) { toast2('当前没有打开的对话，无法绑定', 'danger'); return; }
+        setBusy(true);
+        try {
+          const result = await callPane('/pane/bind', { threadId, sessionId });
+          toast2('已绑定：' + (result.documentName || sessionId), 'ok');
+          await refresh(threadId);
+        } catch (err) {
+          toast2('绑定失败：' + String(err && err.message || err), 'danger');
+          setBusy(false);
+        }
+      };
+
+      const unbind = async () => {
+        if (!threadId) return;
+        setBusy(true);
+        try {
+          await callPane('/pane/unbind', { threadId });
+          toast2('已解除绑定', 'ok');
+          await refresh(threadId);
+        } catch (err) {
+          toast2('解绑失败：' + String(err && err.message || err), 'danger');
+          setBusy(false);
+        }
+      };
+
+      const bound = documents.filter((d) => d.boundToThisThread);
+      const bridges = (status && status.bridges) || [];
+
+      return h('div', { style: S.root },
+        toast && h('div', { style: { ...S.toast, background: toast.kind === 'danger' ? 'var(--dsw-alias-state-error-primary,#c0392b)' : 'var(--dsw-alias-state-success-primary,#2e7d32)' } }, toast.msg),
+
+        h('div', { style: S.head },
+          h('span', { style: S.title }, '连接器'),
+          h('button', { style: S.btn, onClick: () => refresh(), disabled: busy }, busy ? '刷新中…' : '刷新')),
+
+        error && h('div', { style: S.errorBox },
+          h('div', { style: { fontWeight: 600, marginBottom: 4 } }, '出错了'),
+          h('div', { style: { fontSize: 12 } }, error)),
+
+        !threadId && h('div', { style: S.warnBox },
+          h('div', { style: { fontWeight: 600, marginBottom: 4 } }, '当前没有打开的对话'),
+          h('div', { style: S.hint }, '绑定是「某个对话 ↔ 某个文档」的关系。请先打开或新建一个对话，再回来绑定文档。')),
+
+        h('div', { style: S.card },
+          h('div', { style: S.label }, '后台程序'),
+          bridges.length === 0 && h('div', { style: S.hint }, busy ? '正在检查…' : '尚未取得状态'),
+          bridges.map((b) => h('div', { key: b.id, style: { display: 'flex', alignItems: 'center', gap: 8, padding: '3px 0' } },
+            h('span', { style: { ...S.dot, background: b.reachable ? 'var(--dsw-alias-state-success-primary,#2e7d32)' : 'var(--dsw-alias-state-error-primary,#c0392b)' } }),
+            h('span', { style: { flex: 1 } }, b.label),
+            h('span', { style: S.hint }, b.reachable ? '正常' : '没连上'))),
+          status && status.fixedPortError && h('div', { style: { ...S.hint, marginTop: 6 } }, '固定端口异常：' + status.fixedPortError)),
+
+        h('div', { style: S.card },
+          h('div', { style: S.label }, '打开着的文档'),
+          documents.length === 0 && h('div', { style: S.hint },
+            threadId ? '没有检测到打开的 WPS 或 Office 文档。请先打开一个表格或文档，再点刷新。' : '打开对话后才会列出文档。'),
+          documents.map((d) => h('div', { key: d.sessionId, style: S.row },
+            h('span', { style: S.tag }, d.hostLabel || hostLabel(d.host)),
+            h('span', { style: S.docName, title: d.documentKey || d.documentName || '' }, d.documentName || '（未命名）'),
+            d.boundToThisThread
+              ? h('span', { style: S.badge }, '已绑定')
+              : h('button', { style: S.btnPrimary, onClick: () => bind(d.sessionId), disabled: busy || !threadId }, '绑定'))),
+          bound.length > 0 && h('div', { style: { marginTop: 8 } },
+            h('button', { style: S.btn, onClick: unbind, disabled: busy }, '解除本对话的绑定'))),
+
+        h('div', { style: S.hint },
+          '绑定后，在这个对话里直接说「读一下 A1 到 B10」就能操作文档。'));
+    }
+
+    // apply() 把取当前对话身份的能力塞进来，面板组件自己拿不到 ctx。
+    const panelBridge = { mounted: () => null };
+
+    // ---------- 客户端入口 ----------
+    const inject = ['slots', 'locale', 'layout', 'sidebarRight'];
+
+    function apply(ctx) {
+      const reg = { version: 'v1', inject: inject.slice() };
+      try {
+        panelBridge.mounted = () => {
+          const sr = (ctx && ctx.sidebarRight) || (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : null);
+          return sr && sr.mounted ? sr.mounted : null;
+        };
+        reg.mounted = 'ok';
+      } catch (err) { reg.mounted = 'ERR ' + String(err && err.message || err); }
+
+      let t = () => '连接器';
+      try {
+        ctx.effect(() => ctx.locale.register(NS, { zh: { panel: '连接器' }, en: { panel: 'Connector' } }));
+        t = ctx.locale.bind(NS);
+      } catch (err) { t = () => '连接器'; }
+
+      const PanelSafe = (props) => h(ErrorBoundary, null, h(ConnectorPanel, props));
+
+      // 右侧栏页签：跟随当前对话显示，绑定关系天然按对话隔离。
+      try {
+        ctx.inject(['sidebarRightTabs'], (scope) => {
+          scope.effect(() => scope.sidebarRightTabs.register({
+            id: TAB_ID, kind: 'connector-suite', title: () => t('panel'),
+            guide: [{ id: 'open', order: 90, title: () => t('panel') }],
+          }), 'connector-suite.right.type');
+          scope.effect(() => scope.slots.inject('sidebar.right.pane.tab', () => scope.slots.register({
+            name: 'sidebar.right.pane.tab', key: TAB_ID,
+          }, PanelSafe)), 'connector-suite.right.body');
+        });
+        reg.rightTab = 'ok';
+      } catch (err) { reg.rightTab = 'ERR ' + String(err && err.message || err); }
+
+      // 面板启动格子：入口图标，和「个人工作台」同一排。
+      try {
+        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+          name: 'sidebar.panellist', id: PANEL_ID, order: 90, label: () => t('panel'), locale: NS,
+        }, PanelIcon));
+        reg.panellist = 'ok';
+      } catch (err) { reg.panellist = 'ERR ' + String(err && err.message || err); }
+
+      diag({ apply: reg });
+
+      // 全局错误兜底：面板没了但没有任何提示是最难查的情况。
+      try {
+        if (typeof window !== 'undefined' && !window.__csDiagHooked) {
+          window.__csDiagHooked = true;
+          window.addEventListener('error', (ev) => {
+            diag({ windowError: String(ev && ev.message || '').slice(0, 500), file: String(ev && ev.filename || '').slice(-120), line: ev && ev.lineno });
+          });
+          window.addEventListener('unhandledrejection', (ev) => {
+            const r = ev && ev.reason;
+            diag({ rejection: String(r && (r.stack || r.message) || r).slice(0, 500) });
+          });
+        }
+      } catch (_) {}
+    }
+
+    const module = { exports: {} }, exports = module.exports;
+    exports.apply = apply;
+    exports.inject = inject;
+    return module.exports;
+  },
+});

@@ -1,5 +1,7 @@
 // 登记一个状态查询工具，可以直接在 DSH 对话里检查插件是否正常。
 // tools 服务用可选方式获取（ctx.get），拿不到就跳过，不影响插件其它部分。
+import { BRIDGES, probeBridge } from './legacyBridge.js';
+
 export function registerStatusTool(ctx, state) {
   let tools = null;
   try { tools = typeof ctx.get === 'function' ? ctx.get('tools') : null; } catch { tools = null; }
@@ -8,10 +10,16 @@ export function registerStatusTool(ctx, state) {
   const off = tools.register({
     name: 'connector_suite_status',
     isConcurrencySafe: () => true,
-    description: '查看 Connector Suite 插件的运行状态：DSH 接口地址、固定端口、启动时间。用于确认加载项能否连上 DSH。',
+    description: '查看 Connector Suite 插件的运行状态：DSH 接口地址、固定端口、WPS / Office 后台是否连得上、已登记的工具数。文档读写失败时先用它排查。',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
     async execute() {
+      const bridges = await Promise.all(BRIDGES.map(async (bridge) => ({
+        id: bridge.id,
+        label: bridge.label,
+        url: bridge.base,
+        reachable: await probeBridge(bridge.id),
+      })));
       return {
         plugin: 'connector-suite-dsh',
         version: 1,
@@ -20,7 +28,12 @@ export function registerStatusTool(ctx, state) {
         dshOrigin: state.dshOrigin ?? '（未取得）',
         fixedPort: state.fixedPort ?? null,
         fixedPortError: state.fixedPortError ?? null,
-        note: '加载项应访问 fixedPort 地址；DSH 端口每次启动会变化，不要写死。',
+        bridges,
+        documentToolCount: state.documentToolCount ?? 0,
+        documentTools: state.documentTools ?? [],
+        lastBindAt: state.lastBindAt ?? null,
+        lastBindDocument: state.lastBindDocument ?? null,
+        note: '文档读写走 WPS / Office 后台（bridges）。某个后台 reachable 为 false 时，对应的文档工具会失败。',
       };
     },
   });

@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Office Connector</title>
+    <link rel="stylesheet" href="./taskpane.css?v=20260901-table-sync-cleanup-status.1" />
+    <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>Office Connector</h1>
+          <p id="status">等待 Office 初始化</p>
+        </div>
+        <button id="hideTaskpane" type="button">隐藏</button>
+      </header>
+
+      <section id="agentPanel" class="tab-panel active" data-panel="agent">
+        <section class="agent-view" aria-label="Agent 对话">
+          <div class="agent-head">
+            <div class="agent-headline">
+              <span class="label">绑定的 Codex 对话</span>
+              <strong id="agentThreadTitle">尚未绑定对话</strong>
+            </div>
+            <div class="agent-header-actions">
+              <button id="openTableSync" class="agent-header-action secondary" type="button" hidden>表格同步</button>
+              <button id="openTableFormat" class="agent-header-action secondary" type="button" hidden>表格格式</button>
+            </div>
+            <section id="agentRecovery" class="agent-recovery" hidden aria-live="polite">
+              <strong id="agentRecoveryTitle">绑定的 Codex 对话不可用</strong>
+              <p id="agentRecoveryText">当前绑定的对话无法恢复。可以重新绑定当前对话，或新建一个对话并自动绑定到此文档。</p>
+              <div class="agent-recovery-actions">
+                <button id="agentRebindCurrent" type="button">重新绑定当前对话</button>
+                <button id="agentRebindNew" class="secondary" type="button">新建并绑定</button>
+              </div>
+            </section>
+          </div>
+          <div class="agent-selection-row">
+            <div class="agent-selection-content">
+              <div>
+                <span class="agent-selection-title">当前选区</span>
+                <span id="agentSelectionValue" class="agent-selection-value">-</span>
+              </div>
+              <div class="agent-scope-summary">
+                <span class="agent-selection-title">操作范围</span>
+                <span id="agentScopeValue" class="agent-selection-value">整个文档/表格</span>
+              </div>
+            </div>
+            <div class="agent-selection-actions">
+              <button id="agentConfirmScope" class="agent-scope-action" type="button">读取并确认</button>
+              <button id="agentClearScope" class="agent-scope-action secondary" type="button" hidden>取消限定</button>
+            </div>
+          </div>
+          <div class="agent-messages" id="agentMessages" aria-live="polite">
+            <div class="agent-empty">正在加载对话记录...</div>
+          </div>
+          <div class="agent-composer">
+            <div class="agent-input-row">
+              <div class="agent-input-shell">
+                <textarea id="agentInput" placeholder="向绑定的 Codex 对话发送消息"></textarea>
+              </div>
+              <div class="agent-action-stack">
+                <span id="agentBadge" class="agent-badge"><span class="agent-badge-dot"></span><span id="agentBadgeText">检查中</span></span>
+                <button id="agentAction" class="agent-action" type="button" aria-label="发送">发送</button>
+              </div>
+            </div>
+            <span id="agentStatus" class="agent-status-text" hidden>等待连接。</span>
+            <p id="agentSyncHint" class="agent-sync-text">正在检查 Codex Desktop 实时同步状态。</p>
+          </div>
+        </section>
+      </section>
+
+      <section id="tableFormatPanel" class="tab-panel" data-panel="table-format" hidden></section>
+
+      <section id="syncPanel" class="tab-panel" data-panel="sync" hidden>
+        <section class="sync-card" aria-label="Excel 与 Word 表格同步">
+          <div class="sync-header">
+            <div>
+              <h2 id="syncTitle">表格同步</h2>
+              <p id="syncSubtitle">Excel 定义数据源，Word 完成绑定和同步。</p>
+            </div>
+            <button id="refreshSyncSessions" class="secondary" type="button">刷新</button>
+          </div>
+
+          <section id="excelSourceManager" class="sync-host-panel" hidden>
+            <div class="sync-section-head">
+              <div>
+                <h3>登记当前选区</h3>
+                <p>框选完整表格区域，命名后创建可重复使用的同步数据源。</p>
+              </div>
+            </div>
+            <div class="sync-grid">
+              <label for="excelSourceName">数据源名称</label>
+              <input id="excelSourceName" placeholder="例如：资产负债表" />
+              <label>当前选区</label>
+              <div id="excelCurrentSelection" class="sync-readonly">尚未读取 Excel 选区</div>
+            </div>
+            <button id="saveExcelDataSource" type="button">加入同步数据源</button>
+
+            <div class="source-list-section">
+              <div class="sync-section-head">
+                <h3>未绑定数据源</h3>
+                <span id="pendingSourceCount" class="count-badge">0</span>
+              </div>
+              <div id="pendingExcelSources" class="source-list empty">暂无未绑定同步数据源</div>
+            </div>
+
+            <div class="source-list-section">
+              <div class="sync-section-head">
+                <h3>已绑定表格</h3>
+                <span id="boundSourceCount" class="count-badge">0</span>
+              </div>
+              <div id="boundExcelSources" class="source-list empty">暂无已绑定表格</div>
+            </div>
+          </section>
+
+          <section id="wordSyncManager" class="sync-host-panel" hidden>
+            <div id="syncProgress" class="sync-progress" hidden>
+              <div class="sync-progress-track"><span id="syncProgressBar"></span></div>
+              <span id="syncProgressText">准备同步</span>
+            </div>
+
+            <section class="word-pending-source-section">
+              <div class="sync-section-head">
+                <div>
+                  <h3>Excel 同步数据源</h3>
+                  <p>先选择源文件，再插入到当前 Word 光标位置并自动建立绑定。</p>
+                </div>
+              </div>
+              <p class="sync-hint">首次插入读取 Excel 显示值；后续同步只更新数据，保留 Word 表格现有样式。</p>
+              <div class="source-document-picker">
+                <label for="wordSourceDocument">源文件</label>
+                <select id="wordSourceDocument">
+                  <option value="">请先选择源文件</option>
+                </select>
+                <p id="wordSourceDocumentHint">选择已在 Excel 中加入清单的源文件。</p>
+              </div>
+              <div id="wordPendingSources" class="source-list empty">暂无 Excel 同步数据源</div>
+            </section>
+
+            <section class="word-table-list-section">
+              <div class="sync-section-head">
+                <div>
+                  <h3>Word 同步关系</h3>
+                  <p id="syncWordHint">先看已绑定关系；未绑定 Word 表格只作为补充绑定入口。</p>
+                </div>
+                <button id="syncAllTables" class="secondary" type="button">全部同步</button>
+              </div>
+              <div id="wordTableList" class="word-table-list empty">正在读取 Word 表格...</div>
+            </section>
+
+            <details class="sync-advanced word-sync-settings" hidden>
+              <summary>同步设置</summary>
+              <div class="sync-grid">
+                <label for="syncHeaderRows">表头行数</label>
+                <input id="syncHeaderRows" type="number" min="0" value="1" />
+                <label class="check">
+                  <input id="syncAllowRows" type="checkbox" />
+                  行数变化时允许增删 Word 行
+                </label>
+                <label class="check">
+                  <input id="syncHeader" type="checkbox" />
+                  同步表头文字
+                </label>
+                <label for="syncColumnMapping">Word 列对应 Excel 列</label>
+                <input id="syncColumnMapping" placeholder="例如：1,2,3；拆分宽表可填 1,6,7,8" />
+                <label for="syncSortColumn">同步前排序列</label>
+                <input id="syncSortColumn" type="number" min="1" placeholder="留空则不排序" />
+                <label for="syncSortDirection">排序方向</label>
+                <select id="syncSortDirection">
+                  <option value="desc">降序</option>
+                  <option value="asc">升序</option>
+                </select>
+                <label class="check">
+                  <input id="syncOtherItemsBottom" type="checkbox" />
+                  “其他”项目置底
+                </label>
+              </div>
+            </details>
+
+            <div id="wordHiddenTables" class="word-hidden-tables"></div>
+          </section>
+
+          <div id="legacyWordSyncControls" hidden>
+            <select id="syncDataSource"></select>
+            <select id="syncWordTable"></select>
+            <input id="syncName" />
+            <button id="saveTableSync" type="button">绑定</button>
+            <button id="previewTableSync" type="button">预览</button>
+            <button id="runTableSync" type="button">同步</button>
+            <select id="savedTableSyncs"></select>
+            <p id="syncDataSourceHint"></p>
+          </div>
+          <select id="syncExcelSession" hidden></select>
+          <input id="syncSheetName" type="hidden" />
+          <input id="syncAddress" type="hidden" />
+          <p id="syncExcelHint" hidden></p>
+          <select id="syncWordSession" hidden></select>
+          <pre id="syncResult" class="sync-result">先选择 Excel 数据源和 Word 目标表格。</pre>
+        </section>
+      </section>
+
+      <section id="bindingPanel" class="tab-panel" data-panel="binding" hidden>
+        <section class="status-card connector-view">
+          <div>
+            <span class="label">Host</span>
+            <strong id="host">-</strong>
+          </div>
+          <div>
+            <span class="label">当前选区</span>
+            <strong id="selectionAddress">-</strong>
+          </div>
+          <div>
+            <span class="label">范围大小</span>
+            <strong id="selectionSize">-</strong>
+          </div>
+          <div>
+            <span class="label">Session</span>
+            <strong id="session">未注册</strong>
+          </div>
+          <div>
+            <span class="label">项目绑定</span>
+            <strong id="bindingStatus">未绑定</strong>
+          </div>
+          <div class="scope-status-row">
+            <div>
+              <span class="label">操作范围</span>
+              <strong id="bindingScopeValue">整个文档/表格</strong>
+            </div>
+            <div class="scope-actions">
+              <button id="bindingConfirmScope" class="scope-button" type="button">读取并确认</button>
+              <button id="bindingClearScope" class="scope-button secondary" type="button" hidden>取消限定</button>
+            </div>
+          </div>
+        </section>
+
+        <details class="binding-card connector-view" open>
+          <summary>项目绑定</summary>
+          <section class="binding-form">
+            <div class="field-header">
+              <label for="agentProviderButton">Agent 工具</label>
+              <span id="agentProviderHint" class="field-hint">仅影响 Agent 对话调用</span>
+            </div>
+            <div class="picker" id="agentProviderPicker">
+              <button id="agentProviderButton" class="picker-button" type="button" aria-label="Agent 工具"><span class="picker-button-title">Codex</span><span class="picker-button-meta">使用当前 Codex Desktop 对话</span></button>
+              <div id="agentProviderMenu" class="picker-menu" hidden>
+                <div id="agentProviderList" class="picker-list"></div>
+              </div>
+            </div>
+            <div class="field-header">
+              <label for="projectPickerButton" id="projectPickerLabel">选择 Codex 项目</label>
+              <button id="refreshProjects" type="button" class="secondary">刷新</button>
+            </div>
+            <input id="projectSelect" type="hidden" />
+            <div class="picker" id="projectPicker">
+              <button id="projectPickerButton" class="picker-button" type="button">加载项目列表...</button>
+              <div id="projectPickerMenu" class="picker-menu" hidden>
+                <input id="projectFilter" placeholder="搜索项目名称或路径" />
+                <div id="projectPickerList" class="picker-list"></div>
+              </div>
+            </div>
+            <div class="field-header">
+              <label for="threadPickerButton">选择对话</label>
+              <button id="refreshThreads" type="button">刷新</button>
+            </div>
+            <input id="threadSelect" type="hidden" />
+            <div class="picker" id="threadPicker">
+              <button id="threadPickerButton" class="picker-button" type="button">加载对话列表...</button>
+              <div id="threadPickerMenu" class="picker-menu" hidden>
+              <input id="threadFilter" placeholder="搜索对话标题" />
+                <div id="threadPickerList" class="picker-list"></div>
+              </div>
+            </div>
+            <div class="hidden-fields" aria-hidden="true">
+              <input id="projectName" />
+              <input id="projectPath" />
+              <input id="threadId" />
+              <input id="documentRole" />
+            </div>
+            <div class="binding-actions">
+              <button id="saveBinding" type="button">保存绑定</button>
+              <button id="clearBinding" type="button" class="secondary">清除绑定</button>
+            </div>
+            <div id="bindingFeedback" class="feedback">等待加载。</div>
+          </section>
+        </details>
+
+        <section class="options-card" id="autoHideOption" hidden>
+          <label class="check">
+            <input id="autoHide" type="checkbox" />
+            注册后自动隐藏
+          </label>
+        </section>
+
+        <section class="options-card update-card">
+          <div class="update-head">
+            <div>
+              <span class="label">更新设置</span>
+              <strong id="updateStatus">未检查更新</strong>
+              <p id="updateMeta">检查 Connector Suite 产品版本；一次更新会同步 WPS、Office 和共享功能。</p>
+            </div>
+            <div class="update-actions">
+              <button id="checkUpdate" type="button" class="secondary">检查更新</button>
+              <button id="applyUpdate" type="button" hidden>下载并安装</button>
+              <button id="skipUpdate" type="button" class="secondary" hidden>跳过该版本</button>
+            </div>
+          </div>
+        </section>
+
+        <details>
+          <summary>连接设置与日志</summary>
+          <section class="bridge-settings">
+            <label for="bridgeUrl">Bridge</label>
+            <input id="bridgeUrl" value="https://localhost:40116" />
+            <button id="saveBridge">保存</button>
+          </section>
+          <pre id="log"></pre>
+        </details>
+      </section>
+    </main>
+    <script src="./connectorSuiteUi.js?v=20261122-hide-table-modules.1"></script>
+    <script src="/shared/table-format-panel.js?v=20261122-hide-table-modules.1"></script>
+    <script src="./taskpane.js?v=20261122-hide-table-modules.1"></script>
+  </body>
+</html>

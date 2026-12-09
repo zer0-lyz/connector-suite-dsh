@@ -4,11 +4,19 @@
   "type": "module",
   "description": "在 DeepSeek Harness 里读写你打开的 Office 和 WPS 表格与文档。装上插件即可使用，不需要独立后台程序。",
   "exports": {
-    ".": "./index.js"
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./icon": "./assets/icon.svg",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",
     "routes.js",
+    "paneRoutes.js",
+    "client.js",
+    "legacyBridge.js",
+    "bindTools.js",
+    "documentTools.js",
     "sessionStore.js",
     "bindingStore.js",
     "toolRunner.js",
@@ -27,6 +35,16 @@
     "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
     },
     "engines": {
       "dsh": ">=0.2.0"
