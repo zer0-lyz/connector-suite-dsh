@@ -10,8 +10,10 @@
   "files": [
     "index.js",
     "routes.js",
-    "fixedPort.js",
+    "setup.js",
+    "setupTool.js",
     "statusTool.js",
+    "assets/office/manifest.xml",
     "cordis.patch.yml",
     "README.md"
   ],

@@ -1,5 +1,6 @@
 import { handleConnectorFetch, ROUTE_PREFIX, listenFixedPort } from './routes.js';
 import { registerStatusTool } from './statusTool.js';
+import { registerSetupTools } from './setupTool.js';
 
 export const name = 'connector-suite-dsh';
 // connection：路由登记（connection.fetch）和安全检查（requestRejection）都从这里拿。
@@ -8,7 +9,7 @@ export const inject = ['connection'];
 
 export const Config = {};
 
-const state = { startedAt: new Date().toISOString(), dshOrigin: null, fixedPort: null, fixedPortError: null };
+const state = { startedAt: new Date().toISOString(), dshOrigin: null, fixedPort: null, fixedPortError: null, lastSetupAt: null, lastSetupOk: null };
 
 // 这几条接口各自登记一个精确路径（connection.fetch 只接受 /api 下的精确路径，不支持前缀）
 const DSH_PATHS = ['health', 'handshake', 'ping', 'echo'];
@@ -70,4 +71,10 @@ export function apply(ctx, config = {}) {
 
   // 3. 状态查询工具
   ctx.effect(() => registerStatusTool(ctx, state), 'connector-suite: status tool');
+
+  // 4. 配置工具：检查配置状态、执行一键配置
+  ctx.effect(() => registerSetupTools(ctx, state, {
+    officeBaseUrl: config.officeBaseUrl,
+    wpsAddinUrl: config.wpsAddinUrl,
+  }), 'connector-suite: setup tools');
 }

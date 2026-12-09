@@ -1,0 +1,244 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<OfficeApp xmlns="http://schemas.microsoft.com/office/appforoffice/1.1"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:bt="http://schemas.microsoft.com/office/officeappbasictypes/1.0"
+  xmlns:ov="http://schemas.microsoft.com/office/taskpaneappversionoverrides"
+  xsi:type="TaskPaneApp">
+  <Id>4A8F2D9A-1B2D-4BA8-A888-5F6A9638E8C1</Id>
+  <Version>0.2.3.0</Version>
+  <ProviderName>Office Connector</ProviderName>
+  <DefaultLocale>zh-CN</DefaultLocale>
+  <DisplayName DefaultValue="Office Connector" />
+  <Description DefaultValue="Bridge current Office documents to local agents." />
+    <IconUrl DefaultValue="https://localhost:40116/addin/assets/icon-32.png?v=20261201-dsh-binding-fix.1" />
+    <HighResolutionIconUrl DefaultValue="https://localhost:40116/addin/assets/icon-64.png?v=20261201-dsh-binding-fix.1" />
+  <SupportUrl DefaultValue="https://localhost:40116/health" />
+  <Hosts>
+    <Host Name="Workbook" />
+    <Host Name="Document" />
+  </Hosts>
+  <Requirements>
+    <Sets DefaultMinVersion="1.1">
+      <Set Name="SharedRuntime" MinVersion="1.1" />
+    </Sets>
+  </Requirements>
+  <DefaultSettings>
+    <SourceLocation DefaultValue="https://localhost:40116/addin/taskpane.html?v=20261201-dsh-binding-fix.1" />
+  </DefaultSettings>
+  <Permissions>ReadWriteDocument</Permissions>
+  <VersionOverrides xmlns="http://schemas.microsoft.com/office/taskpaneappversionoverrides" xsi:type="VersionOverridesV1_0">
+    <Hosts>
+      <Host xsi:type="Workbook">
+        <Runtimes>
+          <Runtime resid="Taskpane.Url" lifetime="long" />
+        </Runtimes>
+        <DesktopFormFactor>
+          <GetStarted>
+            <Title resid="GetStarted.Title" />
+            <Description resid="GetStarted.Description" />
+            <LearnMoreUrl resid="GetStarted.Url" />
+          </GetStarted>
+          <ExtensionPoint xsi:type="PrimaryCommandSurface">
+            <CustomTab id="OfficeConnector.Tab.Excel">
+              <Group id="OfficeConnector.Group.Excel">
+                <Label resid="Group.Label" />
+                <Icon>
+                  <bt:Image size="16" resid="Icon.16" />
+                  <bt:Image size="32" resid="Icon.32" />
+                  <bt:Image size="80" resid="Icon.80" />
+                </Icon>
+                <Control xsi:type="Button" id="OfficeConnector.Agent.Excel">
+                  <Label resid="AgentButton.Label" />
+                  <Supertip>
+                    <Title resid="AgentButton.Label" />
+                    <Description resid="AgentButton.Tooltip" />
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon.16" />
+                    <bt:Image size="32" resid="Icon.32" />
+                    <bt:Image size="80" resid="Icon.80" />
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>OfficeConnector</TaskpaneId>
+                    <SourceLocation resid="AgentPane.Url" />
+                  </Action>
+                </Control>
+                <Control xsi:type="Button" id="OfficeConnector.Binding.Excel">
+                  <Label resid="BindingButton.Label" />
+                  <Supertip>
+                    <Title resid="BindingButton.Label" />
+                    <Description resid="BindingButton.Tooltip" />
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon.16" />
+                    <bt:Image size="32" resid="Icon.32" />
+                    <bt:Image size="80" resid="Icon.80" />
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>OfficeConnector</TaskpaneId>
+                    <SourceLocation resid="BindingPane.Url" />
+                  </Action>
+                </Control>
+                <Control xsi:type="Button" id="OfficeConnector.TableSync.Excel">
+                  <Label resid="TableSyncButton.Label" />
+                  <Supertip>
+                    <Title resid="TableSyncButton.Label" />
+                    <Description resid="TableSyncButton.Tooltip" />
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon.16" />
+                    <bt:Image size="32" resid="Icon.32" />
+                    <bt:Image size="80" resid="Icon.80" />
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>OfficeConnector</TaskpaneId>
+                    <SourceLocation resid="TableSyncPane.Url" />
+                  </Action>
+                </Control>
+                <Control xsi:type="Button" id="OfficeConnector.TableFormat.Excel">
+                  <Label resid="TableFormatButton.Label" />
+                  <Supertip>
+                    <Title resid="TableFormatButton.Label" />
+                    <Description resid="TableFormatButton.Tooltip" />
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon.16" />
+                    <bt:Image size="32" resid="Icon.32" />
+                    <bt:Image size="80" resid="Icon.80" />
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>OfficeConnector</TaskpaneId>
+                    <SourceLocation resid="TableFormatPane.Url" />
+                  </Action>
+                </Control>
+              </Group>
+              <Label resid="Tab.Label" />
+            </CustomTab>
+          </ExtensionPoint>
+        </DesktopFormFactor>
+      </Host>
+      <Host xsi:type="Document">
+        <Runtimes>
+          <Runtime resid="Taskpane.Url" lifetime="long" />
+        </Runtimes>
+        <DesktopFormFactor>
+          <GetStarted>
+            <Title resid="GetStarted.Title" />
+            <Description resid="GetStarted.Description" />
+            <LearnMoreUrl resid="GetStarted.Url" />
+          </GetStarted>
+          <ExtensionPoint xsi:type="PrimaryCommandSurface">
+            <CustomTab id="OfficeConnector.Tab.Word">
+              <Group id="OfficeConnector.Group.Word">
+                <Label resid="Group.Label" />
+                <Icon>
+                  <bt:Image size="16" resid="Icon.16" />
+                  <bt:Image size="32" resid="Icon.32" />
+                  <bt:Image size="80" resid="Icon.80" />
+                </Icon>
+                <Control xsi:type="Button" id="OfficeConnector.Agent.Word">
+                  <Label resid="AgentButton.Label" />
+                  <Supertip>
+                    <Title resid="AgentButton.Label" />
+                    <Description resid="AgentButton.Tooltip" />
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon.16" />
+                    <bt:Image size="32" resid="Icon.32" />
+                    <bt:Image size="80" resid="Icon.80" />
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>OfficeConnector</TaskpaneId>
+                    <SourceLocation resid="AgentPane.Url" />
+                  </Action>
+                </Control>
+                <Control xsi:type="Button" id="OfficeConnector.Binding.Word">
+                  <Label resid="BindingButton.Label" />
+                  <Supertip>
+                    <Title resid="BindingButton.Label" />
+                    <Description resid="BindingButton.Tooltip" />
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon.16" />
+                    <bt:Image size="32" resid="Icon.32" />
+                    <bt:Image size="80" resid="Icon.80" />
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>OfficeConnector</TaskpaneId>
+                    <SourceLocation resid="BindingPane.Url" />
+                  </Action>
+                </Control>
+                <Control xsi:type="Button" id="OfficeConnector.TableSync.Word">
+                  <Label resid="TableSyncButton.Label" />
+                  <Supertip>
+                    <Title resid="TableSyncButton.Label" />
+                    <Description resid="TableSyncButton.Tooltip" />
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon.16" />
+                    <bt:Image size="32" resid="Icon.32" />
+                    <bt:Image size="80" resid="Icon.80" />
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>OfficeConnector</TaskpaneId>
+                    <SourceLocation resid="TableSyncPane.Url" />
+                  </Action>
+                </Control>
+                <Control xsi:type="Button" id="OfficeConnector.TableFormat.Word">
+                  <Label resid="TableFormatButton.Label" />
+                  <Supertip>
+                    <Title resid="TableFormatButton.Label" />
+                    <Description resid="TableFormatButton.Tooltip" />
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon.16" />
+                    <bt:Image size="32" resid="Icon.32" />
+                    <bt:Image size="80" resid="Icon.80" />
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>OfficeConnector</TaskpaneId>
+                    <SourceLocation resid="TableFormatPane.Url" />
+                  </Action>
+                </Control>
+              </Group>
+              <Label resid="Tab.Label" />
+            </CustomTab>
+          </ExtensionPoint>
+        </DesktopFormFactor>
+      </Host>
+    </Hosts>
+    <Resources>
+      <bt:Images>
+        <bt:Image id="Icon.16" DefaultValue="https://localhost:40116/addin/assets/icon-16.png?v=20261201-dsh-binding-fix.1" />
+        <bt:Image id="Icon.32" DefaultValue="https://localhost:40116/addin/assets/icon-32.png?v=20261201-dsh-binding-fix.1" />
+        <bt:Image id="Icon.80" DefaultValue="https://localhost:40116/addin/assets/icon-80.png?v=20261201-dsh-binding-fix.1" />
+      </bt:Images>
+      <bt:Urls>
+        <bt:Url id="Taskpane.Url" DefaultValue="https://localhost:40116/addin/taskpane.html?v=20261201-dsh-binding-fix.1" />
+        <bt:Url id="AgentPane.Url" DefaultValue="https://localhost:40116/addin/taskpane.html?tab=agent&amp;v=20261120-binding-parity.1" />
+        <bt:Url id="BindingPane.Url" DefaultValue="https://localhost:40116/addin/taskpane.html?tab=binding&amp;v=20261120-binding-parity.1" />
+        <bt:Url id="TableSyncPane.Url" DefaultValue="https://localhost:40116/addin/taskpane.html?tab=sync&amp;v=20261120-binding-parity.1" />
+        <bt:Url id="TableFormatPane.Url" DefaultValue="https://localhost:40116/addin/taskpane.html?tab=table-format&amp;v=20261120-binding-parity.1" />
+        <bt:Url id="GetStarted.Url" DefaultValue="https://localhost:40116/health" />
+      </bt:Urls>
+      <bt:ShortStrings>
+        <bt:String id="Tab.Label" DefaultValue="Connector" />
+        <bt:String id="Group.Label" DefaultValue="Office Connector" />
+        <bt:String id="Button.Label" DefaultValue="Connector" />
+        <bt:String id="AgentButton.Label" DefaultValue="Agent 对话" />
+        <bt:String id="BindingButton.Label" DefaultValue="连接绑定" />
+        <bt:String id="TableSyncButton.Label" DefaultValue="表格同步" />
+        <bt:String id="TableFormatButton.Label" DefaultValue="表格格式" />
+        <bt:String id="GetStarted.Title" DefaultValue="Office Connector" />
+      </bt:ShortStrings>
+      <bt:LongStrings>
+        <bt:String id="Button.Tooltip" DefaultValue="Open the local Office Connector task pane." />
+        <bt:String id="AgentButton.Tooltip" DefaultValue="Open Agent chat for the bound Codex conversation." />
+        <bt:String id="BindingButton.Tooltip" DefaultValue="Open project, thread, session, and connection binding settings." />
+        <bt:String id="TableSyncButton.Tooltip" DefaultValue="Bind Excel data to Word tables and preview or run synchronized updates." />
+        <bt:String id="TableFormatButton.Tooltip" DefaultValue="Open the unified table format settings panel." />
+        <bt:String id="GetStarted.Description" DefaultValue="Open the connector task pane to register this Office session with the local bridge." />
+      </bt:LongStrings>
+    </Resources>
+  </VersionOverrides>
+</OfficeApp>
