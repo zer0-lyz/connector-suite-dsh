@@ -120,7 +120,10 @@ function resolveAddonBaseUrl(storageKey, windowKey) {
 }
 
 let bridgeUrl = resolveAddonBaseUrl("officeConnectorBridgeUrl", "__officeConnectorBridgeUrl");
-const connectorPlatformUrl = resolveAddonBaseUrl("connectorSuiteProductUrl", "__connectorSuiteProductUrl");
+// 产品版本查询也走插件自己的接口，不再指向本机另装的 Connector Platform。
+// 插件形态没有独立后台，"检查更新"面板只是显示版本号，所以和文档读写用同一个地址。
+// 实际取值在 productRequest 里按当时的 bridgeUrl 算（用户可以在设置里改接口地址），
+// 显式设置过 connectorSuiteProductUrl 时以它为准。
 let sessionId = localStorage.getItem("officeConnectorSessionId") || crypto.randomUUID();
 let token = localStorage.getItem("officeConnectorSessionToken") || "";
 let host = "";
@@ -418,7 +421,10 @@ function renderUpdatePanel() {
 }
 
 async function productRequest(path, options = {}) {
-  const res = await fetch(`${connectorPlatformUrl}${path}`, {
+  // 跟随当前 bridgeUrl：用户在设置里改过接口地址后，"检查更新"也要跟着走，
+  // 否则会打到旧地址上。显式设置过 connectorSuiteProductUrl 时以它为准。
+  const base = localStorage.getItem("connectorSuiteProductUrl") || window.__connectorSuiteProductUrl || bridgeUrl;
+  const res = await fetch(`${String(base).replace(/\/$/, "")}${path}`, {
     ...options,
     headers: { "content-type": "application/json", ...(options.headers || {}) },
   });

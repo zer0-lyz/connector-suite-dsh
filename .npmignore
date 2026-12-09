@@ -1,0 +1,15 @@
+# 打包时排除开发期的备份和测试文件。
+# package.json 的 files 写了目录（assets/shared/ 等），npm 会整目录收进来，
+# 所以开发时留下的 .bak 备份要在这里显式排除，免得跟着发给用户。
+*.bak
+*.bak-*
+*.orig
+*.rej
+
+# 测试脚本和测试产物不进包：用户装插件不需要它们。
+test/
+*.test.mjs
+
+# 本机开发配置
+.env
+.env.*

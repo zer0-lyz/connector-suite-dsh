@@ -32,6 +32,17 @@ export const ROUTE_PREFIX = '/api/connector';
 // 原版 bridge 的面板地址。面板发请求时带的 origin 就是它。
 const ADDIN_ORIGIN = 'http://127.0.0.1:3891';
 
+// 插件自己的版本号。加载项的"检查更新"面板要显示它，
+// 取 package.json 的 version，改版本号时不用再来这里改一遍。
+export const PRODUCT_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+    return String(pkg.version || '0.0.0');
+  } catch {
+    return '0.0.0';
+  }
+})();
+
 // 每次启动生成一个随机标识。加载项先从固定端口取到它，再带着它访问。
 // 只做基本防护，不替代系统权限。
 let processToken = randomBytes(24).toString('hex');
@@ -229,6 +240,36 @@ export async function handleConnectorFetch(request, { admit, origin } = {}) {
   }
   if (path === '/api/handshake' && method === 'GET') {
     return json(200, { token: processToken, origin: origin ?? null });
+  }
+
+  // 产品版本查询：Office 加载项的"检查更新"面板启动时就会调一次。
+  // 原来走本机另装的 Connector Platform（40315），现在由插件自己回答，
+  // 这样插件不依赖任何独立后台。加载项发这条请求时不带访问标识，所以放在标识检查之前。
+  // 这两个接口只读信息、不改任何东西，不带标识是安全的。
+  if (path === '/api/update/check' && method === 'GET') {
+    return json(200, {
+      ok: true,
+      current: { version: PRODUCT_VERSION, build: '' },
+      latest: null,
+      updateAvailable: false,
+      versionState: 'unknown',
+      channel: 'dsh-plugin',
+      checkedAt: nowIso(),
+      source: { kind: 'dsh-plugin', url: '', remoteConfigured: false },
+      warning: null,
+    });
+  }
+  // 统一更新：插件没有自己的更新通道，升级方式是在 DSH 里更新插件。
+  // 明确告诉调用方怎么做，而不是假装已开始安装。
+  if (path === '/api/update/apply' && method === 'POST') {
+    return json(200, {
+      ok: false,
+      error: {
+        code: 'UPDATE_NOT_SUPPORTED',
+        message: '插件形态没有独立更新通道，请到 DeepSeek Harness 的插件页更新本插件。',
+        details: {},
+      },
+    });
   }
 
   // 宿主自己的安全检查（DSH 环境下会拒绝非本机访问）

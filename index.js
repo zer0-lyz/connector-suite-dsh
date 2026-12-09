@@ -51,6 +51,9 @@ const DSH_ROUTES = [
   ['deepseek/sessions', ['POST']],
   ['deepseek/tool', ['POST']],
   ['call', ['POST']],
+  // Office 加载项的"检查更新"面板。走 DSH 端口时也要有，否则面板会 404。
+  ['update/check', ['GET']],
+  ['update/apply', ['POST']],
   // 侧边栏面板用的接口：面板和接口同源，不需要加载项那套握手标识。
   ...PANE_ROUTES,
 ];

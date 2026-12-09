@@ -19,11 +19,10 @@ const sessionStore = await import('../sessionStore.js');
 const store = routes._store;
 
 // 再要一份指向"肯定没人听"的端口的实例。
-// 插件自己的 40260/40261 在开发机上常常就是开着的，拿默认端口测"不可达"会时绿时红，
-// 所以不可达相关的断言一律对着这个实例做。端口 1 不可能被普通进程占用，连接会立刻被拒。
+// 插件自己的 40260/40261 在开发机上常常就是开着的，拿默认端口测断言会时绿时红，
+// 所以把两个默认地址指到不可能被占用的端口 1，让"登记的地址"这类断言稳定。
 process.env.WPS_CONNECTOR_BRIDGE_URL = 'http://127.0.0.1:1';
 process.env.OFFICE_CONNECTOR_BRIDGE_URL = 'https://localhost:1';
-const closed = await import('../legacyBridge.js?closed=1');
 
 function reset() {
   store.sessions.clear();
@@ -332,14 +331,20 @@ await test('登记的是插件自己的两个端口', async () => {
   assert.equal(office.base, 'https://localhost:40261');
 });
 
-await test('端口没在服务时探测返回 false 而不是抛错', async () => {
-  // 拿默认实例测不行：开发机上 40260/40261 常常真的开着，断言会时绿时红。
-  assert.equal(await closed.probeBridge('wps'), false);
-  assert.equal(await closed.probeBridge('office'), false);
+await test('状态展示用的 scheme/host 拆得出来', async () => {
+  // statusTool 用 scheme + host + 实际端口拼地址，端口是 index.js 监听起来后才知道的。
+  const wps = legacy.BRIDGES.find((b) => b.id === 'wps');
+  const office = legacy.BRIDGES.find((b) => b.id === 'office');
+  assert.equal(wps.scheme, 'http');
+  assert.equal(wps.host, '127.0.0.1');
+  assert.equal(office.scheme, 'https');
+  assert.equal(office.host, 'localhost');
 });
 
-await test('探测不存在的通道返回 false', async () => {
-  assert.equal(await closed.probeBridge('nope'), false);
+await test('不再有探测端口的函数', async () => {
+  // 端口是插件自己开的，就绪与否 index.js 说了算，读 state 比发请求又快又准，
+  // 所以 probeBridge 删掉了。这里确认它确实不在了，免得有人以为还能用它做回退。
+  assert.equal(typeof legacy.probeBridge, 'undefined');
 });
 
 console.log('工具登记');
