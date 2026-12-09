@@ -31,6 +31,9 @@ export function registerStatusTool(ctx, state) {
         bridges,
         documentToolCount: state.documentToolCount ?? 0,
         documentTools: state.documentTools ?? [],
+        // 名字已被别的插件（通常是原版薄插件）占用、所以本插件没重复登记的工具。
+        // 这些工具照样能用，只是提供者是另一个插件。
+        documentToolsSkipped: state.documentToolsSkipped ?? [],
         lastBindAt: state.lastBindAt ?? null,
         lastBindDocument: state.lastBindDocument ?? null,
         note: '文档读写走 WPS / Office 后台（bridges）。某个后台 reachable 为 false 时，对应的文档工具会失败。',

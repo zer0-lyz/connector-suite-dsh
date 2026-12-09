@@ -983,8 +983,16 @@ export const tools = [
 
   {
     name: "wpp.list_styles",
-    description: "List WPS Writer styles visible to the active document.",
-    inputSchema: { type: "object", properties: { sessionId: { type: "string" } }, additionalProperties: false },
+    description: "List WPS Writer styles visible to the active document. Enumerating styles is slow on WPS Mac (one cross-process call per style), so the result is capped by maxItems and budgetMs; raise them to see more.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string" },
+        maxItems: { type: "number", description: "最多返回多少个样式，默认 200，上限 5000。" },
+        budgetMs: { type: "number", description: "最多花多少毫秒，默认 8000，上限 45000（超过会被外层超时掐断，已取到的结果也会丢掉）。" },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: "wpp.apply_style",

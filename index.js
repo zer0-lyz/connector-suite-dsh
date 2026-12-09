@@ -60,11 +60,18 @@ export function apply(ctx, config = {}) {
     for (const [name, methods] of DSH_ROUTES) {
       const path = `${ROUTE_PREFIX}/${name}`;
       const isPane = name.startsWith('pane/');
+      // GET/HEAD 必须用 buffered，不能用 streaming。
+      // DSH 的 http-bridge 在 streaming 模式下会给每个请求都挂上 body 流
+      // （Readable.toWeb(req)），而 WHATWG Request 禁止 GET/HEAD 带 body，
+      // 构造时直接抛 "Request with GET/HEAD method cannot have body"。
+      // 这个抛出发生在 DSH 的 bridge 里，被 webserver 的兜底接住 → 返回空的 400。
+      // buffered 模式下 bridge 先把 body 读完再构造 Request，GET 无 body 就不挂 body。
+      const needsStream = methods.some((method) => method !== 'GET' && method !== 'HEAD');
       try {
         const off = reg.register({
           path,
           methods,
-          requestBody: 'streaming',
+          requestBody: needsStream ? 'streaming' : 'buffered',
           fetch: async (request) => {
             const origin = typeof request.url === 'string' ? new URL(request.url).origin : null;
             state.dshOrigin = origin;

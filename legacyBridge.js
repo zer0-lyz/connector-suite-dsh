@@ -11,7 +11,17 @@
 // 所以这里全部不带 Origin。
 
 const DEFAULT_TIMEOUT_MS = 15000;
-const TOOL_TIMEOUT_MS = 70000;
+// 单个工具的上限。WPS Mac 上有些工具要逐个跨进程访问文档对象（列样式、读格式
+// 之类），正常也要十几秒，所以不能压太短。
+//
+// 必须低于调用通道自己的 60 秒限制：外层设得比 60 秒长没有意义，通道会先掐断，
+// 那时报出来的是一句笼统的"命令超时"，看不出是哪个工具。所以这里给 55 秒，
+// 让插件自己先超时，才能报出工具名和调整办法。
+//
+// 工具内部的时间预算（budgetMs 之类）上限要再低一档（45 秒），保证它总能
+// 在外层超时之前自己停下来、把已经取到的部分结果交回来，而不是被外层掐断后
+// 什么都不剩。
+const TOOL_TIMEOUT_MS = 55000;
 
 /** 原版后台地址。可以用环境变量覆盖，方便测试或改端口。 */
 export const BRIDGES = [
@@ -58,6 +68,15 @@ export async function callBridge(bridgeId, path, { method = 'GET', body, timeout
     });
   } catch (error) {
     const reason = error?.name === 'AbortError' ? '响应超时' : (error?.message || '连接失败');
+    // 超时要说清楚是哪个工具、给了多久、怎么调，避免只看到一句"未响应"。
+    if (error?.name === 'AbortError' && path === '/api/deepseek/tool') {
+      const tool = body?.tool || '未知工具';
+      throw new Error(
+        `${bridge.label} 后台在 ${timeoutMs / 1000} 秒内没有返回 ${tool} 的结果。` +
+        `如果这个工具本来就很慢（列样式、读格式之类），可以调大它的 budgetMs 参数；` +
+        `如果它应该很快，多半是 ${bridge.label} 那边卡住了，打开文档点一下再试。`,
+      );
+    }
     throw new Error(`${bridge.label} 后台未响应（${reason}）。请确认它正在运行。`);
   } finally {
     clearTimeout(timer);

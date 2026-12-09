@@ -263,6 +263,16 @@ window.__ModuleLoader__.load({
         reg.rightTab = 'ok';
       } catch (err) { reg.rightTab = 'ERR ' + String(err && err.message || err); }
 
+      // 主面板页面：侧栏图标点了要能打开它。
+      // layout.selectPanel(panelId) 会先检查 main 槽里有没有这个 key，没有就抛
+      // `main panel "xxx" is not registered`，图标点了等于没点。这就是之前看不到界面的原因。
+      try {
+        ctx.slots.inject('main', () => ctx.slots.register({
+          name: 'main', key: PANEL_ID, locale: NS,
+        }, PanelSafe));
+        reg.main = 'ok';
+      } catch (err) { reg.main = 'ERR ' + String(err && err.message || err); }
+
       // 面板启动格子：入口图标，和「个人工作台」同一排。
       try {
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
@@ -270,6 +280,13 @@ window.__ModuleLoader__.load({
         }, PanelIcon));
         reg.panellist = 'ok';
       } catch (err) { reg.panellist = 'ERR ' + String(err && err.message || err); }
+
+      // 自检：确认点击图标这条路真的能走通，不等用户点了才发现。
+      try {
+        const registered = ctx.slots.entries('main').some((entry) => entry.options && entry.options.key === PANEL_ID);
+        reg.mainRegistered = registered;
+        if (!registered) reg.mainCheck = 'main 槽里没找到 ' + PANEL_ID;
+      } catch (err) { reg.mainCheck = 'ERR ' + String(err && err.message || err); }
 
       diag({ apply: reg });
 
