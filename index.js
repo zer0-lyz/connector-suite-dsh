@@ -7,7 +7,10 @@ export const name = 'connector-suite-dsh';
 // 注意：inject 里不要写不存在的服务名，否则整条插件会一直等待、加载不了。
 export const inject = ['connection'];
 
-export const Config = {};
+// 不要导出 Config。cordis 的 resolveConfig 写的是 `if (!runtime.Config) return config;
+// const result = runtime.Config["~standard"].validate(config)`，导出空对象会被当成有 schema，
+// 然后在取 ["~standard"] 时得到 undefined，抛 "Cannot read properties of undefined (reading 'validate')"。
+// 配置项直接从 apply(ctx, config) 的第二个参数读取。
 
 const state = { startedAt: new Date().toISOString(), dshOrigin: null, fixedPort: null, fixedPortError: null, lastSetupAt: null, lastSetupOk: null };
 
