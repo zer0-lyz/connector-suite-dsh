@@ -1,0 +1,24 @@
+{
+  "name": "@local/connector-suite-dsh",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Connector Suite 的 DeepSeek Harness 插件形态：在 DSH 进程内提供加载项接口，不依赖独立后台程序",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "routes.js",
+    "fixedPort.js",
+    "statusTool.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

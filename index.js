@@ -1,0 +1,73 @@
+import { handleConnectorFetch, ROUTE_PREFIX, listenFixedPort } from './routes.js';
+import { registerStatusTool } from './statusTool.js';
+
+export const name = 'connector-suite-dsh';
+// connection：路由登记（connection.fetch）和安全检查（requestRejection）都从这里拿。
+// 注意：inject 里不要写不存在的服务名，否则整条插件会一直等待、加载不了。
+export const inject = ['connection'];
+
+export const Config = {};
+
+const state = { startedAt: new Date().toISOString(), dshOrigin: null, fixedPort: null, fixedPortError: null };
+
+// 这几条接口各自登记一个精确路径（connection.fetch 只接受 /api 下的精确路径，不支持前缀）
+const DSH_PATHS = ['health', 'handshake', 'ping', 'echo'];
+
+export function apply(ctx, config = {}) {
+  const fixedPort = Number(config.fixedPort ?? 40260);
+
+  // 1. 在 DSH 自己的端口上登记接口
+  ctx.effect(() => {
+    const reg = ctx.connection && ctx.connection.fetch;
+    if (!reg || typeof reg.register !== 'function') {
+      ctx.logger?.warn?.('connector-suite: connection.fetch 不可用，DSH 路由未注册');
+      return () => {};
+    }
+    const disposers = [];
+    for (const name of DSH_PATHS) {
+      const path = `${ROUTE_PREFIX}/${name}`;
+      try {
+        const off = reg.register({
+          path,
+          methods: name === 'echo' ? ['POST'] : ['GET'],
+          requestBody: 'streaming',
+          fetch: async (request) => {
+            const origin = typeof request.url === 'string' ? new URL(request.url).origin : null;
+            state.dshOrigin = origin;
+            try {
+              return await handleConnectorFetch(request, { admit: (r) => ctx.connection.requestRejection?.(r), origin });
+            } catch (error) {
+              ctx.logger?.error?.(`connector-suite: ${error?.message || error}`);
+              return new Response(JSON.stringify({ ok: false, error: { code: 'INTERNAL', message: String(error?.message || error) } }), {
+                status: 500, headers: { 'content-type': 'application/json; charset=utf-8' },
+              });
+            }
+          },
+        });
+        disposers.push(off);
+      } catch (error) {
+        ctx.logger?.warn?.(`connector-suite: 路由登记失败 ${path}：${error?.message || error}`);
+      }
+    }
+    return async () => { for (const off of disposers) { try { await off(); } catch {} } };
+  }, 'connector-suite: dsh routes');
+
+  // 2. 占用固定端口，给加载项一个稳定地址
+  ctx.effect(() => {
+    let close;
+    let disposed = false;
+    listenFixedPort(fixedPort).then((fn) => {
+      if (disposed) return fn();
+      close = fn;
+      state.fixedPort = fixedPort;
+      ctx.logger?.info?.(`connector-suite: 固定端口 ${fixedPort} 已就绪`);
+    }).catch((error) => {
+      state.fixedPortError = String(error?.message || error);
+      ctx.logger?.warn?.(`connector-suite: 固定端口 ${fixedPort} 无法使用（${state.fixedPortError}），加载项将只能通过 DSH 端口访问`);
+    });
+    return () => { disposed = true; return close?.(); };
+  }, 'connector-suite: fixed port');
+
+  // 3. 状态查询工具
+  ctx.effect(() => registerStatusTool(ctx, state), 'connector-suite: status tool');
+}
