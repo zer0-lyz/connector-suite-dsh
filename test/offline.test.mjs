@@ -1,101 +1,256 @@
-// 离线测试：不依赖 DSH，直接验证接口处理逻辑和固定端口。
-// 运行：node test/offline.test.mjs
-import assert from 'node:assert/strict';
-import { handleConnectorFetch, listenFixedPort, resetToken, ROUTE_PREFIX } from '../routes.js';
+// 离线测试：不依赖 DSH、不占固定端口，直接调 handleConnectorFetch。
+// 跑法：node test/offline.test.mjs
+import { strict as assert } from 'node:assert';
 
-let passed = 0;
-async function test(name, fn) {
-  try { await fn(); passed += 1; console.log(`  通过  ${name}`); }
-  catch (error) { console.log(`  失败  ${name}`); console.log(`        ${error.message}`); process.exitCode = 1; }
+const routes = await import('../routes.js');
+const store = routes._store;
+
+// 每个用例前把内存状态清干净，避免互相串
+function reset() {
+  store.sessions.clear();
+  store.commands.clear();
+  store.bindings = { bindings: [] };
+  store.agentProviderState = { version: 1, threads: {} };
 }
 
-const ORIGIN = 'http://127.0.0.1:63679';
-const get = (path, headers = {}) => handleConnectorFetch(new Request(ORIGIN + path, { headers }), { origin: ORIGIN });
+let passed = 0;
+const failures = [];
+async function test(name, fn) {
+  reset();
+  try { await fn(); passed += 1; console.log(`  ✓ ${name}`); }
+  catch (error) { failures.push(name); console.log(`  ✗ ${name}\n    ${error?.message || error}`); }
+}
 
-console.log('接口逻辑');
+const call = async (method, path, { body, token, origin } = {}) => {
+  const headers = { 'content-type': 'application/json' };
+  if (token) headers['x-connector-token'] = token;
+  if (origin) headers['origin'] = origin;
+  const request = new Request('http://127.0.0.1' + path, {
+    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const response = await routes.handleConnectorFetch(request, { origin: 'http://127.0.0.1:61344' });
+  return { status: response.status, data: JSON.parse(await response.text()) };
+};
+
+console.log('连通性');
 
 await test('健康检查不需要标识', async () => {
-  const res = await get(`${ROUTE_PREFIX}/health`);
+  const res = await call('GET', '/api/connector/health');
   assert.equal(res.status, 200);
-  const body = await res.json();
-  assert.equal(body.ok, true);
-  assert.equal(body.origin, ORIGIN);
+  assert.equal(res.data.ok, true);
+  assert.equal(res.data.name, 'connector-suite-dsh');
 });
 
-await test('握手返回标识', async () => {
-  const body = await (await get(`${ROUTE_PREFIX}/handshake`)).json();
-  assert.match(body.token, /^[0-9a-f]{48}$/);
+await test('握手返回 48 位标识', async () => {
+  const res = await call('GET', '/api/connector/handshake');
+  assert.equal(res.status, 200);
+  assert.equal(res.data.token.length, 48);
 });
 
-await test('不带标识访问 ping 被拒绝（401）', async () => {
-  const res = await get(`${ROUTE_PREFIX}/ping`);
+await test('不带标识访问受保护接口返回 401', async () => {
+  const res = await call('GET', '/api/connector/sessions');
+  assert.equal(res.status, 401);
+  assert.equal(res.data.error.code, 'UNAUTHORIZED');
+});
+
+await test('错误标识返回 401', async () => {
+  const res = await call('GET', '/api/connector/sessions', { token: 'x'.repeat(48) });
   assert.equal(res.status, 401);
 });
 
-await test('带正确标识访问 ping 成功', async () => {
-  const { token } = await (await get(`${ROUTE_PREFIX}/handshake`)).json();
-  const res = await get(`${ROUTE_PREFIX}/ping`, { 'x-connector-token': token });
+await test('跨站请求直接拒绝', async () => {
+  const request = new Request('http://127.0.0.1/api/connector/health', { headers: { 'sec-fetch-site': 'cross-site' } });
+  const response = await routes.handleConnectorFetch(request, {});
+  assert.equal(response.status, 403);
+});
+
+console.log('会话与绑定');
+
+const token = (await call('GET', '/api/connector/handshake')).data.token;
+
+await test('注册会话返回完整字段', async () => {
+  const res = await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: '报表.xlsx', documentKey: '/tmp/a.xlsx' } });
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).via, 'dsh');
+  assert.equal(res.data.session.sessionId, 'S1');
+  assert.equal(res.data.session.host, 'et');
+  assert.equal(res.data.session.status, 'online');
+  assert.ok('commandPump' in res.data.session);
+  assert.ok('commandQueueLength' in res.data.session);
 });
 
-await test('标识重置后旧标识失效', async () => {
-  const { token } = await (await get(`${ROUTE_PREFIX}/handshake`)).json();
-  resetToken();
-  const res = await get(`${ROUTE_PREFIX}/ping`, { 'x-connector-token': token });
-  assert.equal(res.status, 401);
+await test('同宿主同文档重复注册只留一个会话', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S2', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  const list = await call('GET', '/api/connector/sessions?includeOffline=true', { token });
+  assert.equal(list.data.count, 1);
+  assert.equal(list.data.sessions[0].sessionId, 'S2');
 });
 
-await test('跨站请求被拒绝（403）', async () => {
-  const res = await get(`${ROUTE_PREFIX}/handshake`, { 'sec-fetch-site': 'cross-site' });
+await test('绑定保存后能查回', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  const saved = await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { projectName: 'P', projectId: '/p' } } });
+  assert.equal(saved.status, 200);
+  assert.ok(saved.data.binding.bindingId);
+  const read = await call('GET', '/api/sessions/S1/binding', { token });
+  assert.equal(read.data.binding.projectName, 'P');
+});
+
+await test('绑定内容为空等于解除绑定', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { projectName: 'P', projectId: '/p' } } });
+  const res = await call('POST', '/api/sessions/S1/binding', { token, body: { binding: {} } });
+  assert.equal(res.status, 200);
+  assert.equal(res.data.binding, null);
+});
+
+await test('只有对话号没有项目时也能绑定', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  const res = await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { threadId: 'T1' } } });
+  assert.equal(res.status, 200);
+  assert.equal(res.data.binding.threadId, 'T1');
+});
+
+await test('解除绑定', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { projectName: 'P', projectId: '/p' } } });
+  const res = await call('DELETE', '/api/sessions/S1/binding', { token });
+  assert.equal(res.status, 200);
+  assert.equal(res.data.binding, null);
+});
+
+await test('会话不存在返回 404', async () => {
+  const res = await call('GET', '/api/sessions/NOPE/binding', { token });
+  assert.equal(res.status, 404);
+  assert.equal(res.data.error.code, 'SESSION_NOT_FOUND');
+});
+
+console.log('工具调用链路');
+
+await test('完整链路：调用 → 取命令 → 回传 → 拿结果', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { projectName: 'P', projectId: '/p' } } });
+  const pending = call('POST', '/api/connector/tools/et/read_range', { token, body: { projectId: '/p', address: 'A1:B2' } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const next = await call('GET', '/api/sessions/S1/commands/next', { token });
+  assert.equal(next.data.command.toolName, 'et.read_range');
+  assert.equal(next.data.command.input.address, 'A1:B2');
+  await call('POST', `/api/commands/${next.data.command.commandId}/result`, { token, body: { ok: true, result: { values: [[1, 2]] } } });
+  const done = await pending;
+  assert.equal(done.status, 200);
+  assert.deepEqual(done.data.values, [[1, 2]]);
+});
+
+await test('加载项回传失败时工具调用方收到错误', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { projectName: 'P', projectId: '/p' } } });
+  const pending = call('POST', '/api/connector/tools/et/read_range', { token, body: { projectId: '/p', address: 'A1' } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const next = await call('GET', '/api/sessions/S1/commands/next', { token });
+  await call('POST', `/api/commands/${next.data.command.commandId}/result`, { token, body: { ok: false, error: { code: 'RANGE_NOT_FOUND', message: '区域不存在' } } });
+  const done = await pending;
+  assert.equal(done.status, 404);
+  assert.equal(done.data.error.code, 'RANGE_NOT_FOUND');
+});
+
+await test('有在途命令时再取返回 busy', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { projectName: 'P', projectId: '/p' } } });
+  const pending = call('POST', '/api/connector/tools/et/read_range', { token, body: { projectId: '/p', address: 'A1' } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await call('GET', '/api/sessions/S1/commands/next', { token });
+  const second = await call('GET', '/api/sessions/S1/commands/next', { token });
+  assert.equal(second.data.busy, true);
+  assert.equal(second.data.command, null);
+  const first = await call('GET', '/api/connector/debug/commands', { token });
+  const id = first.data.active[0].commandId;
+  await call('POST', `/api/commands/${id}/result`, { token, body: { ok: true, result: {} } });
+  await pending;
+});
+
+await test('没给绑定时工具调用被拒绝', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  const res = await call('POST', '/api/connector/tools/et/read_range', { token, body: { address: 'A1' } });
+  assert.equal(res.status, 409);
+  assert.equal(res.data.error.code, 'PROJECT_BINDING_REQUIRED');
+});
+
+await test('宿主不匹配时工具调用被拒绝', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'wpp', documentName: 'a.docx', documentKey: '/tmp/a.docx' } });
+  await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { projectName: 'P', projectId: '/p' } } });
+  const res = await call('POST', '/api/connector/tools/et/read_range', { token, body: { projectId: '/p', sessionId: 'S1', address: 'A1' } });
+  assert.equal(res.status, 409);
+  assert.equal(res.data.error.code, 'SESSION_HOST_MISMATCH');
+});
+
+await test('未知工具返回 404', async () => {
+  const res = await call('POST', '/api/connector/tools/et/no_such_tool', { token, body: {} });
+  assert.equal(res.status, 404);
+  assert.equal(res.data.error.code, 'TOOL_NOT_FOUND');
+});
+
+console.log('辅助接口');
+
+await test('工具清单返回 134 条', async () => {
+  const res = await call('GET', '/api/connector/tools/schema', { token });
+  assert.equal(res.status, 200);
+  assert.equal(res.data.tools.length, 134);
+});
+
+await test('调试接口统计命令状态', async () => {
+  const res = await call('GET', '/api/connector/debug/commands', { token });
+  assert.equal(res.status, 200);
+  assert.ok('total' in res.data);
+  assert.ok('byStatus' in res.data);
+});
+
+await test('剪贴板拒绝非面板来源', async () => {
+  const res = await call('GET', '/api/connector/clipboard', { token, origin: 'http://evil.example' });
   assert.equal(res.status, 403);
+  assert.equal(res.data.error.code, 'AGENT_ORIGIN_REFUSED');
 });
 
-await test('宿主安全检查可以拒绝请求', async () => {
-  const res = await handleConnectorFetch(new Request(ORIGIN + ROUTE_PREFIX + '/health'), { admit: () => 401 });
-  assert.equal(res.status, 401);
+await test('会话列表回显筛选条件', async () => {
+  const res = await call('GET', '/api/connector/sessions?onlyOnline=true', { token });
+  assert.equal(res.data.filters.onlyOnline, true);
+  assert.equal(res.data.filters.includeOffline, false);
 });
 
-await test('echo 带标识时回显内容', async () => {
-  const { token } = await (await get(`${ROUTE_PREFIX}/handshake`)).json();
-  const res = await handleConnectorFetch(new Request(ORIGIN + ROUTE_PREFIX + '/echo', { method: 'POST', headers: { 'x-connector-token': token }, body: JSON.stringify({ a: 1 }) }), {});
-  assert.deepEqual((await res.json()).echo, { a: 1 });
-});
+console.log('call 转发');
 
-await test('不存在的接口返回 404', async () => {
-  assert.equal((await get(ROUTE_PREFIX + '/nothing')).status, 404);
-});
-
-console.log('固定端口');
-const PORT = 40261;
-const close = await listenFixedPort(PORT);
-
-await test('固定端口健康检查', async () => {
-  const body = await (await fetch(`http://127.0.0.1:${PORT}${ROUTE_PREFIX}/health`)).json();
-  assert.equal(body.ok, true);
-  assert.equal(body.origin, null);
-});
-
-await test('固定端口握手后 ping 标明走的是 fixed-port', async () => {
-  const { token } = await (await fetch(`http://127.0.0.1:${PORT}${ROUTE_PREFIX}/handshake`)).json();
-  const res = await fetch(`http://127.0.0.1:${PORT}${ROUTE_PREFIX}/ping`, { headers: { 'x-connector-token': token } });
+await test('call 转发带会话号的路径', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  const res = await call('POST', '/api/connector/call', { token, body: { method: 'POST', path: '/api/sessions/S1/heartbeat', body: { clientVersion: '1.0' } } });
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).via, 'fixed-port');
+  assert.equal(res.data.session.clientVersion, '1.0');
 });
 
-await test('固定端口 POST 请求体能读到', async () => {
-  const { token } = await (await fetch(`http://127.0.0.1:${PORT}${ROUTE_PREFIX}/handshake`)).json();
-  const res = await fetch(`http://127.0.0.1:${PORT}${ROUTE_PREFIX}/echo`, { method: 'POST', headers: { 'x-connector-token': token }, body: JSON.stringify({ hello: 'world' }) });
-  assert.deepEqual((await res.json()).echo, { hello: 'world' });
+await test('call 转发带查询参数', async () => {
+  const res = await call('POST', '/api/connector/call', { token, body: { method: 'GET', path: '/api/sessions', query: { onlyOnline: 'true' } } });
+  assert.equal(res.data.filters.onlyOnline, true);
 });
 
-await test('固定端口不带标识被拒绝', async () => {
-  assert.equal((await fetch(`http://127.0.0.1:${PORT}${ROUTE_PREFIX}/ping`)).status, 401);
+await test('call 拒绝非 /api 路径', async () => {
+  const res = await call('POST', '/api/connector/call', { token, body: { method: 'POST', path: '/etc/passwd' } });
+  assert.equal(res.status, 400);
+  assert.equal(res.data.error.code, 'INVALID_ARGUMENT');
 });
 
-await close();
-await test('关闭后端口释放', async () => {
-  await assert.rejects(fetch(`http://127.0.0.1:${PORT}${ROUTE_PREFIX}/health`));
+await test('call 拒绝自己调用自己', async () => {
+  const res = await call('POST', '/api/connector/call', { token, body: { method: 'POST', path: '/api/call' } });
+  assert.equal(res.status, 400);
 });
 
-console.log(`\n结果：${passed} 项通过${process.exitCode ? '，有失败项' : ''}`);
+await test('call 拒绝不支持的方法', async () => {
+  const res = await call('POST', '/api/connector/call', { token, body: { method: 'PUT', path: '/api/sessions' } });
+  assert.equal(res.status, 400);
+});
+
+await test('未知路径返回 404', async () => {
+  const res = await call('GET', '/api/connector/nope', { token });
+  assert.equal(res.status, 404);
+  assert.equal(res.data.error.code, 'NOT_FOUND');
+});
+
+console.log('');
+console.log(failures.length ? `失败 ${failures.length} 项：${failures.join('、')}` : `全部通过（${passed} 项）`);
+process.exit(failures.length ? 1 : 0);

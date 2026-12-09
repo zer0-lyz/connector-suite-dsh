@@ -1,4 +1,6 @@
-import { handleConnectorFetch, ROUTE_PREFIX, listenFixedPort } from './routes.js';
+import {
+  handleConnectorFetch, ROUTE_PREFIX, listenFixedPort, ensureLoaded, loadTools,
+} from './routes.js';
 import { registerStatusTool } from './statusTool.js';
 import { registerSetupTools } from './setupTool.js';
 
@@ -12,10 +14,32 @@ export const inject = ['connection'];
 // 然后在取 ["~standard"] 时得到 undefined，抛 "Cannot read properties of undefined (reading 'validate')"。
 // 配置项直接从 apply(ctx, config) 的第二个参数读取。
 
-const state = { startedAt: new Date().toISOString(), dshOrigin: null, fixedPort: null, fixedPortError: null, lastSetupAt: null, lastSetupOk: null };
+const state = {
+  startedAt: new Date().toISOString(),
+  dshOrigin: null,
+  fixedPort: null,
+  fixedPortError: null,
+  lastSetupAt: null,
+  lastSetupOk: null,
+};
 
-// 这几条接口各自登记一个精确路径（connection.fetch 只接受 /api 下的精确路径，不支持前缀）
-const DSH_PATHS = ['health', 'handshake', 'ping', 'echo'];
+// DSH 端口上只登记静态路径。带会话号或命令号的接口（如 /api/sessions/{id}/heartbeat）
+// 在 DSH 的 connection.fetch 里没法用占位符登记，这些走固定端口，加载项本来就走那边。
+// 需要从 DSH 端口访问任意接口时，用 /api/connector/call 转发。
+const DSH_ROUTES = [
+  ['health', ['GET']],
+  ['handshake', ['GET']],
+  ['ping', ['GET']],
+  ['echo', ['POST']],
+  ['tools/schema', ['GET']],
+  ['debug/commands', ['GET']],
+  ['clipboard', ['GET', 'POST']],
+  ['sessions', ['GET']],
+  ['sessions/register', ['POST']],
+  ['deepseek/sessions', ['POST']],
+  ['deepseek/tool', ['POST']],
+  ['call', ['POST']],
+];
 
 export function apply(ctx, config = {}) {
   const fixedPort = Number(config.fixedPort ?? 40260);
@@ -28,12 +52,12 @@ export function apply(ctx, config = {}) {
       return () => {};
     }
     const disposers = [];
-    for (const name of DSH_PATHS) {
+    for (const [name, methods] of DSH_ROUTES) {
       const path = `${ROUTE_PREFIX}/${name}`;
       try {
         const off = reg.register({
           path,
-          methods: name === 'echo' ? ['POST'] : ['GET'],
+          methods,
           requestBody: 'streaming',
           fetch: async (request) => {
             const origin = typeof request.url === 'string' ? new URL(request.url).origin : null;
@@ -80,4 +104,17 @@ export function apply(ctx, config = {}) {
     officeBaseUrl: config.officeBaseUrl,
     wpsAddinUrl: config.wpsAddinUrl,
   }), 'connector-suite: setup tools');
+
+  // 5. 启动时读磁盘上的绑定和对话状态，并预热工具清单
+  ctx.effect(() => {
+    ensureLoaded().then(
+      () => ctx.logger?.info?.('connector-suite: 绑定数据已载入'),
+      (error) => ctx.logger?.warn?.(`connector-suite: 绑定数据载入失败：${error?.message || error}`),
+    );
+    loadTools().then(
+      (tools) => ctx.logger?.info?.(`connector-suite: 工具清单 ${tools.length} 条`),
+      () => {},
+    );
+    return () => {};
+  }, 'connector-suite: preload');
 }
