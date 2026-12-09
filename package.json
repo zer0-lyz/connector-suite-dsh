@@ -29,7 +29,8 @@
     "assets/office/manifest.xml",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "skills/**"
   ],
   "dsh": {
     "manifestVersion": 1,

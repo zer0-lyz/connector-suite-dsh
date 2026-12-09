@@ -14,8 +14,18 @@ import { mkdir, readFile, writeFile, copyFile, readdir, rename } from 'node:fs/p
 
 const run = promisify(execFile);
 
-const DEFAULT_OFFICE_BASE_URL = 'https://localhost:40116';
-const DEFAULT_WPS_ADDIN_URL = 'http://127.0.0.1:3891';
+// 插件自己提供加载项页面和接口，所以这两个默认地址必须是插件自己的固定端口，
+// 不能是原版后台的（40116 / 3891）。WPS 加载项是普通 http 页面，不需要 https。
+const DEFAULT_OFFICE_BASE_URL = 'https://localhost:40261';
+const DEFAULT_WPS_ADDIN_URL = 'http://127.0.0.1:40260';
+
+// 清单里可能残留的历史服务地址。随插件分发的那份清单已经是插件端口，
+// 但用户机器上旧版本写进去的清单、以及测试用的样例清单仍是原版地址，
+// 所以写入前对每个已知地址都改一遍，而不是只认一个。
+const LEGACY_OFFICE_BASE_URLS = [
+  'https://localhost:40116',
+  'http://127.0.0.1:40115',
+];
 
 /**
  * 按主目录算出所有目标位置。
@@ -174,11 +184,25 @@ export function rewriteManifestBase(text, fromBase, toBase) {
   return text.replace(new RegExp(esc(fromBase), 'g'), toBase);
 }
 
+/**
+ * 把清单里的服务地址统一换成目标地址。
+ * 逐个改写会在改写链上串味（40116 → 40261 → 40260），所以合成一个正则一次替换完。
+ */
+function applyManifestBase(text, toBase) {
+  const bases = [...new Set([DEFAULT_OFFICE_BASE_URL, ...LEGACY_OFFICE_BASE_URLS])]
+    .filter((base) => base && base !== toBase);
+  if (!bases.length) return text;
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // 长的排前面，避免短地址先吃掉长地址的前缀。
+  const pattern = bases.sort((a, b) => b.length - a.length).map(esc).join('|');
+  return text.replace(new RegExp(pattern, 'g'), toBase);
+}
+
 export async function installOfficeManifest({ manifestText, officeBaseUrl, home }) {
   const p = resolvePaths(home);
   const addinId = ADDIN_ID_RE.exec(manifestText)?.[1]?.trim();
   if (!addinId) return { ok: false, reason: '清单文件里找不到 <Id>' };
-  const text = rewriteManifestBase(manifestText, DEFAULT_OFFICE_BASE_URL, officeBaseUrl);
+  const text = applyManifestBase(manifestText, officeBaseUrl);
   const results = [];
 
   for (const dir of p.officeWef) {

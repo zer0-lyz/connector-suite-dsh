@@ -106,8 +106,21 @@ const applyUpdateButton = document.getElementById("applyUpdate");
 const skipUpdateButton = document.getElementById("skipUpdate");
 const tabPanels = Array.from(document.querySelectorAll(".tab-panel"));
 
-let bridgeUrl = localStorage.getItem("officeConnectorBridgeUrl") || "https://localhost:40116";
-const connectorPlatformUrl = (localStorage.getItem("connectorSuiteProductUrl") || "http://127.0.0.1:40315").replace(/\/$/, "");
+// 加载项页面本身由插件的固定端口提供，所以接口地址直接取当前页面的 origin：
+// https 页面调 https、http 页面调 http，既不会混内容，也不必在代码里记端口号。
+// 排查问题时仍可用 localStorage（键名沿用原版，保持向后兼容）或 window 上的覆盖值临时改指向。
+const ADDON_FALLBACK_ORIGIN = "https://localhost:40261";
+function resolveAddonBaseUrl(storageKey, windowKey) {
+  const manual = String(localStorage.getItem(storageKey) || window[windowKey] || "").trim();
+  if (manual) return manual.replace(/\/$/, "");
+  // file:// 之类的环境里 location.origin 是字符串 "null"，拿不到可用地址，只能退回兜底值。
+  const origin = String(location.origin || "");
+  const usable = /^https?:\/\//.test(origin) ? origin : ADDON_FALLBACK_ORIGIN;
+  return usable.replace(/\/$/, "");
+}
+
+let bridgeUrl = resolveAddonBaseUrl("officeConnectorBridgeUrl", "__officeConnectorBridgeUrl");
+const connectorPlatformUrl = resolveAddonBaseUrl("connectorSuiteProductUrl", "__connectorSuiteProductUrl");
 let sessionId = localStorage.getItem("officeConnectorSessionId") || crypto.randomUUID();
 let token = localStorage.getItem("officeConnectorSessionToken") || "";
 let host = "";
@@ -2274,18 +2287,59 @@ async function executeOfficeCommand(command) {
   return null;
 }
 
+// 插件版后台对 /api/* 强制校验访问标识（handshake 换 token）。
+// 握手本身不带 token，其余请求都要带；拿到过就复用，401 时重握一次再重试。
+let handshakePromise = null;
+async function handshake() {
+  if (handshakePromise) return handshakePromise;
+  handshakePromise = (async () => {
+    try {
+      const res = await fetch(`${bridgeUrl}/api/handshake`, { headers: { "content-type": "application/json" } });
+      const json = await res.json();
+      if (json && json.token) {
+        token = String(json.token);
+        localStorage.setItem("officeConnectorSessionToken", token);
+      }
+      return token;
+    } catch {
+      return token;
+    } finally {
+      handshakePromise = null;
+    }
+  })();
+  return handshakePromise;
+}
+
 async function request(path, options = {}) {
-  const headers = { "content-type": "application/json", ...(options.headers || {}) };
-  if (token) headers.authorization = `Bearer ${token}`;
-  const res = await fetch(`${bridgeUrl}${path}`, { ...options, headers });
+  const send = async (bearer) => {
+    const headers = { "content-type": "application/json", ...(options.headers || {}) };
+    if (bearer) headers.authorization = `Bearer ${bearer}`;
+    return fetch(`${bridgeUrl}${path}`, { ...options, headers });
+  };
+  if (!token && !path.startsWith("/api/handshake")) await handshake();
+  let res = await send(token);
+  // 插件重启会换 token，旧 token 立刻失效。重握一次再试，避免整个注册链路卡死。
+  if (res.status === 401 && !path.startsWith("/api/handshake")) {
+    token = "";
+    await handshake();
+    res = await send(token);
+  }
   const json = await res.json();
   if (!res.ok || json.ok === false) {
     const error = new Error(json.error?.message || `HTTP ${res.status}`);
     error.code = json.error?.code || `HTTP_${res.status}`;
     error.details = json.error?.details || null;
+    // 记下真实状态码：聊天类接口在插件侧会返回 501，调用方要靠它换成引导文案而不是抛看不懂的报错。
+    error.httpStatus = res.status;
     throw error;
   }
   return json;
+}
+
+// 插件不提供加载项内聊天，这几个接口固定 501。给用户一句能照做的提示，别把 HTTP 501 原样甩出来。
+const CHAT_UNAVAILABLE_HINT = "此功能由 DSH 对话提供，请在对话里直接说";
+function isChatUnavailable(error) {
+  return Number(error?.httpStatus) === 501;
 }
 
 function isRecoverableSessionError(error) {
@@ -2782,7 +2836,14 @@ async function fetchAgentHistory({ force = false } = {}) {
     else setAgentStatus("已同步", "ok");
     renderAgentMessages();
   } catch (error) {
-    if (error.code === "AGENT_THREAD_BINDING_REQUIRED") {
+    if (isChatUnavailable(error)) {
+      // 插件侧不提供加载项内聊天：把 501 换成引导文案，并清掉可能残留的旧消息避免误以为历史还在。
+      agentHistoryMessages = [];
+      agentPendingText = "";
+      setAgentStatus("请在对话里操作", "error");
+      renderAgentMessages();
+      appendAgentMessage("system", CHAT_UNAVAILABLE_HINT);
+    } else if (error.code === "AGENT_THREAD_BINDING_REQUIRED") {
       setAgentStatus("未绑定对话", "error");
     } else if (error.code === "AGENT_DESKTOP_SYNC_REQUIRED") {
       agentHistoryMessages = [];
@@ -2897,13 +2958,20 @@ async function sendAgentInstruction() {
     log("agent message sent", { threadId: json.threadId, created: Boolean(json.binding?.threadId), run: json.run });
   } catch (error) {
     agentPendingText = "";
-    if (error.code === "AGENT_THREAD_NOT_FOUND") {
-      setAgentStatus("需重新绑定", "error");
-      showAgentRecovery(error);
+    if (isChatUnavailable(error)) {
+      // 501 表示插件不提供加载项内聊天：别把"发送失败：HTTP 501"甩给用户，给一句能照做的引导。
+      setAgentStatus("请在对话里操作", "error");
+      renderAgentMessages();
+      appendAgentMessage("system", CHAT_UNAVAILABLE_HINT);
     } else {
-      setAgentStatus("发送失败", "error");
+      if (error.code === "AGENT_THREAD_NOT_FOUND") {
+        setAgentStatus("需重新绑定", "error");
+        showAgentRecovery(error);
+      } else {
+        setAgentStatus("发送失败", "error");
+      }
+      appendAgentMessage("system", `发送失败：${error.message}`);
     }
-    appendAgentMessage("system", `发送失败：${error.message}`);
     log("agent message failed", { code: error.code, message: error.message, details: error.details || null });
   } finally {
     updateAgentActionState();
@@ -2919,7 +2987,12 @@ async function stopAgent() {
     setAgentStatus("已停止", "idle");
     await fetchAgentHistory();
   } catch (error) {
-    setAgentStatus("停止失败", "error");
+    if (isChatUnavailable(error)) {
+      setAgentStatus("请在对话里操作", "error");
+      appendAgentMessage("system", CHAT_UNAVAILABLE_HINT);
+    } else {
+      setAgentStatus("停止失败", "error");
+    }
     log("agent stop failed", { code: error.code, message: error.message });
   } finally {
     updateAgentActionState();
@@ -8954,10 +9027,14 @@ async function heartbeat() {
 }
 
 saveBridgeButton.addEventListener("click", () => {
-  bridgeUrl = bridgeInput.value.trim().replace(/\/$/, "");
-  localStorage.setItem("officeConnectorBridgeUrl", bridgeUrl);
+  // 留空表示"回到自动解析"，这样把覆盖值清掉就能恢复默认行为，而不是卡在一个写错的地址上。
+  const manual = bridgeInput.value.trim().replace(/\/$/, "");
+  if (manual) localStorage.setItem("officeConnectorBridgeUrl", manual);
+  else localStorage.removeItem("officeConnectorBridgeUrl");
+  bridgeUrl = resolveAddonBaseUrl("officeConnectorBridgeUrl", "__officeConnectorBridgeUrl");
+  bridgeInput.value = bridgeUrl;
   loadBindingOptions();
-  log("bridge url saved", { bridgeUrl });
+  log("bridge url saved", { bridgeUrl, manual: Boolean(manual) });
 });
 
 checkUpdateButton.addEventListener("click", () => {

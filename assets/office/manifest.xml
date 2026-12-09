@@ -10,9 +10,9 @@
   <DefaultLocale>zh-CN</DefaultLocale>
   <DisplayName DefaultValue="Office Connector" />
   <Description DefaultValue="Bridge current Office documents to local agents." />
-    <IconUrl DefaultValue="https://localhost:40116/addin/assets/icon-32.png?v=20261201-dsh-binding-fix.1" />
-    <HighResolutionIconUrl DefaultValue="https://localhost:40116/addin/assets/icon-64.png?v=20261201-dsh-binding-fix.1" />
-  <SupportUrl DefaultValue="https://localhost:40116/health" />
+    <IconUrl DefaultValue="https://localhost:40261/addin/assets/icon-32.png?v=20261201-dsh-binding-fix.1" />
+    <HighResolutionIconUrl DefaultValue="https://localhost:40261/addin/assets/icon-64.png?v=20261201-dsh-binding-fix.1" />
+  <SupportUrl DefaultValue="https://localhost:40261/health" />
   <Hosts>
     <Host Name="Workbook" />
     <Host Name="Document" />
@@ -23,7 +23,7 @@
     </Sets>
   </Requirements>
   <DefaultSettings>
-    <SourceLocation DefaultValue="https://localhost:40116/addin/taskpane.html?v=20261201-dsh-binding-fix.1" />
+    <SourceLocation DefaultValue="https://localhost:40261/addin/taskpane.html?v=20261201-dsh-binding-fix.1" />
   </DefaultSettings>
   <Permissions>ReadWriteDocument</Permissions>
   <VersionOverrides xmlns="http://schemas.microsoft.com/office/taskpaneappversionoverrides" xsi:type="VersionOverridesV1_0">
@@ -209,17 +209,17 @@
     </Hosts>
     <Resources>
       <bt:Images>
-        <bt:Image id="Icon.16" DefaultValue="https://localhost:40116/addin/assets/icon-16.png?v=20261201-dsh-binding-fix.1" />
-        <bt:Image id="Icon.32" DefaultValue="https://localhost:40116/addin/assets/icon-32.png?v=20261201-dsh-binding-fix.1" />
-        <bt:Image id="Icon.80" DefaultValue="https://localhost:40116/addin/assets/icon-80.png?v=20261201-dsh-binding-fix.1" />
+        <bt:Image id="Icon.16" DefaultValue="https://localhost:40261/addin/assets/icon-16.png?v=20261201-dsh-binding-fix.1" />
+        <bt:Image id="Icon.32" DefaultValue="https://localhost:40261/addin/assets/icon-32.png?v=20261201-dsh-binding-fix.1" />
+        <bt:Image id="Icon.80" DefaultValue="https://localhost:40261/addin/assets/icon-80.png?v=20261201-dsh-binding-fix.1" />
       </bt:Images>
       <bt:Urls>
-        <bt:Url id="Taskpane.Url" DefaultValue="https://localhost:40116/addin/taskpane.html?v=20261201-dsh-binding-fix.1" />
-        <bt:Url id="AgentPane.Url" DefaultValue="https://localhost:40116/addin/taskpane.html?tab=agent&amp;v=20261120-binding-parity.1" />
-        <bt:Url id="BindingPane.Url" DefaultValue="https://localhost:40116/addin/taskpane.html?tab=binding&amp;v=20261120-binding-parity.1" />
-        <bt:Url id="TableSyncPane.Url" DefaultValue="https://localhost:40116/addin/taskpane.html?tab=sync&amp;v=20261120-binding-parity.1" />
-        <bt:Url id="TableFormatPane.Url" DefaultValue="https://localhost:40116/addin/taskpane.html?tab=table-format&amp;v=20261120-binding-parity.1" />
-        <bt:Url id="GetStarted.Url" DefaultValue="https://localhost:40116/health" />
+        <bt:Url id="Taskpane.Url" DefaultValue="https://localhost:40261/addin/taskpane.html?v=20261201-dsh-binding-fix.1" />
+        <bt:Url id="AgentPane.Url" DefaultValue="https://localhost:40261/addin/taskpane.html?tab=agent&amp;v=20261120-binding-parity.1" />
+        <bt:Url id="BindingPane.Url" DefaultValue="https://localhost:40261/addin/taskpane.html?tab=binding&amp;v=20261120-binding-parity.1" />
+        <bt:Url id="TableSyncPane.Url" DefaultValue="https://localhost:40261/addin/taskpane.html?tab=sync&amp;v=20261120-binding-parity.1" />
+        <bt:Url id="TableFormatPane.Url" DefaultValue="https://localhost:40261/addin/taskpane.html?tab=table-format&amp;v=20261120-binding-parity.1" />
+        <bt:Url id="GetStarted.Url" DefaultValue="https://localhost:40261/health" />
       </bt:Urls>
       <bt:ShortStrings>
         <bt:String id="Tab.Label" DefaultValue="Connector" />

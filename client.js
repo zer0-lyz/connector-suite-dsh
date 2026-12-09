@@ -60,6 +60,8 @@ window.__ModuleLoader__.load({
       tag: { fontSize: 11, padding: '1px 6px', borderRadius: 4, background: 'var(--dsw-alias-fill-l2,#f2f2f2)', color: 'var(--dsw-alias-label-secondary,#666)', flexShrink: 0 },
       btn: { fontSize: 12, padding: '4px 10px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-l1,#ddd)', background: 'transparent', color: 'inherit', cursor: 'pointer', flexShrink: 0 },
       btnPrimary: { fontSize: 12, padding: '4px 10px', borderRadius: 6, border: 'none', background: 'var(--dsw-alias-state-info-primary,#2f6fed)', color: '#fff', cursor: 'pointer', flexShrink: 0 },
+      // 解绑按钮：和「绑定」并排放在同一行，颜色用中性灰，避免和主操作抢视线。
+      btnGhost: { fontSize: 12, padding: '4px 10px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-l1,#ddd)', background: 'transparent', color: 'var(--dsw-alias-label-secondary,#666)', cursor: 'pointer', flexShrink: 0 },
       errorBox: { border: '1px solid var(--dsw-alias-state-error-primary,#c0392b)', borderRadius: 8, padding: 10, marginBottom: 10 },
       warnBox: { border: '1px solid var(--dsw-alias-border-l1,#e5e5e5)', borderRadius: 8, padding: 10, marginBottom: 10, background: 'var(--dsw-alias-fill-l1,#fafafa)' },
       pre: { whiteSpace: 'pre-wrap', fontSize: 11, lineHeight: 1.5, margin: 0, wordBreak: 'break-all' },
@@ -268,12 +270,13 @@ window.__ModuleLoader__.load({
         }
       };
 
-      const unbind = async () => {
+      // 解绑：给了 sessionId 只解这一个文档，不给就全解。
+      const unbind = async (sessionId) => {
         if (!threadId) return;
         setBusy(true);
         try {
-          await callPane('/pane/unbind', { threadId });
-          toast2('已解除绑定', 'ok');
+          await callPane('/pane/unbind', sessionId ? { threadId, sessionId } : { threadId });
+          toast2(sessionId ? '已解绑这个文档' : '已解除全部绑定', 'ok');
           await refresh(threadId);
         } catch (err) {
           toast2('解绑失败：' + String(err && err.message || err), 'danger');
@@ -351,9 +354,14 @@ window.__ModuleLoader__.load({
             h('span', { style: S.docName, title: d.documentKey || d.documentName || '' }, d.documentName || '（未命名）'),
             d.boundToThisThread
               ? h('span', { style: S.badge }, '已绑定')
-              : h('button', { style: S.btnPrimary, onClick: () => bind(d.sessionId), disabled: busy || !threadId }, '绑定'))),
-          bound.length > 0 && h('div', { style: { marginTop: 8 } },
-            h('button', { style: S.btn, onClick: unbind, disabled: busy }, '解除本对话的绑定'))),
+              : h('button', { style: S.btnPrimary, onClick: () => bind(d.sessionId), disabled: busy || !threadId }, '绑定'),
+            // 解绑就放在这一行，只影响这一个文档。已绑定时才出现，没绑定时没有可解的东西。
+            d.boundToThisThread && h('button', {
+              style: S.btnGhost, onClick: () => unbind(d.sessionId), disabled: busy || !threadId, title: '只解除这个文档与当前对话的绑定',
+            }, '解绑'))),
+          // 只有绑了两个以上才需要"全部解绑"；只有一个时逐行解绑就够了，底部再放一个按钮是重复。
+          bound.length > 1 && h('div', { style: { marginTop: 8 } },
+            h('button', { style: S.btn, onClick: () => unbind(), disabled: busy }, '全部解绑'))),
 
         h('div', { style: S.hint },
           '绑定后，在这个对话里直接说「读一下 A1 到 B10」就能操作文档。'));

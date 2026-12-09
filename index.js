@@ -1,5 +1,7 @@
+import { join } from 'node:path';
+import { homedir } from 'node:os';
 import {
-  handleConnectorFetch, ROUTE_PREFIX, listenFixedPort, ensureLoaded, loadTools,
+  handleConnectorFetch, ROUTE_PREFIX, listenFixedPort, listenFixedPortHttps, ensureLoaded, loadTools,
 } from './routes.js';
 import { registerStatusTool } from './statusTool.js';
 import { registerSetupTools } from './setupTool.js';
@@ -22,9 +24,16 @@ const state = {
   dshOrigin: null,
   fixedPort: null,
   fixedPortError: null,
+  // Office 加载项只认 https，证书缺失时这里记原因。http 端口照常工作，只影响 Office 侧。
+  httpsPort: null,
+  httpsPortError: null,
   lastSetupAt: null,
   lastSetupOk: null,
 };
+
+// 一键配置把证书生成在这个目录，和原版 bridge 用同一对，Office 侧已经信任过它。
+const CERT_DIR = process.env.OFFICE_CONNECTOR_CERT_DIR || join(homedir(), '.local/share/office-connector/certs');
+const HTTPS_PORT = 40261;
 
 // DSH 端口上只登记静态路径。带会话号或命令号的接口（如 /api/sessions/{id}/heartbeat）
 // 在 DSH 的 connection.fetch 里没法用占位符登记，这些走固定端口，加载项本来就走那边。
@@ -117,20 +126,41 @@ export function apply(ctx, config = {}) {
     return () => { disposed = true; return close?.(); };
   }, 'connector-suite: fixed port');
 
-  // 3. 状态查询工具
+  // 3. 再开一条 https：Office 的 manifest 里写死了 https://localhost:40261，不给 tls 就加载不出任务窗格。
+  //    证书读不到不崩——WPS 侧走 http 仍然可用，只把原因记进 state.httpsPortError 让人能查。
+  ctx.effect(() => {
+    let close;
+    let disposed = false;
+    listenFixedPortHttps(HTTPS_PORT, {
+      certPath: join(CERT_DIR, 'localhost.pem'),
+      keyPath: join(CERT_DIR, 'localhost-key.pem'),
+    }).then((fn) => {
+      if (disposed) return fn();
+      close = fn;
+      state.httpsPort = HTTPS_PORT;
+      state.httpsPortError = null;
+      ctx.logger?.info?.(`connector-suite: https 端口 ${HTTPS_PORT} 已就绪`);
+    }).catch((error) => {
+      state.httpsPortError = String(error?.message || error);
+      ctx.logger?.warn?.(`connector-suite: https 端口 ${HTTPS_PORT} 未启用（${state.httpsPortError}），Office 加载项无法加载，WPS 侧不受影响`);
+    });
+    return () => { disposed = true; return close?.(); };
+  }, 'connector-suite: https port');
+
+  // 4. 状态查询工具
   ctx.effect(() => registerStatusTool(ctx, state), 'connector-suite: status tool');
 
-  // 4. 配置工具：检查配置状态、执行一键配置
+  // 5. 配置工具：检查配置状态、执行一键配置
   ctx.effect(() => registerSetupTools(ctx, state, {
     officeBaseUrl: config.officeBaseUrl,
     wpsAddinUrl: config.wpsAddinUrl,
   }), 'connector-suite: setup tools');
 
-  // 5. 对话侧绑定：列出打开的文档、绑定到当前对话、解除绑定。
+  // 6. 对话侧绑定：列出打开的文档、绑定到当前对话、解除绑定。
   //    用户不用再回 WPS/Office 面板点"保存项目绑定"。
   ctx.effect(() => registerBindTools(ctx, state), 'connector-suite: bind tools');
 
-  // 6. 文档读写工具：绑定后直接读写 WPS 表格/文字。
+  // 7. 文档读写工具：绑定后直接读写 WPS 表格/文字。
   //    登记要读工具清单，所以是异步的；失败只记日志，不影响其它部分。
   ctx.effect(() => {
     let dispose = () => {};
@@ -144,7 +174,7 @@ export function apply(ctx, config = {}) {
     return () => { disposed = true; return dispose(); };
   }, 'connector-suite: document tools');
 
-  // 7. 启动时读磁盘上的绑定和对话状态，并预热工具清单
+  // 8. 启动时读磁盘上的绑定和对话状态，并预热工具清单
   ctx.effect(() => {
     ensureLoaded().then(
       () => ctx.logger?.info?.('connector-suite: 绑定数据已载入'),

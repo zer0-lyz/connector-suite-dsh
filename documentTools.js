@@ -1,12 +1,12 @@
 // 把文档读写工具登记到 DSH 对话里。
 //
 // 登记后用户在对话里说"读一下 A1 到 B10"，DSH 就会直接调对应的工具。
-// 执行时把请求转给原版后台（加载项连的就是它），所以不需要插件自己
-// 再维护一套文档连接。
+// 执行时直接走插件自己的命令通道（routes.js 的 runTool）：命令入队 → 加载项取走 →
+// 在文档里执行 → 回传结果。不经过本机另装的原版后台，所以原版后台没开也能用。
 //
 // 身份从 exec.agent.session.id 取，不能自己造；工具名里的点号换成下划线，
 // 因为 DSH 的工具名不允许点号。这两点和原版薄插件的做法一致。
-import { callDocumentTool, bridgeIdForHost } from './legacyBridge.js';
+import { runTool } from './routes.js';
 
 // 对话里暴露的工具：两侧加载项实际声明的全部 182 个能力
 // （WPS 116 + Office 66），和各自后台放行的清单一一对应。
@@ -85,9 +85,9 @@ function threadIdOf(exec) {
 }
 
 async function callTool(toolName, input, exec) {
-  // 工具族决定走哪个后台：et/wpp 归 WPS，excel/word 归 Office。
-  const bridgeId = bridgeIdForHost(toolName.split('.')[0]);
-  const result = await callDocumentTool(bridgeId, toolName, input || {}, threadIdOf(exec));
+  // threadId 一起传进去：runTool 的绑定校验靠它认出"这个文档绑在当前对话上"，
+  // 不传的话用户每次都得自己带 sessionId 和项目信息。
+  const result = await runTool(toolName, { ...(input || {}), threadId: threadIdOf(exec) });
   if (result?.ok === false) {
     throw new Error(result.error?.message || `${toolName} 执行失败`);
   }

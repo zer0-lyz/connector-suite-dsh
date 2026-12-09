@@ -1,4 +1,25 @@
-const WPS_CONNECTOR_DEFAULT_BRIDGE = "http://127.0.0.1:40215";
+// WPS 加载项页面由插件自己提供，接口地址直接取当前页面的 origin：
+// http 页面调 http、https 页面调 https，既不会混内容，也不必在代码里记端口号。
+// 排查问题时仍可用 localStorage 或 window 上的覆盖值临时改指向。
+const WPS_CONNECTOR_FALLBACK_BRIDGE = "http://127.0.0.1:40260";
+function resolveWpsConnectorBridgeUrl() {
+  let manual = "";
+  try {
+    manual = String(
+      localStorage.getItem("wpsConnectorBridgeUrl")
+      || window.__wpsConnectorBridgeUrl
+      || ""
+    ).trim();
+  } catch {
+    // 某些 WPS 宿主环境下读 localStorage 会抛异常，读不到就当没有覆盖值。
+    manual = "";
+  }
+  if (manual) return manual.replace(/\/$/, "");
+  // file:// 之类的环境里 location.origin 是字符串 "null"，拿不到可用地址，只能退回兜底值。
+  const origin = String(location.origin || "");
+  const usable = /^https?:\/\//.test(origin) ? origin : WPS_CONNECTOR_FALLBACK_BRIDGE;
+  return usable.replace(/\/$/, "");
+}
 const WPS_CONNECTOR_CLIENT_VERSION = "0.2.3";
 const WPS_CONNECTOR_CLIENT_BUILD = "2026.11.22-hide-table-modules.1";
 const WPS_CONNECTOR_SELECTION_PREVIEW_CELL_LIMIT = 256;
@@ -16,7 +37,7 @@ const WPS_CONNECTOR_WPP_HEARTBEAT_INTERVAL_MS = 10000;
 const WPS_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS = 5000;
 const WPS_CONNECTOR_AUTOSTART_DELAY_MS = 3000;
 const WPS_CONNECTOR_IDENTITY_REFRESH_INTERVAL_MS = 15000;
-let wpsConnectorBridgeUrl = WPS_CONNECTOR_DEFAULT_BRIDGE;
+let wpsConnectorBridgeUrl = resolveWpsConnectorBridgeUrl();
 let wpsConnectorSessionId = "";
 let wpsConnectorCurrentDocumentKey = "";
 let wpsConnectorStarted = false;
@@ -733,16 +754,50 @@ function wpsConnectorActiveContext(app, host) {
   }
   return null;
 }
+// 插件版后台对 /api/* 强制校验访问标识（handshake 换 token）。
+// 握手本身不带 token，其余请求都要带；拿到过就复用，401 时重握一次再重试。
+let wpsConnectorToken = "";
+let wpsConnectorHandshakePromise = null;
+async function wpsConnectorHandshake() {
+  if (wpsConnectorHandshakePromise) return wpsConnectorHandshakePromise;
+  wpsConnectorHandshakePromise = (async () => {
+    try {
+      const response = await fetch(`${wpsConnectorBridgeUrl}/api/handshake`, {
+        headers: { "content-type": "application/json" },
+      });
+      const json = await response.json();
+      if (json && json.token) wpsConnectorToken = String(json.token);
+      return wpsConnectorToken;
+    } catch {
+      return wpsConnectorToken;
+    } finally {
+      wpsConnectorHandshakePromise = null;
+    }
+  })();
+  return wpsConnectorHandshakePromise;
+}
 async function wpsConnectorRequest(path, options = {}) {
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   const timeout = setTimeout(() => controller?.abort(), WPS_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS);
   let response;
-  try {
-    response = await fetch(`${wpsConnectorBridgeUrl}${path}`, {
+  const send = async (token) => {
+    const headers = { "content-type": "application/json", ...(options.headers || {}) };
+    if (token) headers["x-connector-token"] = token;
+    return fetch(`${wpsConnectorBridgeUrl}${path}`, {
       ...options,
       ...(controller ? { signal: controller.signal } : {}),
-      headers: { "content-type": "application/json", ...(options.headers || {}) },
+      headers,
     });
+  };
+  try {
+    if (!wpsConnectorToken && !path.startsWith("/api/handshake")) await wpsConnectorHandshake();
+    response = await send(wpsConnectorToken);
+    // 插件重启会换 token，旧 token 立刻失效。重握一次再试，避免整个注册链路卡死。
+    if (response.status === 401 && !path.startsWith("/api/handshake")) {
+      wpsConnectorToken = "";
+      await wpsConnectorHandshake();
+      response = await send(wpsConnectorToken);
+    }
   } catch (error) {
     if (controller?.signal?.aborted) {
       const timeoutError = new Error(`Bridge request timed out after ${WPS_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS}ms: ${path}`);

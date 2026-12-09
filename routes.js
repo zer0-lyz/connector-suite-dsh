@@ -5,6 +5,8 @@
 //   - DSH 自己的端口：/api/connector/<接口>（精确路径，逐条登记）
 //   - 固定端口：直接用原版路径 /api/<接口>，加载项不用改
 import { createServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { readFileSync } from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 import {
@@ -13,13 +15,15 @@ import {
   listSessions, commandDebugSummary, pruneOfflineSessions,
 } from './sessionStore.js';
 import {
-  loadBindings, persistBindings, removeBinding,
-  findBindingForSession, upsertBinding, savedAgentThread,
+  loadBindings, persistBindings, persistAgentProviderState, removeBinding,
+  findBindingForSession, upsertBinding, savedAgentThread, saveAgentThread,
+  deleteAgentThread, normalizeAgentProvider,
 } from './bindingStore.js';
 import {
   statusForError, selectSession, dispatchToSession, deepseekSessions, deepseekTool,
 } from './toolRunner.js';
 import { readSystemClipboard, writeSystemClipboard } from './clipboard.js';
+import { handleAddinStatic, isStaticPath } from './addinStatic.js';
 
 // connection.fetch 只接受 /api 下的精确路径，所以新接口统一挂在这个前缀下。
 // 固定端口上同时提供原版路径（/api/sessions/...），加载项不用改。
@@ -36,7 +40,8 @@ export function resetToken() { processToken = randomBytes(24).toString('hex'); }
 const CORS_HEADERS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET,POST,DELETE,OPTIONS',
-  'access-control-allow-headers': 'content-type, x-connector-token',
+  // authorization 必须放行：taskpane 用 Bearer 传标识，不声明的话预检请求会被浏览器拦掉。
+  'access-control-allow-headers': 'content-type, authorization, x-connector-token',
 };
 
 const json = (status, body) => new Response(JSON.stringify(body, null, 2), {
@@ -58,6 +63,19 @@ function tokenMatches(sent) {
 }
 
 const unauthorized = () => json(401, { ok: false, error: { code: 'UNAUTHORIZED', message: '访问标识缺失或不正确，请先调用 handshake', details: {} } });
+
+/**
+ * 取请求里的访问标识。
+ * 两种写法等价：x-connector-token 头（WPS 面板）和 authorization: Bearer（Office taskpane）。
+ * 两个加载项的代码都是原版写死的，只认其中一种会直接 401，所以这里两个都收。
+ */
+function requestToken(request) {
+  const direct = request.headers.get('x-connector-token');
+  if (direct) return direct;
+  const authorization = String(request.headers.get('authorization') || '');
+  const bearer = /^Bearer\s+(.+)$/i.exec(authorization);
+  return bearer ? bearer[1].trim() : '';
+}
 
 /** 读请求体；空体返回空对象，坏 JSON 抛 400。 */
 async function readJson(request) {
@@ -114,12 +132,37 @@ export async function loadTools() {
   return toolCache;
 }
 
-/** 工具清单不可用时退化成"按名字放行"，不阻塞文档读写。 */
+/**
+ * 工具清单不可用时退化成"按名字放行"，不阻塞文档读写。
+ * Office 侧的工具（office./excel./word. 前缀）单独一份清单：WPS 清单里没有它们，
+ * 一起查才不会把 Office 加载项发来的工具调用误判成 404。
+ */
 const FALLBACK_TOOL_PATTERN = /^(wps|et|wpp)\.[a-z_]+$/;
+const FALLBACK_OFFICE_PATTERN = /^(office|excel|word)\.[a-z_]+$/;
+let officeToolCache = null;
+async function loadOfficeTools() {
+  if (officeToolCache) return officeToolCache;
+  for (const spec of [
+    process.env.CONNECTOR_SUITE_OFFICE_TOOLS,
+    new URL('./assets/shared/officeToolSchemas.js', import.meta.url).href,
+  ].filter(Boolean)) {
+    try {
+      const mod = await import(spec);
+      if (Array.isArray(mod.tools)) { officeToolCache = mod.tools; return officeToolCache; }
+    } catch { /* 试下一个 */ }
+  }
+  officeToolCache = [];
+  return officeToolCache;
+}
 async function toolExists(name) {
-  const tools = await loadTools();
-  if (!tools.length) return FALLBACK_TOOL_PATTERN.test(name);
-  return tools.some((tool) => tool.name === name);
+  const [tools, officeTools] = await Promise.all([loadTools(), loadOfficeTools()]);
+  if (tools.some((tool) => tool.name === name)) return true;
+  if (officeTools.some((tool) => tool.name === name)) return true;
+  // 两份清单都读不到时才退化放行，否则未知工具必须 404，不能靠名字猜。
+  if (!tools.length && !officeTools.length) {
+    return FALLBACK_TOOL_PATTERN.test(name) || FALLBACK_OFFICE_PATTERN.test(name);
+  }
+  return false;
 }
 
 function requireSession(sessionId) {
@@ -170,6 +213,16 @@ export async function handleConnectorFetch(request, { admit, origin } = {}) {
   }
   if (method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
 
+  // 加载项页面和图标走静态服务：manifest/ribbon 里写的是别名路径，不走接口那套标识检查。
+  // 放在握手之前，是因为加载项要先拿到页面才能去握手。
+  if (isStaticPath(rawPath)) {
+    try {
+      return await handleAddinStatic(request);
+    } catch (error) {
+      return sendError(error);
+    }
+  }
+
   // 健康检查和握手：不需要标识，任何本机程序都能用
   if (path === '/api/health' && method === 'GET') {
     return json(200, { ok: true, name: 'connector-suite-dsh', time: nowIso(), origin: origin ?? null });
@@ -185,7 +238,7 @@ export async function handleConnectorFetch(request, { admit, origin } = {}) {
       return json(rejection, { ok: false, error: { code: rejection === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN', message: 'rejected by host', details: {} } });
     }
   }
-  if (!tokenMatches(request.headers.get('x-connector-token'))) return unauthorized();
+  if (!tokenMatches(requestToken(request))) return unauthorized();
 
   // 演示用的两条接口保留，方便以后排查连通性
   if (path === '/api/ping' && method === 'GET') {
@@ -270,7 +323,8 @@ async function dispatch(request, url, path, method) {
     const body = await readJson(request);
     const session = registerSession(store, body);
     session.binding = findBindingForSession(store, session) || null;
-    return json(200, { ok: true, session: publicSession(store, session) });
+    // token 跟着注册结果一起给：taskpane 注册完才拿得到会话号，只回 session 的话它没有标识可带。
+    return json(200, { ok: true, token: processToken, session: publicSession(store, session) });
   }
 
   // ── 会话级接口（带会话号）──
@@ -378,7 +432,133 @@ async function dispatch(request, url, path, method) {
     return json(200, { ok: true, commandId: command.commandId, status });
   }
 
+  // ── 会话上下文与注销 ──
+  const sessionContext = /^\/api\/sessions\/([^/]+)\/context$/.exec(path);
+  if (sessionContext && method === 'GET') {
+    const session = requireSession(sessionContext[1]);
+    return json(200, {
+      ok: true,
+      sessionId: session.sessionId,
+      host: session.host,
+      documentName: session.documentName,
+      documentKey: session.documentKey,
+      documentIdentity: session.documentIdentity || null,
+      activeContext: session.activeContext || null,
+      operationScope: session.operationScope || { mode: 'document' },
+      binding: findBindingForSession(store, session) || null,
+    });
+  }
+
+  const currentThread = /^\/api\/sessions\/([^/]+)\/binding\/current-thread$/.exec(path);
+  if (currentThread && method === 'GET') {
+    // 面板刷新后要问"这个文档现在绑在哪个对话上"，不能只看会话内存里的旧值。
+    const session = requireSession(currentThread[1]);
+    const binding = findBindingForSession(store, session) || null;
+    session.binding = binding;
+    return json(200, { ok: true, sessionId: session.sessionId, binding, threadId: binding?.threadId || '', threadTitle: binding?.threadTitle || '' });
+  }
+
+  const sessionOnly = /^\/api\/sessions\/([^/]+)$/.exec(path);
+  if (sessionOnly && method === 'DELETE') {
+    // 加载项关闭文档时主动注销。绑定留在磁盘上：它是文档级的，重新打开还要用。
+    const session = requireSession(sessionOnly[1]);
+    store.sessions.delete(session.sessionId);
+    paneViews.delete(session.sessionId);
+    return json(200, { ok: true, sessionId: session.sessionId, removed: true });
+  }
+
+  // ── 对话提供方：只做绑定，聊天能力一律 501 ──
+  // 这里不假装能聊天：插件没有对话运行时，编一个"发送成功"会让面板以为消息真的发出去了。
+  const notImplemented = (what) => ({
+    code: 'NOT_IMPLEMENTED',
+    status: 501,
+    message: `${what}尚未实现：本插件只负责文档读写和绑定，不提供对话运行时，请回到 DSH 对话里操作。`,
+    details: {},
+  });
+
+  if (path === '/api/agent/providers' && method === 'GET') {
+    return json(200, {
+      ok: true,
+      providers: [
+        { id: 'codex', label: 'Codex', available: true, description: '绑定到本机 Codex 对话' },
+        { id: 'deepseek', label: 'DeepSeek', available: true, description: '只能保存绑定，聊天接口未实现' },
+      ],
+    });
+  }
+
+  if (path === '/api/agent/catalog' && method === 'GET') {
+    // 目录由 DSH 自己维护，插件侧看不到，所以给空列表而不是编造项目。
+    const provider = normalizeAgentProvider(url.searchParams.get('provider'));
+    return json(200, { ok: true, provider, projects: [], threads: [], updatedAt: '', source: 'connector-suite-dsh' });
+  }
+
+  const agentHistory = /^\/api\/agent\/([^/]+)\/history$/.exec(path);
+  if (agentHistory && method === 'GET') throw notImplemented('对话历史读取');
+  const agentMessage = /^\/api\/agent\/([^/]+)\/message$/.exec(path);
+  if (agentMessage && method === 'POST') throw notImplemented('发送对话消息');
+  const agentInterrupt = /^\/api\/agent\/([^/]+)\/interrupt$/.exec(path);
+  if (agentInterrupt && method === 'POST') throw notImplemented('中断对话');
+
+  const providerBinding = /^\/api\/agent\/([^/]+)\/provider-binding$/.exec(path);
+  if (providerBinding) {
+    const session = requireSession(providerBinding[1]);
+    if (method === 'GET') {
+      const provider = normalizeAgentProvider(url.searchParams.get('provider'));
+      return json(200, { ok: true, sessionId: session.sessionId, provider, binding: savedAgentThread(store, session, provider) });
+    }
+    if (method === 'POST') {
+      const body = await readJson(request);
+      const provider = normalizeAgentProvider(body.provider);
+      const input = body.binding && typeof body.binding === 'object' ? body.binding : {};
+      // 传空对象等于解除这个提供方下的绑定：面板的"清除绑定"就是这么发的。
+      const saved = Object.keys(input).length ? saveAgentThread(store, session, provider, input) : null;
+      if (!saved) deleteAgentThread(store, session, provider);
+      await persistAgentProviderState(store);
+      return json(200, { ok: true, sessionId: session.sessionId, provider, binding: saved });
+    }
+  }
+
+  const agentRebind = /^\/api\/agent\/([^/]+)\/rebind$/.exec(path);
+  if (agentRebind && method === 'POST') {
+    // 重新绑定 = 丢掉这个文档记住的对话，下次保存绑定时从头选。
+    const session = requireSession(agentRebind[1]);
+    const body = await readJson(request).catch(() => ({}));
+    const provider = normalizeAgentProvider(body.provider);
+    const had = Boolean(savedAgentThread(store, session, provider));
+    deleteAgentThread(store, session, provider);
+    await persistAgentProviderState(store);
+    return json(200, { ok: true, sessionId: session.sessionId, provider, rebind: true, cleared: had, binding: null });
+  }
+
+  const agentStatus = /^\/api\/agent\/([^/]+)\/status$/.exec(path);
+  if (agentStatus && method === 'GET') {
+    // 面板靠 run/sync 判断"是否正在生成"。没有对话运行时就永远为空，让面板老实显示空闲。
+    requireSession(agentStatus[1]);
+    return json(200, { ok: true, sessionId: agentStatus[1], run: null, sync: null });
+  }
+
+  // ── 项目与对话目录：插件侧没有目录来源，返回空列表让面板正常渲染空态 ──
+  if (path === '/api/projects' && method === 'GET') {
+    return json(200, { ok: true, projects: [], diagnostics: { sources: [] } });
+  }
+  if (path === '/api/projects/reload' && method === 'POST') {
+    return json(200, { ok: true, projects: [], diagnostics: { sources: [] } });
+  }
+  if (path === '/api/threads' && method === 'GET') {
+    return json(200, { ok: true, threads: [], diagnostics: { sources: [] } });
+  }
+  if (path === '/api/threads/reload' && method === 'POST') {
+    return json(200, { ok: true, threads: [], diagnostics: { sources: [] } });
+  }
+
+  // ── 长耗时操作进度：插件侧没有操作表，不假装有进度 ──
+  const operationGet = /^\/api\/operations\/([^/]+)$/.exec(path);
+  if (operationGet && method === 'GET') throw notImplemented('操作进度查询');
+  const operationCancel = /^\/api\/operations\/([^/]+)\/cancel$/.exec(path);
+  if (operationCancel && method === 'POST') throw notImplemented('操作取消');
+
   // ── 工具调用 ──
+  // /api/tools/{族}/{名} 覆盖 wps/et/wpp 和 office/excel/word：工具名必须在清单里找得到。
   const toolCall = /^\/api\/tools\/([^/]+)\/([^/]+)$/.exec(path);
   if (toolCall && method === 'POST') {
     const toolName = `${toolCall[1]}.${toolCall[2]}`;
@@ -410,12 +590,11 @@ export async function runTool(toolName, input = {}) {
 }
 
 /**
- * 在固定端口上开监听，把请求交给同一套处理逻辑。
- * 加载项永远访问这个固定端口，不需要知道 DSH 这次用的是哪个端口。
- * @returns 关闭函数
+ * 两条监听共用的请求处理：把 node 的 req/res 包成 WHATWG Request 交给同一套逻辑，
+ * 再把 Response 写回去。http 和 https 只有"怎么建 server"不同，路由、静态、标识检查完全一样。
  */
-export async function listenFixedPort(port, host = '127.0.0.1') {
-  const server = createServer(async (req, res) => {
+function createRequestListener(host, port) {
+  return async (req, res) => {
     try {
       const url = new URL(req.url || '/', `http://${host}:${port}`);
       const headers = new Headers();
@@ -433,7 +612,29 @@ export async function listenFixedPort(port, host = '127.0.0.1') {
       if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: false, error: { code: 'INTERNAL_ERROR', message: String(error?.message || error), details: {} } }));
     }
-  });
+  };
+}
+
+/**
+ * 在固定端口上开监听，把请求交给同一套处理逻辑。
+ * 加载项永远访问这个固定端口，不需要知道 DSH 这次用的是哪个端口。
+ * @returns 关闭函数
+ */
+export async function listenFixedPort(port, host = '127.0.0.1') {
+  const server = createServer(createRequestListener(host, port));
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
+  return () => new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections?.(); });
+}
+
+/**
+ * Office 加载项只认 https（manifest 里写死 https://localhost:40261），
+ * 所以除了 http 还要开一条 tls 监听，证书用一键配置时生成的那对。
+ * 证书读不到就抛出去，由调用方决定降级——Office 侧不能用了但 WPS 侧照常。
+ * @returns 关闭函数
+ */
+export async function listenFixedPortHttps(port, { host = '127.0.0.1', certPath, keyPath } = {}) {
+  const [cert, key] = [readFileSync(certPath), readFileSync(keyPath)];
+  const server = createHttpsServer({ cert, key }, createRequestListener(host, port));
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
   return () => new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections?.(); });
 }

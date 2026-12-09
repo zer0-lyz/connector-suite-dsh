@@ -1,6 +1,14 @@
 // 离线测试：不依赖 DSH、不占固定端口，直接调 handleConnectorFetch。
 // 跑法：node test/offline.test.mjs
 import { strict as assert } from 'node:assert';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// 必须在 import 任何会话/绑定模块之前设好：绑定文件路径在模块顶层就求值了，
+// 不设的话 /api/sessions/S1/binding 这类用例会写进本机真实的 runtime 目录。
+const runtimeRoot = await mkdtemp(join(tmpdir(), 'cs-offline-'));
+process.env.WPS_CONNECTOR_RUNTIME_ROOT = runtimeRoot;
 
 const routes = await import('../routes.js');
 const store = routes._store;

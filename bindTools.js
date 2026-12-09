@@ -3,13 +3,18 @@
 // 原版要求"先在面板里点保存项目绑定"，对新人是一道看不见的门槛。
 // 这里把绑定搬到对话里：列出正在打开的文档 → 选一个 → 存成"这个对话绑了这个文档"。
 //
-// 数据存在原版后台里（走它的 provider-binding 接口），所以：
-//   · 原版面板、加载项、对话三边看到的是同一份绑定
-//   · 插件不用自己维护会话状态，也不会和原版后台各写一份而打架
+// 数据存在插件自己的会话库里（sessionStore + bindingStore），不再经过本机另装的
+// 原版后台。所以：
+//   · 加载项、面板、对话三边看到的是同一份绑定（都读同一个 store）
+//   · 插件不用再转发 HTTP，也就不会因为原版后台没开而绑不上
+//   · 绑完之后文档工具走 runTool()，会话和绑定是同一份数据，不会两边打架
+import { ensureLoaded, _store as store } from './routes.js';
+import { pruneOfflineSessions } from './sessionStore.js';
 import {
-  listOnlineDocuments, listBoundDocuments,
-  bindSessionToThread, unbindSession, bridgeIdForHost,
-} from './legacyBridge.js';
+  upsertBinding, removeBinding, persistAgentProviderState,
+  saveAgentThread, deleteAgentThread, savedAgentThread,
+} from './bindingStore.js';
+import { bridgeIdForHost } from './legacyBridge.js';
 
 const HOST_LABEL = { et: 'WPS 表格', wpp: 'WPS 文字', excel: 'Excel', word: 'Word' };
 
@@ -30,6 +35,47 @@ function threadIdOf(exec) {
   const id = exec?.agent?.session?.id;
   if (!id) throw new Error('无法确认当前 DeepSeek 对话身份');
   return String(id);
+}
+
+/** 插件自己的会话库里在线的会话。 */
+function onlineSessions() {
+  pruneOfflineSessions(store);
+  return [...store.sessions.values()].filter((session) => session.status === 'online');
+}
+
+/**
+ * 会话对外的简要形态。
+ * boundToThisThread 由调用方按当前对话补上，这里先给 false 占位。
+ */
+function toBrief(session) {
+  return {
+    sessionId: session.sessionId,
+    bridge: bridgeIdForHost(session.host),
+    host: session.host,
+    documentName: session.documentName || '（未命名）',
+    documentKey: session.documentKey || '',
+    status: session.status,
+    boundToThisThread: false,
+  };
+}
+
+/**
+ * 某个会话是不是绑在当前对话上。
+ * 只认 deepseek 这一个提供方：绑定的含义就是"这个 DSH 对话能操作这个文档"，
+ * 面板上保存的项目绑定（session.binding）是另一回事，不能混。
+ */
+function isBoundTo(session, threadId) {
+  return savedAgentThread(store, session, 'deepseek')?.threadId === String(threadId);
+}
+
+async function listOnlineDocuments() {
+  await ensureLoaded();
+  return onlineSessions().map(toBrief);
+}
+
+async function listBoundDocuments(threadId) {
+  await ensureLoaded();
+  return onlineSessions().filter((session) => isBoundTo(session, threadId)).map(toBrief);
 }
 
 /** 列出当前在线、且可绑定的文档，并标出哪些已绑定到本对话。 */
@@ -78,19 +124,25 @@ export async function bindDocument({ threadId, sessionId, threadTitle }) {
     target = online[0];
   }
 
-  // 同一个对话只绑一个文档：先清掉这个对话在其它文档上的绑定。
-  const cleared = [];
-  for (const other of await listBoundDocuments(threadId)) {
-    if (other.sessionId === target.sessionId) continue;
-    try {
-      await unbindSession(other.bridge, other.sessionId);
-      cleared.push(other.documentName || other.sessionId);
-    } catch {
-      // 别的文档解绑失败不影响本次绑定，下一次绑定时还会再清一次。
-    }
-  }
+  const session = store.sessions.get(target.sessionId);
+  const wanted = { threadId: String(threadId), threadTitle: String(threadTitle || '') };
 
-  const binding = await bindSessionToThread(target.bridge, target.sessionId, threadId, threadTitle);
+  // 两条都要写：
+  //   · session.binding 让面板、runTool 的绑定校验认这个文档
+  //   · deepseek 对话记录让 runTool 能按 threadId 直接找到它（否则要用户每次带 sessionId）
+  // 只写一条的后果是：面板显示已绑，但文档工具报"没有绑定当前对话的文档"。
+  const binding = await upsertBinding(store, session, wanted);
+  saveAgentThread(store, session, 'deepseek', wanted);
+  await persistAgentProviderState(store);
+
+  // 每个文档各自绑、各自解，绑第二个不影响第一个。
+  // 所以这里不再去清这个对话在其它文档上的绑定。
+
+  // 绑完之后这个对话一共绑了几个：超过一个时，调用文档工具必须带 sessionId 指定是哪个，
+  // 不指定会报「多个文档绑定了当前对话」。把这句话直接写在返回里，
+  // 免得用户只在报错时才看到。
+  const boundNow = await listBoundDocuments(threadId);
+  const boundCount = boundNow.length;
 
   return {
     ok: true,
@@ -101,23 +153,66 @@ export async function bindDocument({ threadId, sessionId, threadTitle }) {
     documentName: target.documentName || '（未命名）',
     threadId,
     boundAt: binding?.updatedAt || new Date().toISOString(),
-    clearedFrom: cleared,
+    boundCount,
+    needsSessionId: boundCount > 1,
+    hint: boundCount > 1
+      ? `本对话现在绑了 ${boundCount} 个文档。调用文档工具时必须带上 sessionId（本文件是 ${target.sessionId}），否则会报「多个文档绑定了当前对话」。`
+      : '',
   };
 }
 
-/** 解除当前对话的文档绑定。 */
-export async function unbindDocument({ threadId }) {
+/**
+ * 解除当前对话的文档绑定。
+ * 给了 sessionId 只解这一个文档；不给就把这个对话绑着的文档全解掉。
+ */
+export async function unbindDocument({ threadId, sessionId }) {
   const bound = await listBoundDocuments(threadId);
+
+  const wanted = sessionId ? String(sessionId) : '';
+  const targets = wanted ? bound.filter((session) => session.sessionId === wanted) : bound;
+
+  // 点的是"解绑这个文档"，但它本来就没绑到本对话——不能当成成功，
+  // 否则用户会以为解掉了，实际什么都没发生。
+  if (wanted && !targets.length) {
+    throw {
+      code: 'SESSION_NOT_BOUND',
+      status: 409,
+      message: '这个文档没有绑定到当前对话，不需要解绑。',
+      details: { sessionId: wanted, boundCount: bound.length },
+    };
+  }
+
   const cleared = [];
-  for (const session of bound) {
+  for (const target of targets) {
+    const session = store.sessions.get(target.sessionId);
+    if (!session) continue;
     try {
-      await unbindSession(session.bridge, session.sessionId);
-      cleared.push({ sessionId: session.sessionId, documentName: session.documentName || '' });
+      await removeBinding(store, session);
+      deleteAgentThread(store, session, 'deepseek');
+      await persistAgentProviderState(store);
+      cleared.push({ sessionId: target.sessionId, documentName: target.documentName || '' });
     } catch {
       // 单个解绑失败不影响其它文档。
     }
   }
-  return { ok: true, threadId, cleared, count: cleared.length };
+
+  // 解完之后本对话还剩几个：剩多个时工具调用仍然必须带 sessionId，
+  // 把这句话一起返回，用户不用等到报错才知道。
+  const left = await listBoundDocuments(threadId);
+  const remaining = left.length;
+
+  return {
+    ok: true,
+    threadId,
+    sessionId: wanted || null,
+    cleared,
+    count: cleared.length,
+    boundCount: remaining,
+    needsSessionId: remaining > 1,
+    hint: remaining > 1
+      ? `本对话还剩 ${remaining} 个文档绑定着，调用文档工具时仍然要带 sessionId。`
+      : '',
+  };
 }
 
 /**
@@ -160,7 +255,7 @@ export function registerBindTools(ctx, state = {}) {
   add({
     name: 'connector_suite_bind_document',
     isConcurrencySafe: () => false,
-    description: '把一个打开着的 WPS / Office 文档绑定到当前对话。绑定后本对话就可以直接读写这个文档，不需要再回 WPS 面板里点保存绑定。同一个对话只绑一个文档，重复绑定会自动换绑。',
+    description: '把一个打开着的 WPS / Office 文档绑定到当前对话。绑定后本对话就可以直接读写这个文档，不需要再回 WPS 面板里点保存绑定。每个文档各自绑定，绑新的不会影响已经绑好的其它文档；绑了多个之后，调用文档工具时必须带 sessionId 指明是哪一个。',
     parameters: {
       type: 'object',
       properties: {
@@ -186,11 +281,17 @@ export function registerBindTools(ctx, state = {}) {
   add({
     name: 'connector_suite_unbind_document',
     isConcurrencySafe: () => false,
-    description: '解除当前对话与 WPS / Office 文档的绑定。解除后本对话不再能操作那个文档。',
-    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    description: '解除当前对话与 WPS / Office 文档的绑定。给了 sessionId 只解这一个文档；不给就把这个对话绑着的文档全解掉。解除后本对话不再能操作那个文档。',
+    parameters: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: '要解绑的文档会话号，来自 connector_suite_list_documents。省略时解除本对话绑着的全部文档。' },
+      },
+      additionalProperties: false,
+    },
     output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
-    async execute(_args, exec) {
-      return unbindDocument({ threadId: threadIdOf(exec) });
+    async execute(args, exec) {
+      return unbindDocument({ threadId: threadIdOf(exec), sessionId: args?.sessionId });
     },
   });
 

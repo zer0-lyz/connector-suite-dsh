@@ -95,6 +95,44 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 
 改端口或地址后重新执行一次 `connector_suite_setup`。
 
+## 怎么用（三种入口）
+
+### 1. 斜杠技能（推荐，明确指定）
+
+插件自带三个技能，在对话输入框打 `/` 就能看到：
+
+| 技能 | 什么时候用 |
+|---|---|
+| `/connector-suite` | 不确定是 WPS 还是 Office，或者两种都有 |
+| `/wps-connector` | 只操作 WPS 表格 / WPS 文字 |
+| `/office-connector` | 只操作 Excel / Word |
+
+技能会告诉模型按"列文档 → 绑定 → 读写 → 回读核对"的顺序做，并把工具名、参数、常见坑写清楚。**这是原来 Codex 里 `/wps-connector` `/connector-suite` 的等价物。**
+
+### 2. 直接说人话
+
+不用打斜杠。说"读一下这个表格 A1 到 D20""把这段文字加粗""在文档里插入一张表"就行——技能 description 里写了触发条件，模型会自动路由过去。
+
+### 3. 侧边栏面板
+
+右侧栏「连接器」里能看到两个后台的连通状态、当前打开着的文档、哪些已绑到本对话，每个文档后面有「绑定 / 解绑」按钮。**每个文档各自绑、各自解，绑新的不影响已经绑好的。**
+
+### 绑了多个文档之后
+
+调用文档工具时必须带 `sessionId`（面板和技能都会提示），否则原版后台会报「多个文档绑定了当前对话，请指定文档」。工具参数里本来就支持 `sessionId`，直接传就行。
+
+## 工具
+
+| 族 | 数量 | 例子 |
+|---|---|---|
+| `et_*` WPS 表格 | 22 | `et_read_range` `et_write_blocks` `et_format_range` |
+| `wpp_*` WPS 文字 | 94 | `wpp_read_document_text` `wpp_insert_text` `wpp_apply_style` |
+| `excel_*` Excel | 31 | `excel_read_range` `excel_write_blocks` `excel_format_range` |
+| `word_*` Word | 35 | `word_read_tables` `word_insert_text` `word_format_paragraphs` |
+| `connector_suite_*` 插件自带 | 6 | `connector_suite_list_documents` `connector_suite_bind_document` |
+
+共 182 个文档工具 + 6 个插件工具。**装了原版薄插件时，同名工具由原版提供（功能一样，同一个后台），本插件自动跳过不重复登记。**
+
 ## 与原版的关系
 
 原版（独立后台程序 + 开机自启 + 安装器）继续保留、照常可用，两边互不影响。插件和新旧后台共用同一份绑定文件，所以切换时文档的项目绑定不会丢；但不要让两边同时操作同一个文档。
@@ -104,6 +142,7 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 - DSH 没开的时候加载项用不了（接口在 DSH 进程内）
 - 固定端口被占用时，加载项只能通过 DSH 端口访问，而 DSH 端口每次启动都会变
 - 目前只在 macOS 上验证过；Windows 上证书和加载项注册路径不同，配置工具尚未适配
+- Excel 侧没有保存工具（改动在用户窗口里实时生效），要落盘得用户自己按保存
 
 ## 文件
 
@@ -118,5 +157,11 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 | `setup.js` | 一键配置实现 |
 | `setupTool.js` | 配置工具 |
 | `statusTool.js` | 状态查询工具 |
-| `assets/shared/toolSchemas.js` | 134 条工具定义（随包分发） |
+| `bindTools.js` | 列文档 / 绑定 / 解绑工具 |
+| `documentTools.js` | 182 个文档工具的登记与撞名跳过 |
+| `paneRoutes.js` | 侧边栏面板接口 |
+| `client.js` | 侧边栏面板前端 |
+| `skills/` | 三个技能：`connector-suite` / `wps-connector` / `office-connector` |
+| `assets/shared/toolSchemas.js` | 134 条 WPS 工具定义（随包分发） |
+| `assets/shared/officeToolSchemas.js` | 91 条 Office 工具定义（随包分发） |
 | `assets/office/manifest.xml` | Office 加载项清单模板 |

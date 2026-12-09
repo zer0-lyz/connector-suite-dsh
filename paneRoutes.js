@@ -4,9 +4,8 @@
 // 安全检查交给 DSH 自己的 requestRejection（本机 + 同源），和插件其它 DSH 路由一致。
 //
 // 面板做的事只有三件：列出打开着的文档、绑定到当前对话、解除绑定。
-// 真正的读写仍然走原版后台（legacyBridge），所以原版面板、加载项、对话三边看到的是同一份绑定。
+// 读写和绑定都走插件自己的会话库，所以面板和对话看到的必然是同一份绑定。
 import { listDocuments, bindDocument, unbindDocument } from './bindTools.js';
-import { BRIDGES, probeBridge } from './legacyBridge.js';
 import { inspectSetup, runSetup } from './setup.js';
 import { loadManifestText } from './setupTool.js';
 
@@ -64,6 +63,7 @@ const STATUS_BY_CODE = {
   SESSION_NOT_ONLINE: 404,
   NO_DOCUMENT_OPEN: 409,
   AMBIGUOUS_DOCUMENT: 409,
+  SESSION_NOT_BOUND: 409,
 };
 
 function statusOf(error) {
@@ -116,18 +116,36 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
     const loadManifest = setup?.loadManifestText || loadManifestText;
 
     if (path === '/pane/status' && method === 'GET') {
-      const bridges = await Promise.all(BRIDGES.map(async (bridge) => ({
-        id: bridge.id,
-        label: bridge.label,
-        url: bridge.base,
-        reachable: await probeBridge(bridge.id),
-      })));
+      // 端口是插件自己开的，监听结果由 index.js 写在 state 里；这里只读不探测，
+      // 否则每刷一次面板就要对两个端口各发一次请求。字段名沿用 bridges，
+      // 面板画绿点/红点那段代码不用改。
+      const httpPort = state.fixedPort ?? null;
+      const httpsPort = state.httpsPort ?? null;
+      const bridges = [
+        {
+          id: 'wps',
+          label: 'WPS',
+          url: httpPort ? `http://127.0.0.1:${httpPort}` : '',
+          // 端口没开起来、或开的时候报过错，都算不可达。
+          reachable: Boolean(httpPort) && !state.fixedPortError,
+          error: state.fixedPortError ?? null,
+        },
+        {
+          id: 'office',
+          label: 'Office',
+          url: httpsPort ? `https://localhost:${httpsPort}` : '',
+          reachable: Boolean(httpsPort) && !state.httpsPortError,
+          error: state.httpsPortError ?? null,
+        },
+      ];
       return json(200, {
         ok: true,
         plugin: 'connector-suite-dsh',
         startedAt: state.startedAt ?? null,
-        fixedPort: state.fixedPort ?? null,
+        fixedPort: httpPort,
         fixedPortError: state.fixedPortError ?? null,
+        httpsPort,
+        httpsPortError: state.httpsPortError ?? null,
         documentToolCount: state.documentToolCount ?? 0,
         lastBindAt: state.lastBindAt ?? null,
         lastBindDocument: state.lastBindDocument ?? null,
@@ -155,8 +173,13 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
     }
 
     if (path === '/pane/unbind' && method === 'POST') {
-      const threadId = requireThreadId(await readJson(request));
-      return json(200, await unbindDocument({ threadId }));
+      const body = await readJson(request);
+      const threadId = requireThreadId(body);
+      // 给了 sessionId 就只解这一个文档；不给才全解（面板上的"全部解绑"按钮）。
+      return json(200, await unbindDocument({
+        threadId,
+        sessionId: body?.sessionId ? String(body.sessionId) : undefined,
+      }));
     }
 
     // 只读：当前配置到位情况。面板每次刷新都会调，所以不做任何写入。

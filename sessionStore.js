@@ -37,11 +37,18 @@ export function queryBool(value, fallback = false) {
   return /^(1|true|yes|on)$/i.test(String(value));
 }
 
-/** 把加载项上报的宿主名归一成 et / wpp / wps。 */
+/**
+ * 把加载项上报的宿主名归一成 et / wpp / excel / word / wps。
+ * Office 和 WPS 必须分开：两者用的是两套加载项、两套工具名（et 与 wpp 对 excel 与 word），
+ * 混成同一个值的话面板会把 Excel 文档标成"WPS 表格"，工具也会被派到错的宿主上。
+ * 先判 Office：'excel' 不含 'et'，'word' 不含 'wpp'，顺序换不换都不误伤，但先判更直白。
+ */
 export function normalizeHost(value) {
   const text = String(value ?? '').toLowerCase();
-  if (text.includes('spreadsheet') || text.includes('et') || text.includes('excel')) return 'et';
-  if (text.includes('writer') || text.includes('wpp') || text.includes('word')) return 'wpp';
+  if (text.includes('excel')) return 'excel';
+  if (text.includes('word')) return 'word';
+  if (text.includes('spreadsheet') || text.includes('et')) return 'et';
+  if (text.includes('writer') || text.includes('wpp')) return 'wpp';
   return value || 'wps';
 }
 
@@ -69,6 +76,8 @@ export function sessionLastSeenMs(session) {
 export function expectedHostForTool(toolName) {
   if (toolName.startsWith('et.')) return 'et';
   if (toolName.startsWith('wpp.')) return 'wpp';
+  if (toolName.startsWith('excel.')) return 'excel';
+  if (toolName.startsWith('word.')) return 'word';
   return '';
 }
 
