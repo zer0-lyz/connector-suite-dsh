@@ -1090,6 +1090,9 @@ function wpsConnectorDocumentIsActive(app, document, target = {}) {
   let active = null;
   try { active = app?.ActiveDocument; } catch {}
   if (active === document) return true;
+  // 表格宿主没有 ActiveDocument：ActiveWorkbook 才是"当前活动文档"。
+  // 不比这一项的话，表格命令永远走不到激活分支，也就永远不会切换文档。
+  try { if (active == null && app?.ActiveWorkbook === document) return true; } catch {}
   const targetName = String(target.documentName || target.documentIdentity?.name || "").trim();
   if (!targetName) return false;
   try {
@@ -1100,6 +1103,21 @@ function wpsConnectorDocumentIsActive(app, document, target = {}) {
     return false;
   }
 }
+/**
+ * 命令执行前的目标文档校验与切换。
+ *
+ * 加载项按宿主进程跑，一个表格进程里可以同时开着好几个工作簿，而读写代码取的是
+ * "当前活动工作簿"。服务端按绑定校验放行的命令，如果被同一进程里另一个窗格捡走，
+ * 就会写到别的（可能未绑定的）文档上。所以执行前必须拿命令自带的目标身份
+ * （服务端在 enqueueCommand 里写入，调用方无法覆盖）核对本进程：
+ *
+ *   1. 目标文档没开 → SESSION_DOCUMENT_NOT_FOUND
+ *   2. 目标文档开着但不是当前活动文档 → 先激活，激活失败 → SESSION_DOCUMENT_ACTIVATE_FAILED
+ *   3. 激活后活动文档仍不是目标文档 → SESSION_DOCUMENT_MISMATCH（拒绝执行）
+ *
+ * 命令里没有目标身份（老服务端）时只做切换、不做拒绝：老服务端发出的命令本来就
+ * 没有目标可核对，拒掉会让升级中间态整体不可用。安全保证由新服务端 + 本校验共同完成。
+ */
 function wpsConnectorActivateCommandTarget(command) {
   if (!command?.toolName?.startsWith("et.") && !command?.toolName?.startsWith("wpp.")) return;
   const target = command.input?.__wpsConnectorTarget;
@@ -1128,6 +1146,7 @@ function wpsConnectorActivateCommandTarget(command) {
       }
     }
   } catch (error) {
+    if (error?.code) throw error;
     wpsConnectorFail("SESSION_DOCUMENT_ACTIVATE_FAILED", `Failed to activate target WPS document: ${target.documentName || target.documentKey || target.sessionId}`, {
       sessionId: target.sessionId,
       documentName: target.documentName,
@@ -1135,6 +1154,25 @@ function wpsConnectorActivateCommandTarget(command) {
       hostMessage: error.message,
     });
   }
+  // 切换后必须复核：Activate() 可能在 WPS 里静默失败（文档只读、宿主不支持、窗口被占用）。
+  // 复核不过就拒绝执行——宁可报错，也不能把命令落到另一个文档上。
+  const targetHost = String(target.host || "").startsWith("wpp") ? "wpp" : "et";
+  const active = wpsConnectorScope();
+  if (active.host !== targetHost || active.documentKey !== String(target.documentKey || "")) {
+    wpsConnectorFail("SESSION_DOCUMENT_MISMATCH", "命令目标文档与当前活动文档不一致，已拒绝执行。", {
+      sessionId: target.sessionId,
+      toolName: command.toolName,
+      targetHost,
+      targetDocumentName: target.documentName || "",
+      targetDocumentKey: String(target.documentKey || ""),
+      activeHost: active.host,
+      activeDocumentName: active.documentIdentity?.name || "",
+      activeDocumentKey: active.documentKey,
+    });
+  }
+  // 命令已在本进程的目标文档上执行，同步会话号：后续心跳/注册按这个文档走。
+  wpsConnectorSessionId = active.sessionId;
+  wpsConnectorCurrentDocumentKey = active.documentKey;
 }
 async function wpsConnectorListHostSessions(host) {
   const json = await wpsConnectorRequest(`/api/sessions?onlyOnline=true&host=${encodeURIComponent(host)}`);

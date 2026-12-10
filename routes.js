@@ -24,6 +24,7 @@ import {
 } from './toolRunner.js';
 import { readSystemClipboard, writeSystemClipboard } from './clipboard.js';
 import { handleAddinStatic, isStaticPath } from './addinStatic.js';
+import { readCodexCatalog, invalidateCodexCatalog } from './codexCatalog.js';
 
 // connection.fetch 只接受 /api 下的精确路径，所以新接口统一挂在这个前缀下。
 // 固定端口上同时提供原版路径（/api/sessions/...），加载项不用改。
@@ -536,9 +537,14 @@ async function dispatch(request, url, path, method) {
   }
 
   if (path === '/api/agent/catalog' && method === 'GET') {
-    // 目录由 DSH 自己维护，插件侧看不到，所以给空列表而不是编造项目。
     const provider = normalizeAgentProvider(url.searchParams.get('provider'));
-    return json(200, { ok: true, provider, projects: [], threads: [], updatedAt: '', source: 'connector-suite-dsh' });
+    // Codex 的项目和对话就在本机 Codex 的存储里，读出来给面板。
+    // DeepSeek 在 DSH 里没有可枚举的对话目录，如实返回空，不拿 Codex 的顶替。
+    if (provider !== 'codex') {
+      return json(200, { ok: true, provider, projects: [], threads: [], updatedAt: '', source: 'connector-suite-dsh' });
+    }
+    const catalog = await readCodexCatalog({ force: queryBool(url.searchParams.get('refresh'), false) });
+    return json(200, { ok: true, provider, ...catalog });
   }
 
   const agentHistory = /^\/api\/agent\/([^/]+)\/history$/.exec(path);
@@ -586,18 +592,36 @@ async function dispatch(request, url, path, method) {
     return json(200, { ok: true, sessionId: agentStatus[1], run: null, sync: null });
   }
 
-  // ── 项目与对话目录：插件侧没有目录来源，返回空列表让面板正常渲染空态 ──
+  // ── 原版 bridge 的目录接口：面板选中 Codex 时打的就是这两个路径 ──
+  // 不补的话面板会拿到 404，退回到"无项目/无对话"的空态。
+  if (path === '/api/catalog' && method === 'GET') {
+    const catalog = await readCodexCatalog({ force: queryBool(url.searchParams.get('refresh'), false) });
+    return json(200, { ok: true, ...catalog });
+  }
+  if (path === '/api/catalog/refresh' && method === 'POST') {
+    invalidateCodexCatalog();
+    const catalog = await readCodexCatalog({ force: true });
+    return json(200, { ok: true, ...catalog });
+  }
+
+  // ── 项目与对话目录：直接读本机 Codex 的存储，和面板的 /api/agent/catalog 同源 ──
   if (path === '/api/projects' && method === 'GET') {
-    return json(200, { ok: true, projects: [], diagnostics: { sources: [] } });
+    const catalog = await readCodexCatalog();
+    return json(200, { ok: true, projects: catalog.projects, diagnostics: catalog.diagnostics });
   }
   if (path === '/api/projects/reload' && method === 'POST') {
-    return json(200, { ok: true, projects: [], diagnostics: { sources: [] } });
+    invalidateCodexCatalog();
+    const catalog = await readCodexCatalog({ force: true });
+    return json(200, { ok: true, projects: catalog.projects, diagnostics: catalog.diagnostics });
   }
   if (path === '/api/threads' && method === 'GET') {
-    return json(200, { ok: true, threads: [], diagnostics: { sources: [] } });
+    const catalog = await readCodexCatalog();
+    return json(200, { ok: true, threads: catalog.threads, diagnostics: catalog.diagnostics });
   }
   if (path === '/api/threads/reload' && method === 'POST') {
-    return json(200, { ok: true, threads: [], diagnostics: { sources: [] } });
+    invalidateCodexCatalog();
+    const catalog = await readCodexCatalog({ force: true });
+    return json(200, { ok: true, threads: catalog.threads, diagnostics: catalog.diagnostics });
   }
 
   // ── 长耗时操作进度：插件侧没有操作表，不假装有进度 ──
@@ -697,3 +721,4 @@ export async function listenFixedPortHttps(port, { host = '127.0.0.1', certPath,
 
 // 导出给离线测试用
 export { store as _store, selectSession, savedAgentThread };
+

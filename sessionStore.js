@@ -195,13 +195,34 @@ function commandInputWithScope(session, toolName, input = {}) {
   return next;
 }
 
+/**
+ * 命令的目标文档身份。
+ *
+ * 加载项是按宿主进程跑的，一个 WPS 表格进程里可能同时开着好几个工作簿，
+ * 而读写代码取的是"当前活动工作簿"。所以命令必须自带"这条命令是给哪个文档的"，
+ * 加载项执行前拿它核对自己的活动文档，对不上就拒绝执行。
+ * 没有这个字段，写授权会被执行到同一进程里另一个（可能未绑定的）文档上。
+ *
+ * 调用方传进来的同名参数一律被覆盖：目标身份只能由会话决定。
+ */
+function commandTarget(session) {
+  return {
+    sessionId: session.sessionId,
+    host: session.host,
+    documentName: session.documentName || '',
+    documentKey: session.documentKey || '',
+    documentIdentity: session.documentIdentity || null,
+  };
+}
+
 export function enqueueCommand(store, session, toolName, input) {
   const commandId = randomUUID();
   const command = {
     commandId,
     sessionId: session.sessionId,
     toolName,
-    input: commandInputWithScope(session, toolName, input),
+    // 目标身份放在最后覆盖：调用方不能通过参数把命令指向别的文档。
+    input: { ...commandInputWithScope(session, toolName, input), __wpsConnectorTarget: commandTarget(session) },
     status: 'queued',
     createdAt: nowIso(),
   };
