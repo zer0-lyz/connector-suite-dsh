@@ -20,8 +20,8 @@ function resolveWpsConnectorBridgeUrl() {
   const usable = /^https?:\/\//.test(origin) ? origin : WPS_CONNECTOR_FALLBACK_BRIDGE;
   return usable.replace(/\/$/, "");
 }
-const WPS_CONNECTOR_CLIENT_VERSION = "0.2.3";
-const WPS_CONNECTOR_CLIENT_BUILD = "2026.11.22-hide-table-modules.1";
+const WPS_CONNECTOR_CLIENT_VERSION = "0.2.4";
+const WPS_CONNECTOR_CLIENT_BUILD = "2026.12.10-reconcile.1";
 const WPS_CONNECTOR_SELECTION_PREVIEW_CELL_LIMIT = 256;
 const WPS_CONNECTOR_ET_DISPLAY_TEXT_CELL_LIMIT = 256;
 const WPS_CONNECTOR_ET_SOURCE_MAX_CELLS = 100000;
