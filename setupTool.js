@@ -29,6 +29,23 @@ export function registerSetupTools(ctx, state, config = {}) {
   const offs = [];
 
   offs.push(tools.register({
+    name: 'connector_suite_wps_setup',
+    isConcurrencySafe: () => false,
+    description: '配置独立的 Connector Suite DSH WPS 加载项；保留旧加载项，不修改 Office 配置或证书。dryRun=true 只预览。',
+    parameters: { type: 'object', properties: { dryRun: { type: 'boolean', description: '只预览，不写入' } }, additionalProperties: false },
+    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
+    async execute(args = {}) {
+      if (args.dryRun !== true && (!state.fixedPort || state.fixedPortError)) {
+        return { ok: false, error: { code: 'WPS_BRIDGE_NOT_READY', message: '本插件 WPS 端口未就绪或被占用，拒绝注册以免误连其他后台。' } };
+      }
+      const result = await runSetup({ scope: 'wps', wpsAddinUrl: config.wpsAddinUrl, dryRun: args.dryRun === true });
+      state.lastSetupAt = new Date().toISOString();
+      state.lastSetupOk = result.ok;
+      return result;
+    },
+  }));
+
+  offs.push(tools.register({
     name: 'connector_suite_setup_check',
     isConcurrencySafe: () => true,
     description: '检查 Connector Suite 的本机配置是否就绪：证书、Office 加载项清单、WPS 加载项注册。只读，不修改任何文件。',

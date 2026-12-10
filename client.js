@@ -81,14 +81,7 @@ window.__ModuleLoader__.load({
     }
 
     // ---------- 后端调用 ----------
-    // 两条通道，同一套接口：
-    //   1. DSH 端口（相对路径，同源）——首选
-    //   2. 固定端口 40260——DSH 端口不通时的备用
-    // DSH 的网页端口每次启动都变，页面和接口之间的相对路径在某些状态下会解析不到，
-    // 那时 fetch 直接抛「Failed to fetch」，拿不到任何状态码。所以先试相对路径，
-    // 网络层失败就退到固定端口；固定端口跨源，接口那边已经放行预检。
-    const FIXED_BASE = 'http://127.0.0.1:40260';
-    let activeBase = '';
+    // 面板操作只走 DSH 同源路由，禁止将带对话身份的操作回退重放到加载项端口。
 
     async function fetchOnce(base, path, init) {
       const response = await fetch(base + PREFIX + path, init);
@@ -107,20 +100,11 @@ window.__ModuleLoader__.load({
     async function callPane(path, body) {
       const init = { method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json' } };
       if (body !== undefined) init.body = JSON.stringify(body);
-      // 通道选过一次就记住，面板里后面的请求不再每次都先撞一次失败的。
-      const bases = activeBase ? [activeBase] : ['', FIXED_BASE];
-      let lastError = null;
-      for (const base of bases) {
-        try {
-          const payload = await fetchOnce(base, path, init);
-          if (activeBase !== base) { activeBase = base; diag({ channel: base === '' ? 'dsh' : 'fixed', base }); }
-          return payload;
-        } catch (error) {
-          lastError = error;
-          if (error && error.answered) break;
-        }
+      try {
+        return await fetchOnce('', path, init);
+      } catch (error) {
+        throw new Error('连不上 DSH 同源插件接口：' + String((error && error.message) || error));
       }
-      throw new Error('连不上插件接口：' + String((lastError && lastError.message) || lastError));
     }
 
     // ---------- 图标 ----------
@@ -138,9 +122,7 @@ window.__ModuleLoader__.load({
     // 三项检查：证书、Office 加载项清单、WPS 加载项注册。
     // 每一项的状态文案都是给人看的，不直接把后端的状态码甩出来。
     const SETUP_ITEMS = [
-      { key: 'certificate', label: '本机证书', okText: '已就绪' },
-      { key: 'office', label: 'Office 加载项', okText: '已就位' },
-      { key: 'wps', label: 'WPS 加载项', okText: '已注册' },
+      { key: 'wps', label: 'DSH WPS 加载项', okText: '已注册' },
     ];
 
     function setupItemText(key, item, setup) {
@@ -267,7 +249,7 @@ window.__ModuleLoader__.load({
           }
           // 配置检查和上面两项互不依赖，单独失败不该让文档列表也显示不出来。
           try {
-            setSetup(await callPane('/pane/setup/check'));
+            setSetup(await callPane('/pane/wps-setup/check'));
           } catch (err) {
             setSetup(null);
             setSetupError(String(err && err.message || err));
@@ -316,7 +298,7 @@ window.__ModuleLoader__.load({
         setSetupBusy(true);
         setSetupError('');
         try {
-          const result = await callPane('/pane/setup/run', { dryRun: true });
+          const result = await callPane('/pane/wps-setup/run', { dryRun: true });
           setPreview(result);
         } catch (err) {
           setSetupError('预览失败：' + String(err && err.message || err));
@@ -329,7 +311,7 @@ window.__ModuleLoader__.load({
         setSetupBusy(true);
         setSetupError('');
         try {
-          const result = await callPane('/pane/setup/run', {});
+          const result = await callPane('/pane/wps-setup/run', {});
           setRunResult(result);
           setPreview(null);
           if (result.summary) setSetup(result.summary);

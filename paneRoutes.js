@@ -28,6 +28,8 @@ export const PANE_ROUTES = [
   // 一键配置：检查只读、执行会写本机文件，所以分成两条。
   ['pane/setup/check', ['GET']],
   ['pane/setup/run', ['POST']],
+  ['pane/wps-setup/check', ['GET']],
+  ['pane/wps-setup/run', ['POST']],
 ];
 
 /** 把配置状态整理成面板直接能画的结构。 */
@@ -180,6 +182,23 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
         threadId,
         sessionId: body?.sessionId ? String(body.sessionId) : undefined,
       }));
+    }
+
+    // WPS 专用配置不读取或修改 Office/证书，也不要求 Office 清单存在。
+    if (path === '/pane/wps-setup/check' && method === 'GET') {
+      const status = await inspect({ scope: 'wps', wpsAddinUrl: config.wpsAddinUrl });
+      return json(200, { ok: true, ready: Boolean(status.wps?.registered), wps: { registered: Boolean(status.wps?.registered), ok: Boolean(status.wps?.registered) } });
+    }
+    if (path === '/pane/wps-setup/run' && method === 'POST') {
+      const body = await readJson(request);
+      if (body?.dryRun !== true && (!state.fixedPort || state.fixedPortError)) {
+        return fail(409, 'WPS_BRIDGE_NOT_READY', '本插件 WPS 端口未就绪或被占用，拒绝注册以免误连其他后台。');
+      }
+      const result = await run({ scope: 'wps', wpsAddinUrl: config.wpsAddinUrl, dryRun: body?.dryRun === true });
+      state.lastSetupAt = new Date().toISOString();
+      state.lastSetupOk = result.ok;
+      const status = await inspect({ scope: 'wps', wpsAddinUrl: config.wpsAddinUrl });
+      return json(200, { ...result, summary: { ready: Boolean(status.wps?.registered) } });
     }
 
     // 只读：当前配置到位情况。面板每次刷新都会调，所以不做任何写入。

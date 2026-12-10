@@ -63,7 +63,9 @@ async function call(method, path, { body, token, headers = {} } = {}) {
 async function register(token, extra = {}) {
   const res = await call('POST', '/api/sessions/register', {
     token,
-    body: { host: 'et', documentName: '测试表.xlsx', documentKey: 'doc-test-1', ...extra },
+    // 必须是可信文档标识（绝对路径 / URL / runtime 键），否则 provider 绑定会被
+    // bindingStore.trustedDocumentIdentity 拒绝（409 DOCUMENT_IDENTITY_REQUIRED）。
+    body: { host: 'et', documentName: '测试表.xlsx', documentKey: '/tmp/doc-test-1.xlsx', ...extra },
   });
   assert.equal(res.status, 200);
   return res;

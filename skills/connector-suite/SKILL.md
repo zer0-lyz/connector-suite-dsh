@@ -10,6 +10,8 @@ description: |
 
 ## 铁律
 
+WPS 工具只用本插件独立名称 `connector_suite_et_*` 和 `connector_suite_wpp_*`（例如 `connector_suite_et_read_range`）。无前缀的旧简写（`et_read_range` / `wpp_read_table` 等）默认**不注册**，调用会找不到工具；只有管理员在插件配置里显式打开 `registerLegacyAliases` 才有。未经用户明确授权，不自动绑定文档。WPS 配置使用 `connector_suite_wps_setup`，只在用户明确要求配置时调用。
+
 1. **先绑定，再读写。** 没绑定的文档，读写工具一律报「没有找到绑定当前对话的在线文档」。
 2. **先读，后写。** 写之前必须先读到目标区域的内容和格式，不然不知道往哪写、会覆盖什么。
 3. **写完必须回读核对。** 每次写入、格式化、插入之后都要读回来看一眼，确认真的生效了。
@@ -37,16 +39,16 @@ description: |
 
 ### 第 3 步：读写
 
-按文档类型选工具族。工具名是**下划线**写法（`et.read_range` → `et_read_range`）：
+按文档类型选工具族。工具名是**下划线 + `connector_suite_` 前缀**写法（`et.read_range` → `connector_suite_et_read_range`）：
 
 | 文档类型 | 工具族 | 例 |
 |---|---|---|
-| WPS 表格 | `et_*` | `et_read_range` `et_write_range` `et_format_range` |
-| WPS 文字 | `wpp_*` | `wpp_read_document_text` `wpp_insert_text` `wpp_apply_style` |
-| Excel | `excel_*` | `excel_read_range` `excel_write_blocks` `excel_format_range` |
-| Word | `word_*` | `word_read_tables` `word_insert_text` `word_format_paragraphs` |
+| WPS 表格 | `connector_suite_et_*` | `connector_suite_et_read_range` `connector_suite_et_write_range` `connector_suite_et_format_range` |
+| WPS 文字 | `connector_suite_wpp_*` | `connector_suite_wpp_read_document_text` `connector_suite_wpp_insert_text` `connector_suite_wpp_apply_style` |
+| Excel | `connector_suite_excel_*` | `connector_suite_excel_read_range` `connector_suite_excel_write_blocks` `connector_suite_excel_format_range` |
+| Word | `connector_suite_word_*` | `connector_suite_word_read_tables` `connector_suite_word_insert_text` `connector_suite_word_format_paragraphs` |
 
-每族有哪些工具，看工具自己的描述；不确定名字时不要编，先看工具清单。
+每族有哪些工具，看工具自己的描述；不确定名字时不要编，先看工具清单。无前缀的旧简写（`et_read_range` 等）默认**不再注册**，照旧名调用会找不到工具。
 
 **绑了多个文档**：`sessionId` 必须带，取第 1 步返回的那个值。
 
@@ -56,10 +58,10 @@ description: |
 
 ## 常用操作怎么拆
 
-- **改一片单元格**：`et_read_range` 读现状 → `et_write_range` 写值（多块用 `et_write_blocks`，一次调用带格式和公式）→ `et_read_range` 回读。
-- **WPS 文字里插入内容**：`wpp_read_document_text` 看现状 → `wpp_insert_text` / `wpp_insert_table` / `wpp_insert_news_article` → `wpp_read_document_text` 回读。
-- **统一排版**：`wpp_apply_paragraph_format_by_indexes` 按段落号批量设，或者 `wpp_apply_style` 套样式；表格用 `wpp_format_table` / `wpp_format_table_range`。改完 `wpp_read_paragraph_format` 或 `wpp_read_table_format` 核对。
-- **保存**：`et_save_workbook` / `wpp_save_document` / `word.*` 对应的保存工具。**只有用户要求保存时才保存**，不要自动存。
+- **改一片单元格**：`connector_suite_et_read_range` 读现状 → `connector_suite_et_write_range` 写值（多块用 `connector_suite_et_write_blocks`，一次调用带格式和公式）→ `connector_suite_et_read_range` 回读。
+- **WPS 文字里插入内容**：`connector_suite_wpp_read_document_text` 看现状 → `connector_suite_wpp_insert_text` / `connector_suite_wpp_insert_table` / `connector_suite_wpp_insert_news_article` → `connector_suite_wpp_read_document_text` 回读。
+- **统一排版**：`connector_suite_wpp_apply_paragraph_format_by_indexes` 按段落号批量设，或者 `connector_suite_wpp_apply_style` 套样式；表格用 `connector_suite_wpp_format_table` / `connector_suite_wpp_format_table_range`。改完 `connector_suite_wpp_read_paragraph_format` 或 `connector_suite_wpp_read_table_format` 核对。
+- **保存**：`connector_suite_et_save_workbook` / `connector_suite_wpp_save_document` / `connector_suite_word_*` 对应的保存工具。**只有用户要求保存时才保存**，不要自动存。
 
 ## 环境与连通性
 
@@ -69,7 +71,7 @@ description: |
 
 ## 不要做的事
 
-- 不要跳过第 1 步直接调 `et_read_range` 这类工具。
+- 不要跳过第 1 步直接调 `connector_suite_et_read_range` 这类工具。
 - 不要为了"确认文档在哪"去翻文件系统、OneDrive 目录或用户的下载文件夹——文档就在用户开着的窗口里。
 - 不要在用户没要求时执行保存。
 - 不要在没问过用户的情况下自动跑 `connector_suite_setup`。

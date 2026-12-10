@@ -69,7 +69,7 @@ const call = (path, { method = 'POST', body = {}, admit, state } = {}) => handle
 
 console.log('路由清单');
 
-await test('面板接口清单固定为六条', () => {
+await test('面板接口清单固定为八条', () => {
   assert.deepEqual(PANE_ROUTES, [
     ['pane/status', ['GET']],
     ['pane/documents', ['POST']],
@@ -77,6 +77,8 @@ await test('面板接口清单固定为六条', () => {
     ['pane/unbind', ['POST']],
     ['pane/setup/check', ['GET']],
     ['pane/setup/run', ['POST']],
+    ['pane/wps-setup/check', ['GET']],
+    ['pane/wps-setup/run', ['POST']],
   ]);
 });
 
@@ -494,6 +496,84 @@ await test('配置接口同样过 DSH 安全检查', async () => {
   assert.equal(res.status, 403);
   const body = await res.json();
   assert.equal(body.error.code, 'FORBIDDEN');
+});
+
+console.log('WPS 专用配置');
+
+// 陷阱 mock：WPS 路由不得读取 Office 清单，也不得按全量 scope 检查或执行。
+function wpsOnlySetup({ registered = true, calls = [], dryRun = true } = {}) {
+  return {
+    loadManifestText: async () => { throw new Error('WPS 不应加载 Office manifest'); },
+    inspectSetup: async (opts) => {
+      assert.deepEqual(opts, { scope: 'wps', wpsAddinUrl: 'http://127.0.0.1:3888' });
+      calls.push('inspect');
+      return {
+        wps: { registered },
+        get certificate() { throw new Error('WPS 不应读取证书状态'); },
+        get office() { throw new Error('WPS 不应读取 Office 状态'); },
+      };
+    },
+    runSetup: async (opts) => {
+      assert.deepEqual(opts, { scope: 'wps', wpsAddinUrl: 'http://127.0.0.1:3888', dryRun });
+      calls.push('run');
+      return { ok: true, dryRun, steps: [], manual: [] };
+    },
+  };
+}
+
+await test('WPS 检查只检查 WPS，不加载清单或读取证书、Office', async () => {
+  for (const registered of [true, false]) {
+    const calls = [];
+    const res = await handlePaneFetch(new Request('http://127.0.0.1/api/connector/pane/wps-setup/check'), {
+      config: { wpsAddinUrl: 'http://127.0.0.1:3888' }, setup: wpsOnlySetup({ registered, calls }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true, ready: registered, wps: { registered, ok: registered } });
+    assert.deepEqual(calls, ['inspect']);
+  }
+});
+
+await test('WPS 执行仅传 WPS scope，不加载清单或操作证书、Office', async () => {
+  const calls = [];
+  const state = {};
+  const res = await handlePaneFetch(new Request('http://127.0.0.1/api/connector/pane/wps-setup/run', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ dryRun: true }),
+  }), {
+    state, config: { officeBaseUrl: 'https://localhost:49999', wpsAddinUrl: 'http://127.0.0.1:3888' },
+    setup: wpsOnlySetup({ calls }),
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.dryRun, true);
+  assert.deepEqual(body.summary, { ready: true });
+  assert.deepEqual(calls, ['run', 'inspect']);
+  assert.ok(state.lastSetupAt);
+  assert.equal(state.lastSetupOk, true);
+});
+
+await test('WPS 执行在桥接端口未就绪或报错时拒绝且不调用后端', async () => {
+  for (const state of [{}, { fixedPort: 40260, fixedPortError: 'EADDRINUSE' }]) {
+    const calls = [];
+    const res = await handlePaneFetch(new Request('http://127.0.0.1/api/connector/pane/wps-setup/run', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    }), { state, config: { wpsAddinUrl: 'http://127.0.0.1:3888' }, setup: wpsOnlySetup({ calls, dryRun: false }) });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).error.code, 'WPS_BRIDGE_NOT_READY');
+    assert.deepEqual(calls, []);
+    assert.equal(state.lastSetupAt, undefined);
+  }
+});
+
+await test('WPS 端口就绪时允许实际执行', async () => {
+  const calls = [];
+  const state = { fixedPort: 40260 };
+  const res = await handlePaneFetch(new Request('http://127.0.0.1/api/connector/pane/wps-setup/run', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  }), { state, config: { wpsAddinUrl: 'http://127.0.0.1:3888' }, setup: wpsOnlySetup({ calls, dryRun: false }) });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).dryRun, false);
+  assert.deepEqual(calls, ['run', 'inspect']);
+  assert.equal(state.lastSetupOk, true);
 });
 
 console.log(`\n${failures.length ? '有失败' : '全部通过'}（${passed} 项）`);

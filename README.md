@@ -6,49 +6,35 @@
 
 装好插件，打开 Office 或 WPS 文档，DSH 里的助手就能读写表格和文档内容。
 
+## WPS 独立版：重要说明
+
+- DSH 插件内置独立的 WPS 加载项；在 DSH 插件市场安装或通过插件界面添加本地 bundle 后，完全重启 DSH，再在连接器面板使用「一键配置」或调用 `connector_suite_wps_setup`。首次在 WPS 打开 **Connector Suite DSH** 时可能需要手动信任并重启 WPS；保持 DSH 运行。
+- WPS 专用配置仅注册新的独立 WPS 加载项，不修改 Office 或证书，不移除、重写原版 WPS 加载项。WPS 注册目录仍为系统既有位置。新旧加载项可并存，分别连接各自后台。
+- 新插件绑定状态默认保存在 `~/.local/share/connector-suite-dsh/runtime/`，不会自动读取或改写旧版绑定；使用新插件需要重新绑定。只对用户明确授权且绑定本对话的文档进行操作。
+- 在对话中使用 `connector_suite_et_*` / `connector_suite_wpp_*`，避免同名无前缀工具被旧插件占用。先调用 `connector_suite_list_documents`，对用户指定文档调用 `connector_suite_bind_document`，操作前读取、写后回读。
+- 市场上架与干净机器首次配置、WPS Ribbon、窗口关闭/另存、独立文档实写和 Office 兼容均需实机验证；打包不等于已经上架或验收。
+
 ## 安装
 
-### 方式一：从 GitHub 克隆（推荐）
-
-```bash
-git clone git@github.com:zer0-lyz/connector-suite-dsh.git
-```
-
-然后在**这台机器**上做一次本地链接：
-
-1. 在 profile 的 `package.json`（`~/.dsh/profiles/<profile>/package.json`）的 `dependencies` 里加一行：
-   `"@local/connector-suite-dsh": "link:/克隆出来的绝对路径"`
-2. 在同目录的 `node_modules/@local/` 下建符号链接指向克隆目录。
-3. 在 profile 的 `cordis.patch.yml` 末尾追加：
-   ```yaml
-   - insert:
-       - id: connector-suite-dsh
-         name: '@local/connector-suite-dsh'
-         config: {}
-   ```
-4. 重启 DSH。
-5. 在对话里说「一键配置连接器」，再打开 Office 或 WPS 点一次「信任此加载项」。
-
-### 方式二：桌面版界面添加
-
-DSH 桌面版「插件 → 添加插件」里填本地目录路径，效果同方式一的第 3 步之后。
+在 DSH「插件 → 添加插件」选择本地 bundle 目录，或在正式上架后从市场安装。安装后完全重启 DSH，并通过面板的一键配置注册 WPS 加载项；必要时按宿主提示信任并重启 WPS。当前私有仓及市场上架状态需以实际发布为准。
 
 ### 换机器要改什么
 
 | 项 | 说明 |
 |---|---|
-| 绑定与对话状态 | 存在 `~/.local/share/wps-connector/runtime/`，不会跟着仓库走，换机器后绑定要重新绑 |
+| 绑定与对话状态 | 默认存于 `~/.local/share/connector-suite-dsh/runtime/`，与旧后台隔离；现有旧目录的绑定不会自动迁移，请在本插件重新绑定 |
 | 固定端口 | 默认 40260（http）/ 40261（https），被占用时插件会降级并记日志 |
 | 系统适配 | 目前只在 macOS 上验证过。Windows 的证书信任和加载项注册路径不同，`setup.js` 尚未适配 |
 
 ## 首次使用要配置一次
 
-插件登记了两个工具，在 DSH 对话里直接说就行：
+WPS 专用入口与旧版完整配置入口并存。只做 WPS 时使用专用入口：
 
 | 你说 | 工具 | 做什么 |
 |---|---|---|
-| 检查连接器配置状态 | `connector_suite_setup_check` | 只读检查：证书、Office 加载项、WPS 加载项现在是什么状态 |
-| 一键配置连接器 | `connector_suite_setup` | 写入 Office 加载项清单、注册 WPS 加载项，全部先备份 |
+| 预览 WPS 一键配置 | `connector_suite_wps_setup`（`dryRun: true`） | 仅检查 WPS 注册，不写入 |
+| 一键配置 WPS | `connector_suite_wps_setup` | 注册独立 WPS 加载项并备份现有配置，不触及证书和 Office |
+| 旧版完整配置 | `connector_suite_setup` | 兼容旧版，可能配置 Office 与证书；WPS 专用场景不要调用 |
 | 连接器插件状态 | `connector_suite_status` | 只读检查：插件是否加载、固定端口是否就绪、上次配置结果 |
 
 配置是幂等的，重复执行不会产生副作用，已经是目标状态就报告"无需改动"。所有写入都在用户目录内，不碰系统位置；需要管理员权限的动作（信任证书）不会代劳，会把要执行的命令回报给你。
@@ -142,23 +128,23 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 
 ## 工具
 
-登记进 DSH 对话的文档工具共 182 个，按 `documentTools.js` 里的 `ALLOWED` 白名单放行：
+登记进 DSH 对话的文档工具共 182 个，按 `documentTools.js` 里的 `ALLOWED` 白名单放行，全部以 `connector_suite_` 前缀注册：
 
 | 族 | 数量 | 例子 |
 |---|---|---|
-| `et_*` WPS 表格 | 22 | `et_read_range` `et_write_blocks` `et_format_range` |
-| `wpp_*` WPS 文字 | 94 | `wpp_read_document_text` `wpp_insert_text` `wpp_apply_style` |
-| `excel_*` Excel | 31 | `excel_read_range` `excel_write_blocks` `excel_format_range` |
-| `word_*` Word | 35 | `word_read_tables` `word_insert_text` `word_format_paragraphs` |
+| `connector_suite_et_*` WPS 表格 | 22 | `connector_suite_et_read_range` `connector_suite_et_write_blocks` `connector_suite_et_format_range` |
+| `connector_suite_wpp_*` WPS 文字 | 94 | `connector_suite_wpp_read_document_text` `connector_suite_wpp_insert_text` `connector_suite_wpp_apply_style` |
+| `connector_suite_excel_*` Excel | 31 | `connector_suite_excel_read_range` `connector_suite_excel_write_blocks` `connector_suite_excel_format_range` |
+| `connector_suite_word_*` Word | 35 | `connector_suite_word_read_tables` `connector_suite_word_insert_text` `connector_suite_word_format_paragraphs` |
 | `connector_suite_*` 插件自带 | 6 | `connector_suite_list_documents` `connector_suite_bind_document` |
 
 随包的两份工具定义（`assets/shared/toolSchemas.js` 134 条、`officeToolSchemas.js` 91 条，共 225 条）比白名单多 4 条，加载项侧也没有对应能力，所以不放行：`et.group_rows`、`et.ungroup_rows`、`et.read_row_outline`、`wpp.apply_table_settings`。
 
-**装了原版薄插件时，同名工具由原版提供（功能一样，同一个后台），本插件自动跳过不重复登记。**
+**无前缀别名默认不注册。** 同一份能力同时以 `mcp__connectors__*`、`connector_suite_*`、无前缀别名三份注入时，单次请求的工具数会突破上游模型的 1000 上限（实测 zai 返回 `400 code 1214`），整轮请求失败——无前缀别名是纯冗余，所以默认不登记。需要旧名字时在插件配置里设 `registerLegacyAliases: true` 打开。
 
 ## 与原版的关系
 
-原版（独立后台程序 + 开机自启 + 安装器）继续保留、照常可用，两边互不影响。插件和新旧后台共用同一份绑定文件，所以切换时文档的项目绑定不会丢；但不要让两边同时操作同一个文档。
+原版（独立后台程序 + 开机自启 + 安装器）继续保留、照常可用。新插件默认使用独立绑定文件，不读取、迁移或改写原版绑定；切换后需在新插件重新绑定文档。请不要让两边同时操作同一个文档。显式设置 `WPS_CONNECTOR_RUNTIME_ROOT`、`WPS_CONNECTOR_BINDINGS_PATH` 或 `WPS_CONNECTOR_AGENT_PROVIDER_STATE_PATH` 仍可覆盖路径；不要把它们指向旧后台目录，否则无法保证隔离。
 
 ## 已知限制
 

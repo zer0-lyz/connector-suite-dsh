@@ -46,7 +46,7 @@ function addSession(sessionId, host, documentName, { stale = false } = {}) {
 
 /** 文档工具链路：绑定后调 runTool，再模拟加载项取命令、回传结果。 */
 async function callViaRunTool(toolName, input) {
-  const pending = routes.runTool(toolName, input);
+  const pending = routes.runTool(toolName, input, { trustedThreadId: T1 });
   await new Promise((resolve) => setTimeout(resolve, 20));
   const [session] = [...store.sessions.values()];
   const next = sessionStore.takeNextCommand(store, session);
@@ -205,6 +205,47 @@ await test('两个对话各自绑不同文档互不影响', async () => {
   assert.equal(list2.documents.find((d) => d.sessionId === 'S1').boundToThisThread, false);
 });
 
+await test('别的对话已经绑定的文档不允许本对话直接顶掉', async () => {
+  addSession('S1', 'et', '预算表.xlsx');
+  await bind.bindDocument({ threadId: T2, sessionId: 'S1' });
+
+  await assert.rejects(
+    () => bind.bindDocument({ threadId: T1, sessionId: 'S1' }),
+    (error) => {
+      assert.equal(error.code, 'DOCUMENT_BOUND_TO_OTHER_THREAD');
+      assert.equal(error.status, 409);
+      assert.equal(error.details.boundThreadId, T2);
+      return true;
+    },
+  );
+
+  // 原绑定必须原样留着，两个对话都不能因此拿到这个文档。
+  assert.equal(store.sessions.get('S1').binding.threadId, T2);
+  assert.equal(routes.savedAgentThread(store, store.sessions.get('S1'), 'deepseek').threadId, T2);
+  const list1 = await bind.listDocuments({ threadId: T1 });
+  assert.equal(list1.documents.find((d) => d.sessionId === 'S1').boundToThisThread, false);
+});
+
+await test('原对话解绑之后别的对话才能接手', async () => {
+  addSession('S1', 'et', '预算表.xlsx');
+  await bind.bindDocument({ threadId: T2, sessionId: 'S1' });
+  await bind.unbindDocument({ threadId: T2, sessionId: 'S1' });
+
+  const res = await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
+  assert.equal(res.ok, true);
+  assert.equal(store.sessions.get('S1').binding.threadId, T1);
+  assert.equal(routes.savedAgentThread(store, store.sessions.get('S1'), 'deepseek').threadId, T1);
+});
+
+await test('同一个对话重复绑定同一个文档不算抢占', async () => {
+  addSession('S1', 'et', '预算表.xlsx');
+  await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
+  const res = await bind.bindDocument({ threadId: T1, sessionId: 'S1', threadTitle: '改名' });
+  assert.equal(res.ok, true);
+  assert.equal(res.boundCount, 1);
+  assert.equal(store.sessions.get('S1').binding.threadTitle, '改名');
+});
+
 await test('只解一个文档不影响同一对话绑着的其它文档', async () => {
   addSession('S1', 'et', '预算表.xlsx');
   addSession('S2', 'wpp', '合同.docx');
@@ -299,8 +340,8 @@ await test('绑定后文档工具直接走插件自己的命令通道', async ()
 
 await test('没绑定就调工具时报出中文说明', async () => {
   addSession('S1', 'et', '预算表.xlsx');
-  await assert.rejects(() => routes.runTool('et.read_range', { threadId: T1 }), (error) => {
-    assert.match(error.message, /No online WPS session is bound/);
+  await assert.rejects(() => routes.runTool('et.read_range', { threadId: T1 }, { trustedThreadId: T1 }), (error) => {
+    assert.equal(error.code, 'DEEPSEEK_BOUND_SESSION_NOT_FOUND');
     return true;
   });
 });

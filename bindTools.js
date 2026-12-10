@@ -12,7 +12,8 @@ import { ensureLoaded, _store as store } from './routes.js';
 import { pruneOfflineSessions } from './sessionStore.js';
 import {
   upsertBinding, removeBinding, persistAgentProviderState,
-  saveAgentThread, deleteAgentThread, savedAgentThread,
+  saveAgentThread, deleteAgentThread, savedAgentThread, findBindingForSession,
+  agentStateKey, trustedDocumentIdentity,
 } from './bindingStore.js';
 import { bridgeIdForHost } from './legacyBridge.js';
 
@@ -126,6 +127,22 @@ export async function bindDocument({ threadId, sessionId, threadTitle }) {
 
   const session = store.sessions.get(target.sessionId);
   const wanted = { threadId: String(threadId), threadTitle: String(threadTitle || '') };
+
+  // 这个文档已经绑在别的对话上时，不能直接顶掉：绑定的含义是"只有那个对话能操作它"，
+  // 允许覆盖就等于让本对话能悄悄接管别人的文档。要换对话，先在原对话里解绑。
+  const owner = savedAgentThread(store, session, 'deepseek')?.threadId || '';
+  if (owner && owner !== wanted.threadId) {
+    throw {
+      code: 'DOCUMENT_BOUND_TO_OTHER_THREAD',
+      status: 409,
+      message: '这个文档已经绑定在另一个对话上。请先在那个对话里解除绑定，再绑定到当前对话。',
+      details: {
+        sessionId: target.sessionId,
+        documentName: target.documentName || '（未命名）',
+        boundThreadId: owner,
+      },
+    };
+  }
 
   // 两条都要写：
   //   · session.binding 让面板、runTool 的绑定校验认这个文档

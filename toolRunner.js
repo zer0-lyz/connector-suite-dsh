@@ -217,6 +217,45 @@ export async function dispatchToSession(store, toolName, input = {}, { requireBi
   return { commandId: command.commandId, sessionId: session.sessionId, ...result };
 }
 
+// Agent 工具只能使用宿主传入的可信对话身份，不能借用通用项目回退。
+// 路由字段不下发给加载项；sessionId 仅用于在已授权集合中选文档。
+const AGENT_ROUTING_KEYS = new Set([
+  'threadId', 'conversationId', 'projectId', 'projectName', 'projectPath',
+  'threadCwd', 'threadTitle', 'documentRole', 'bindingId', 'documentKey',
+  'documentName', 'documentIdentity', 'binding', 'host', 'agentProvider',
+]);
+
+export async function dispatchToAgentSession(store, toolName, input = {}, trustedThreadId) {
+  if (typeof trustedThreadId !== 'string' || !trustedThreadId.trim()) {
+    throw { code: 'AGENT_THREAD_BINDING_REQUIRED', message: '无法确认当前 DeepSeek 对话身份。' };
+  }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw { code: 'INVALID_ARGUMENT', message: '工具参数必须是对象。' };
+  }
+  const expectedHost = expectedHostForTool(toolName);
+  if (!expectedHost) throw { code: 'HOST_UNSUPPORTED', message: `Unsupported agent tool: ${toolName}` };
+  pruneOfflineSessions(store);
+  const candidates = [...store.sessions.values()].filter((session) =>
+    session.status === 'online'
+    && String(session.host || '').startsWith(expectedHost)
+    && savedAgentThread(store, session, 'deepseek')?.threadId === trustedThreadId);
+  const matches = input.sessionId
+    ? candidates.filter((session) => session.sessionId === input.sessionId)
+    : candidates;
+  if (matches.length !== 1) {
+    throw {
+      code: matches.length ? 'AMBIGUOUS_SESSION' : 'DEEPSEEK_BOUND_SESSION_NOT_FOUND',
+      message: matches.length ? '多个文档绑定了当前对话，请指定文档。' : '没有找到绑定当前 DeepSeek 对话的在线文档。',
+      details: { count: matches.length },
+    };
+  }
+  const session = matches[0];
+  const safeInput = Object.fromEntries(Object.entries(input).filter(([key]) => !AGENT_ROUTING_KEYS.has(key)));
+  const command = enqueueCommand(store, session, toolName, { ...safeInput, sessionId: session.sessionId, threadId: trustedThreadId });
+  const result = await waitForCommand(command);
+  return { commandId: command.commandId, sessionId: session.sessionId, ...result };
+}
+
 // ── DeepSeek 对话入口 ───────────────────────────────────────────────────
 /** DSH 对话能调用的工具白名单（与旧 bridge 一致）。 */
 export const DEEPSEEK_ALLOWED_TOOLS = new Set([

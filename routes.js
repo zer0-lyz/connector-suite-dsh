@@ -20,7 +20,7 @@ import {
   deleteAgentThread, normalizeAgentProvider,
 } from './bindingStore.js';
 import {
-  statusForError, selectSession, dispatchToSession, deepseekSessions, deepseekTool,
+  statusForError, selectSession, dispatchToSession, dispatchToAgentSession, deepseekSessions, deepseekTool,
 } from './toolRunner.js';
 import { readSystemClipboard, writeSystemClipboard } from './clipboard.js';
 import { handleAddinStatic, isStaticPath } from './addinStatic.js';
@@ -657,10 +657,10 @@ async function dispatch(request, url, path, method, dshContext) {
 }
 
 /** 供插件内部直接调用工具（不经过 HTTP），跳过来源和标识检查。 */
-export async function runTool(toolName, input = {}) {
+export async function runTool(toolName, input = {}, { trustedThreadId } = {}) {
   await ensureLoaded();
   if (!(await toolExists(toolName))) throw { code: 'TOOL_NOT_FOUND', message: `Unknown tool: ${toolName}` };
-  return dispatchToSession(store, toolName, input);
+  return dispatchToAgentSession(store, toolName, input, trustedThreadId);
 }
 
 /**

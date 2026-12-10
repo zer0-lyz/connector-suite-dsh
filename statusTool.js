@@ -38,9 +38,13 @@ export function registerStatusTool(ctx, state) {
         bridges,
         documentToolCount: state.documentToolCount ?? 0,
         documentTools: state.documentTools ?? [],
-        // 名字已被别的插件（通常是原版薄插件）占用、所以本插件没重复登记的工具。
-        // 这些工具照样能用，只是提供者是另一个插件。
+        documentToolsIndependent: state.documentToolsIndependent ?? [],
+        documentToolIndependentCount: state.documentToolsIndependent?.length ?? 0,
+        documentToolsAliases: state.documentToolsAliases ?? [],
+        documentToolAliasCount: state.documentToolsAliases?.length ?? 0,
         documentToolsSkipped: state.documentToolsSkipped ?? [],
+        documentToolsFailed: state.documentToolsFailed ?? [],
+        documentToolsMissingSchemas: state.documentToolsMissingSchemas ?? [],
         lastBindAt: state.lastBindAt ?? null,
         lastBindDocument: state.lastBindDocument ?? null,
         note: '文档读写走插件自己的会话库，端口是插件自己开的（bridges）。某个端口 reachable 为 false 时，对应一侧的加载项连不上。',

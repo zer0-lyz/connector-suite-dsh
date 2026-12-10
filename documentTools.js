@@ -11,8 +11,7 @@ import { runTool } from './routes.js';
 // 对话里暴露的工具：两侧加载项实际声明的全部 182 个能力
 // （WPS 116 + Office 66），和各自后台放行的清单一一对应。
 //
-// 装了原版薄插件时，撞名的工具会被 alreadyRegistered 跳过、由原版提供；没装原版时
-// 这一个插件就能读写文档、改格式。所以清单按"全量"写，不按"增量"写。
+// 独立命名始终优先登记；原有未加前缀的名称仅在未被占用时作为兼容别名登记。
 const ALLOWED = new Set([
   // —— WPS 表格（22 个）——
   'et.add_worksheet', 'et.clear_range', 'et.create_chart', 'et.delete_range', 'et.delete_sheet_overlays', 'et.delete_worksheet', 'et.find_cells', 'et.format_range', 'et.insert_picture', 'et.insert_range', 'et.insert_shape', 'et.inspect_sheet_overlays', 'et.list_worksheets', 'et.read_format_sample', 'et.read_range', 'et.read_selection', 'et.rename_worksheet', 'et.save_workbook', 'et.select_range', 'et.verify_range', 'et.write_blocks', 'et.write_range',
@@ -65,15 +64,11 @@ function getTools(ctx) {
 
 /**
  * 这个工具在当前作用域里是否已经被别人登记了。
- * DSH 的 tools.register 对重名直接抛错（tool "x" is already registered），
- * 而本插件的 26 个文档工具和原版两个薄插件（wps-connector-deepseek /
- * office-connector-deepseek）登记的名字完全一样。装了原版就必然全部撞名，
- * 逐个登记会全部失败。撞名的工具功能上由原版薄插件提供（同一个后台），
- * 所以这里主动跳过，不再报错。
+ * DSH 的 tools.register 对重名抛错；先检测并跳过，不能覆盖其他插件。
  */
 function alreadyRegistered(tools, name) {
   try {
-    if (typeof tools.get === 'function') return tools.get(name) !== undefined;
+    if (typeof tools.get === 'function') return tools.get(name) != null;
   } catch { /* 查不到就当没登记，继续走 register */ }
   return false;
 }
@@ -84,10 +79,16 @@ function threadIdOf(exec) {
   return String(id);
 }
 
-async function callTool(toolName, input, exec) {
-  // threadId 一起传进去：runTool 的绑定校验靠它认出"这个文档绑在当前对话上"，
-  // 不传的话用户每次都得自己带 sessionId 和项目信息。
-  const result = await runTool(toolName, { ...(input || {}), threadId: threadIdOf(exec) });
+const ROUTING_FIELDS = [
+  'projectId', 'projectName', 'projectPath', 'threadId', 'conversationId',
+  'documentRole', 'bindingId', 'documentKey', 'binding',
+];
+
+async function callTool(toolName, input, exec, runner) {
+  // 模型输入不能决定身份或绑定范围；sessionId 是明确选择文档的业务参数。
+  const safeInput = { ...(input || {}) };
+  for (const field of ROUTING_FIELDS) delete safeInput[field];
+  const result = await runner(toolName, safeInput, { trustedThreadId: threadIdOf(exec) });
   if (result?.ok === false) {
     throw new Error(result.error?.message || `${toolName} 执行失败`);
   }
@@ -99,7 +100,15 @@ async function callTool(toolName, input, exec) {
  * @param ctx   DSH 上下文
  * @param state 插件运行状态
  */
-export async function registerDocumentTools(ctx, state = {}) {
+// 兼容别名的默认策略：不再登记。
+//
+// 三份同能力工具（mcp__connectors__* + connector_suite_* + 无前缀别名）同时注入时，
+// 单次请求的工具数会突破上游模型的 1000 上限（zai 返回 400 code 1214），整轮请求失败。
+// 无前缀别名是纯冗余——同名能力在另外两份里都有——所以默认不登记，
+// 需要旧名字时用 config.registerLegacyAliases 打开。
+const DEFAULT_REGISTER_LEGACY_ALIASES = false;
+
+export async function registerDocumentTools(ctx, state = {}, { runner = runTool, registerLegacyAliases = DEFAULT_REGISTER_LEGACY_ALIASES } = {}) {
   const tools = getTools(ctx);
   if (!tools || typeof tools.register !== 'function') return () => {};
 
@@ -107,42 +116,54 @@ export async function registerDocumentTools(ctx, state = {}) {
   const offs = [];
   const registered = [];
   const skipped = [];
+  const independent = [];
+  const aliases = [];
+  const failed = [];
+  const missingSchemas = [];
 
   for (const name of ALLOWED) {
     const schema = byName.get(name);
-    if (!schema) continue; // 打包清单里没有就跳过，不影响其它工具
+    if (!schema) { missingSchemas.push(name); continue; }
 
-    const publicName = name.replace('.', '_');
-
-    // 名字已被别的插件占用时跳过：这个工具的能力别人已经在提供，注册两份会互相顶掉。
-    if (alreadyRegistered(tools, publicName)) {
-      skipped.push(publicName);
-      continue;
-    }
-
-    try {
-      offs.push(tools.register({
-        name: publicName,
-        isConcurrencySafe: () => false,
-        description: toolLabel(name) + (schema.description || ''),
-        parameters: schema.inputSchema || { type: 'object', properties: {}, additionalProperties: true },
-        output: {
-          schema: { type: 'object', additionalProperties: true },
-          render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-        },
-        async execute(input, exec) {
-          return callTool(name, input, exec);
-        },
-      }));
-      registered.push(publicName);
-    } catch (error) {
-      ctx.logger?.warn?.(`connector-suite: 登记工具 ${publicName} 失败：${error?.message || error}`);
+    const alias = name.replace('.', '_');
+    const names = [[`connector_suite_${alias}`, independent]];
+    if (registerLegacyAliases) names.push([alias, aliases]);
+    for (const [publicName, group] of names) {
+      // 不覆盖任何已有工具，注册时仍须处理并发撞名。
+      if (alreadyRegistered(tools, publicName)) {
+        skipped.push(publicName);
+        continue;
+      }
+      try {
+        offs.push(tools.register({
+          name: publicName,
+          isConcurrencySafe: () => false,
+          description: toolLabel(name) + (schema.description || ''),
+          parameters: schema.inputSchema || { type: 'object', properties: {}, additionalProperties: true },
+          output: {
+            schema: { type: 'object', additionalProperties: true },
+            render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          },
+          async execute(input, exec) {
+            return callTool(name, input, exec, runner);
+          },
+        }));
+        registered.push(publicName);
+        group.push(publicName);
+      } catch (error) {
+        failed.push(publicName);
+        ctx.logger?.warn?.(`connector-suite: 登记工具 ${publicName} 失败：${error?.message || error}`);
+      }
     }
   }
 
   state.documentTools = registered;
   state.documentToolCount = registered.length;
   state.documentToolsSkipped = skipped;
+  state.documentToolsIndependent = independent;
+  state.documentToolsAliases = aliases;
+  state.documentToolsFailed = failed;
+  state.documentToolsMissingSchemas = missingSchemas;
   ctx.logger?.info?.(
     `connector-suite: 文档工具登记 ${registered.length} 个` +
     (skipped.length ? `，跳过 ${skipped.length} 个（名字已被其它插件占用）` : ''),

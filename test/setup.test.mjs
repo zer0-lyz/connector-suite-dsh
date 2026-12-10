@@ -100,13 +100,13 @@ await test('首次注册写入 publish.xml 与 authaddin.json', async () => {
   assert.equal(r.publishChanged, true);
   assert.equal(r.authChanged, true);
   const xml = await readFile(join(p.wpsJsaddons, 'publish.xml'), 'utf8');
-  assert.ok(xml.includes('wps_connector_wps_binding_v7'));
-  assert.ok(xml.includes('wps_connector_et_binding_v7'));
+  assert.ok(xml.includes('connector_suite_dsh_wps_binding_v1'));
+  assert.ok(xml.includes('connector_suite_dsh_et_binding_v1'));
   assert.ok(xml.includes('url="http://127.0.0.1:3891/"'));
   const data = JSON.parse(await readFile(join(p.wpsJsaddons, 'authaddin.json'), 'utf8'));
   assert.equal(typeof data.et, 'object');
   assert.equal(typeof data.wps, 'object');
-  const wpsKey = wpsItemKey('wps_connector_wps_binding_v7', 'http://127.0.0.1:3891');
+  const wpsKey = wpsItemKey('connector_suite_dsh_wps_binding_v1', 'http://127.0.0.1:3891');
   assert.equal(data.wps[wpsKey].path, 'http://127.0.0.1:3891');
   assert.equal(data.wps[wpsKey].enable, true);
   assert.ok(data.wps.namelist.split(';').includes(wpsKey));
@@ -123,7 +123,7 @@ await test('换地址后旧条目被清掉，只剩新的一条', async () => {
   assert.equal(r.publishChanged, true);
   assert.equal(r.authChanged, true);
   const data = JSON.parse(await readFile(join(p.wpsJsaddons, 'authaddin.json'), 'utf8'));
-  const connectorItems = Object.values(data.wps).filter((x) => x && typeof x === 'object' && String(x.name || '').startsWith('wps_connector_'));
+  const connectorItems = Object.values(data.wps).filter((x) => x && typeof x === 'object' && String(x.name || '').startsWith('connector_suite_dsh_'));
   assert.equal(connectorItems.length, 1, '不应残留旧条目');
   assert.equal(connectorItems[0].path, 'http://127.0.0.1:40260');
   const xml = await readFile(join(p.wpsJsaddons, 'publish.xml'), 'utf8');
@@ -143,38 +143,59 @@ await test('别的加载项条目被保留', async () => {
   assert.ok(after.wps.namelist.split(';').includes('foreignkey01'));
 });
 
-await test('把 enable_dev 和 debug=code 归一', async () => {
+await test('原版入口的 enable_dev 和 debug 设置原样保留', async () => {
   const publishPath = join(p.wpsJsaddons, 'publish.xml');
-  await writeFile(publishPath, `<?xml version="1.0" encoding="UTF-8"?>\n<jsplugins>\n    <jspluginonline type="wps" name="wps_connector_wps_binding_v7" enable="enable_dev" debug="code" url="http://127.0.0.1:3891/"/>\n</jsplugins>\n`);
-  await installWpsAddin({ wpsAddinUrl: 'http://127.0.0.1:40260', home });
-  const xml = await readFile(publishPath, 'utf8');
-  assert.equal(xml.includes('enable_dev'), false);
-  assert.equal(xml.includes('debug="code"'), false);
-  assert.equal(xml.match(/jspluginonline/g).length, 2);
-});
-
-await test('authaddin.json 损坏时不崩，并留下备份', async () => {
-  const authPath = join(p.wpsJsaddons, 'authaddin.json');
-  await writeFile(authPath, '{ 这不是 JSON');
+  const old = '    <jspluginonline type="wps" name="wps_connector_wps_binding_v7" enable="enable_dev" debug="code" url="http://127.0.0.1:3891/"/>';
+  await writeFile(publishPath, `<?xml version="1.0" encoding="UTF-8"?>\n<jsplugins>\n${old}\n</jsplugins>\n`);
   const r = await installWpsAddin({ wpsAddinUrl: 'http://127.0.0.1:40260', home });
   assert.equal(r.ok, true);
-  const files = await readdir(p.wpsJsaddons);
-  assert.ok(files.some((f) => f.startsWith('authaddin.json.bak-')), '应留下损坏文件的备份');
+  const xml = await readFile(publishPath, 'utf8');
+  assert.ok(xml.includes(old));
+  assert.equal(xml.match(/jspluginonline/g).length, 3);
+});
+
+await test('旧版认证记录与孤立 namelist 项保留', async () => {
+  const authPath = join(p.wpsJsaddons, 'authaddin.json');
   const data = JSON.parse(await readFile(authPath, 'utf8'));
-  assert.equal(typeof data.wps, 'object');
+  const legacyName = 'wps_connector_wps_binding_v7';
+  const legacyKey = wpsItemKey(legacyName, 'http://127.0.0.1:3891');
+  const legacy = { name: legacyName, path: 'http://127.0.0.1:3891', enable: false };
+  data.wps[legacyKey] = legacy;
+  data.wps.namelist += `;${legacyKey};unresolved`;
+  await writeFile(authPath, `${JSON.stringify(data, null, 4)}\n`);
+  const r = await installWpsAddin({ wpsAddinUrl: 'http://127.0.0.1:40260', home });
+  assert.equal(r.ok, true);
+  const after = JSON.parse(await readFile(authPath, 'utf8'));
+  assert.deepEqual(after.wps[legacyKey], legacy);
+  assert.ok(after.wps.namelist.split(';').includes(legacyKey));
+  assert.ok(after.wps.namelist.split(';').includes('unresolved'));
+});
+
+await test('authaddin.json 损坏时拒绝修改任一文件', async () => {
+  const authPath = join(p.wpsJsaddons, 'authaddin.json');
+  const publishPath = join(p.wpsJsaddons, 'publish.xml');
+  const previousAuth = await readFile(authPath, 'utf8');
+  const previousPublish = await readFile(publishPath, 'utf8');
+  await writeFile(authPath, '{ 这不是 JSON');
+  const r = await installWpsAddin({ wpsAddinUrl: 'http://127.0.0.1:40260', home });
+  assert.equal(r.ok, false);
+  assert.equal(await readFile(authPath, 'utf8'), '{ 这不是 JSON');
+  assert.equal(await readFile(publishPath, 'utf8'), previousPublish);
+  await writeFile(authPath, previousAuth);
 });
 
 console.log('状态检查');
 
 await test('inspectSetup 能看出已配置', async () => {
-  const s = await inspectSetup({ home, wpsAddinUrl: 'http://127.0.0.1:40260' });
-  assert.equal(s.office.every((x) => x.installed), true);
+  const s = await inspectSetup({ scope: 'wps', home, wpsAddinUrl: 'http://127.0.0.1:40260' });
+  assert.equal(s.scope, 'wps');
+  assert.equal('office' in s, false);
   assert.equal(s.wps.registered, true);
   assert.equal(s.wps.publishExists, true);
 });
 
 await test('地址不一致时报告未注册', async () => {
-  const s = await inspectSetup({ home, wpsAddinUrl: 'http://127.0.0.1:39999' });
+  const s = await inspectSetup({ scope: 'wps', home, wpsAddinUrl: 'http://127.0.0.1:39999' });
   assert.equal(s.wps.registered, false);
 });
 

@@ -1,12 +1,12 @@
 // 文档绑定：记录"哪个文档属于哪个项目 / 哪个对话"。
-// 绑定数据存在一个 JSON 文件里，和旧 bridge 用同一个文件，这样新旧两边能共用同一份绑定。
+// 默认使用插件独立目录，避免与旧 bridge 并行写入时覆盖其绑定。
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { canonicalDocumentKey, documentKeyFor, normalizeHost, normalizeText } from './sessionStore.js';
 
-const runtimeRoot = process.env.WPS_CONNECTOR_RUNTIME_ROOT || join(homedir(), '.local/share/wps-connector/runtime');
+const runtimeRoot = process.env.WPS_CONNECTOR_RUNTIME_ROOT || join(homedir(), '.local/share/connector-suite-dsh/runtime');
 export const bindingsPath = process.env.WPS_CONNECTOR_BINDINGS_PATH || join(runtimeRoot, 'project-bindings.local.json');
 const agentProviderStatePath = process.env.WPS_CONNECTOR_AGENT_PROVIDER_STATE_PATH || join(runtimeRoot, 'agent-provider-state.local.json');
 
@@ -114,7 +114,36 @@ export function findBindingForSession(store, session) {
   return store.bindings.bindings.find((binding) => canonicalDocumentKey(binding.documentKey) === key) || null;
 }
 
+// DeepSeek 权限绑定必须落在可验证的文档身份与精确宿主上，不使用文档名或会话号回退。
+//
+// 加载项给未保存文档生成的键带宿主前缀，而且可能出现两层：
+// main.js 的 wpsConnectorRuntimeDocumentKey 先返回 "wpp::runtime-<uuid>"，
+// wpsConnectorDocumentKey 又拼一次宿主，得到 "wpp::wpp::runtime-<uuid>"。
+// 所以这里必须把两种形态都剥干净再比较，否则未保存文档永远绑不上。
+const HOST_PREFIX = /^(?:et|wpp|excel|word)::/i;
+function stripHostPrefix(value) {
+  let text = String(value || '').trim();
+  while (HOST_PREFIX.test(text)) text = text.slice(text.indexOf('::') + 2);
+  return text;
+}
+
+export function trustedDocumentIdentity(session) {
+  const host = normalizeHost(session?.host);
+  if (!['et', 'wpp', 'excel', 'word'].includes(host) || !session?.sessionId) return null;
+  const key = stripHostPrefix(session.documentKey);
+  const runtime = stripHostPrefix(session.documentIdentity?.runtimeKey);
+  const isPath = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(key);
+  const isUrl = /^(?:https?|file):\/\//i.test(key);
+  const isRuntime = /^runtime-[A-Za-z0-9-]+$/.test(key) && key === runtime;
+  if (!key || !(isPath || isUrl || isRuntime)) return null;
+  return { host, documentKey: key, sessionId: String(session.sessionId) };
+}
+
 export function agentStateKey(session, provider) {
+  if (normalizeAgentProvider(provider) === 'deepseek') {
+    const identity = trustedDocumentIdentity(session);
+    return identity ? `deepseek:v2::${JSON.stringify([identity.host, identity.documentKey])}` : '';
+  }
   return `${normalizeAgentProvider(provider)}::${canonicalDocumentKey(documentKeyFor(session))}`;
 }
 
@@ -127,17 +156,26 @@ export function normalizeAgentProvider(provider) {
 
 /** 某个文档在某个对话提供方下记住的对话。 */
 export function savedAgentThread(store, session, provider) {
-  return store.agentProviderState.threads[agentStateKey(session, provider)] || null;
+  const key = agentStateKey(session, provider);
+  if (!key) return null;
+  const saved = store.agentProviderState.threads[key] || null;
+  if (normalizeAgentProvider(provider) === 'deepseek') {
+    const identity = trustedDocumentIdentity(session);
+    if (!identity || saved?.sessionId !== identity.sessionId || saved?.host !== identity.host || saved?.documentKey !== identity.documentKey) return null;
+  }
+  return saved;
 }
 
 /** 写入某个文档在某个提供方下的对话绑定。 */
 export function saveAgentThread(store, session, provider, value = {}) {
   const normalized = normalizeAgentProvider(provider);
   const key = agentStateKey(session, normalized);
+  if (!key) throw { code: 'DOCUMENT_IDENTITY_REQUIRED', status: 409, message: '文档身份不可靠，无法安全绑定；请先保存文档或重新打开加载项。' };
   const previous = store.agentProviderState.threads[key] || {};
   const now = new Date().toISOString();
+  const identity = normalized === 'deepseek' ? trustedDocumentIdentity(session) : {};
   store.agentProviderState.threads[key] = {
-    ...previous, ...value, agentProvider: normalized,
+    ...previous, ...value, ...identity, agentProvider: normalized,
     createdAt: previous.createdAt || now, updatedAt: now,
   };
   return store.agentProviderState.threads[key];

@@ -61,42 +61,12 @@ const DSH_ROUTES = [
 export function apply(ctx, config = {}) {
   const fixedPort = Number(config.fixedPort ?? 40260);
 
-  // 固定端口上的面板接口处理函数。
-  // 面板跑在 DSH 页面里，DSH 的网页端口每次启动都变，所以面板请求固定端口时是跨源调用：
-  // 要放行预检、允许来源，否则浏览器连响应都不给。
-  // 安全上只收本机来源：带 origin 的请求必须是 127.0.0.1 / localhost，
-  // 不带 origin 的（面板被浏览器策略剥掉 origin 时）放行——监听本来也只绑本机。
-  const paneConfig = { officeBaseUrl: config.officeBaseUrl, wpsAddinUrl: config.wpsAddinUrl };
-  const PANE_CORS = {
-    'access-control-allow-origin': '*',
-    'access-control-allow-methods': 'GET,POST,OPTIONS',
-    'access-control-allow-headers': 'content-type',
-    'access-control-max-age': '600',
-  };
-  const paneHandler = async (request) => {
-    const method = (request.method || 'GET').toUpperCase();
-    if (method === 'OPTIONS') return new Response(null, { status: 204, headers: PANE_CORS });
-    const origin = String(request.headers.get('origin') || '');
-    if (origin) {
-      let host = '';
-      try { host = new URL(origin).hostname; } catch { host = ''; }
-      if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]') {
-        return new Response(JSON.stringify({ ok: false, error: { code: 'FORBIDDEN', message: '面板接口只接受本机页面发来的请求' } }), {
-          status: 403, headers: { 'content-type': 'application/json; charset=utf-8', ...PANE_CORS },
-        });
-      }
-    }
-    try {
-      const response = await handlePaneFetch(request, { admit: null, state, config: paneConfig });
-      const headers = new Headers(response.headers);
-      for (const [key, value] of Object.entries(PANE_CORS)) headers.set(key, value);
-      return new Response(response.body, { status: response.status, headers });
-    } catch (error) {
-      ctx.logger?.error?.(`connector-suite: 面板接口出错 ${error?.message || error}`);
-      return new Response(JSON.stringify({ ok: false, error: { code: 'INTERNAL', message: String(error?.message || error) } }), {
-        status: 500, headers: { 'content-type': 'application/json; charset=utf-8', ...PANE_CORS },
-      });
-    }
+  // 固定端口只供加载项协议使用，不暴露面板操作。
+  const paneHandler = async () => {
+    // 面板包含绑定和配置写操作，不接受固定端口的跨源访问；仅 DSH 同源路由可访问。
+    return new Response(JSON.stringify({ ok: false, error: { code: 'FORBIDDEN', message: '面板接口仅可通过 DSH 同源访问' } }), {
+      status: 403, headers: { 'content-type': 'application/json; charset=utf-8' },
+    });
   };
 
   // 1. 在 DSH 自己的端口上登记接口
@@ -208,7 +178,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => {
     let dispose = () => {};
     let disposed = false;
-    registerDocumentTools(ctx, state).then((off) => {
+    registerDocumentTools(ctx, state, { registerLegacyAliases: config.registerLegacyAliases }).then((off) => {
       if (disposed) return off();
       dispose = off;
     }).catch((error) => {

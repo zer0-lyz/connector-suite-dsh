@@ -2,8 +2,8 @@
 <customUI xmlns="http://schemas.microsoft.com/office/2006/01/customui" onLoad="OnAddinLoad">
   <ribbon startFromScratch="false">
     <tabs>
-      <tab id="wpsConnectorTab" label="WPS Connector">
-        <group id="wpsConnectorGroup" label="Connector">
+      <tab id="wpsConnectorTab" label="Connector Suite DSH">
+        <group id="wpsConnectorGroup" label="Connector Suite DSH">
           <button id="btnShowConnectorPane" label="连接面板" onAction="OnAction" getEnabled="OnGetEnabled" getImage="GetImage" visible="true" size="large"/>
           <button id="btnShowAgentChat" label="Agent 对话" onAction="OnAction" getEnabled="OnGetEnabled" getImage="GetImage" visible="true" size="large"/>
           <button id="btnShowTableSync" label="表格同步" onAction="OnAction" getEnabled="OnGetEnabled" getImage="GetImage" visible="false" size="large"/>

@@ -4,13 +4,13 @@
 //   2. 每一步都先备份，失败不影响原状。
 //   3. 只做本机用户目录内的写入，不碰系统级位置。需要管理员权限的动作不代劳，改为回报给用户。
 //   4. 所有地址都从参数传入，不写死，方便以后把页面和接口搬进插件时改端口。
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, basename } from 'node:path';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile, copyFile, readdir, rename } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, copyFile, readdir, rename, mkdtemp, unlink } from 'node:fs/promises';
 
 const run = promisify(execFile);
 
@@ -240,83 +240,140 @@ export async function installOfficeManifest({ manifestText, officeBaseUrl, home 
 // ───────────────────────── 第 3 步：WPS 加载项注册 ─────────────────────────
 
 const WPS_DEFS = {
-  wps: { name: 'wps_connector_wps_binding_v7', type: 'wps' },
-  et: { name: 'wps_connector_et_binding_v7', type: 'et' },
+  wps: { name: 'connector_suite_dsh_wps_binding_v1', type: 'wps' },
+  et: { name: 'connector_suite_dsh_et_binding_v1', type: 'et' },
 };
-const WPS_NAME_PREFIX = 'wps_connector_';
-
-const isConnectorItem = (item) => item && typeof item === 'object' && String(item.name || '').startsWith(WPS_NAME_PREFIX);
+const normalizeWpsUrl = (url) => String(url || '').replace(/\/+$/, '');
+const isOwnedWpsEntry = (name) => Object.values(WPS_DEFS).some((def) => name === def.name);
+const xmlEscape = (text) => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const xmlUnescape = (text) => text.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 
 /** 生成 authaddin.json 里某个加载项的键：名称与地址的 sha256 前 32 位。 */
 export const wpsItemKey = (name, url) => createHash('sha256').update(`${name}|${url}`).digest('hex').slice(0, 32);
 
-export async function installWpsAddin({ wpsAddinUrl, home }) {
+// 系统 xmllint 验证完整 XML；拒绝 DTD/实体声明，避免读取外部资源。
+async function validWpsXml(text) {
+  if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(text)) return false;
+  return new Promise((resolve) => {
+    let child;
+    try { child = spawn('/usr/bin/xmllint', ['--nonet', '--noout', '-'], { stdio: ['pipe', 'ignore', 'ignore'] }); }
+    catch { resolve(false); return; }
+    let settled = false;
+    const finish = (ok) => { if (!settled) { settled = true; clearTimeout(timer); resolve(ok); } };
+    const timer = setTimeout(() => { child.kill(); finish(false); }, 5000);
+    child.on('error', () => finish(false));
+    child.on('close', (code) => finish(code === 0));
+    child.stdin.on('error', () => finish(false));
+    child.stdin.end(text);
+  });
+}
+async function readOptional(path) {
+  try { return await readFile(path, 'utf8'); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+async function atomicWpsWrite(dir, path, text) {
+  const temp = join(dir, `.connector-suite-${basename(path)}-${process.pid}-${Math.random().toString(36).slice(2)}.tmp`);
+  try { await writeFile(temp, text, { flag: 'wx' }); await rename(temp, path); }
+  finally { await unlink(temp).catch(() => {}); }
+}
+
+// 写入前先完整解析和备份；无法判断所有权或格式损坏时保留原文并停止。
+export async function installWpsAddin({ wpsAddinUrl, home, testHooks }) {
   const p = resolvePaths(home);
   const dir = p.wpsJsaddons;
-  await mkdir(dir, { recursive: true });
-  const backupDir = join(p.wpsBackupRoot, shortStamp());
-  const base = wpsAddinUrl.replace(/\/$/, '');
+  const base = normalizeWpsUrl(wpsAddinUrl);
+  if (!base) return { ok: false, reason: 'WPS 加载项地址为空' };
   const iconUrl = `${base}/images/connector.svg`;
-
-  // publish.xml
   const publishPath = join(dir, 'publish.xml');
-  const publishBefore = existsSync(publishPath)
-    ? await readFile(publishPath, 'utf8')
-    : '<?xml version="1.0" encoding="UTF-8"?>\n<jsplugins>\n</jsplugins>\n';
-  let publishAfter = publishBefore
-    .replace(/enable="enable_dev"/g, 'enable="enable"')
-    .replace(/debug="code"/g, 'debug=""')
-    .replace(/\s*<jspluginonline\b(?=[^>]*name="wps_connector_[^"]+")[^>]*\/?>(?:<\/jspluginonline>)?/g, '');
-  const entries = Object.values(WPS_DEFS)
-    .map((d) => `    <jspluginonline type="${d.type}" image="${iconUrl}" name="${d.name}" debug="" icon="${iconUrl}" enable="enable" install="null" imageUrl="${iconUrl}" url="${base}/"/>`)
-    .join('\n');
-  if (/<\/jsplugins>\s*$/.test(publishAfter)) {
-    publishAfter = publishAfter.replace(/\s*<\/jsplugins>\s*$/, `\n${entries}\n</jsplugins>\n`);
-  } else {
-    publishAfter = `<?xml version="1.0" encoding="UTF-8"?>\n<jsplugins>\n${entries}\n</jsplugins>\n`;
-  }
-  const publishChanged = publishAfter !== publishBefore;
-  if (publishChanged) {
-    await backupFile(publishPath, backupDir);
-    await writeFile(publishPath, publishAfter);
-  }
-
-  // authaddin.json
   const authPath = join(dir, 'authaddin.json');
-  const authBefore = existsSync(authPath) ? await readFile(authPath, 'utf8') : null;
-  let data = { et: { namelist: '' }, wps: { namelist: '' } };
-  if (authBefore !== null) {
-    try {
-      data = JSON.parse(authBefore);
-    } catch {
-      await copyFile(authPath, `${authPath}.bak-${shortStamp()}-invalid-json`);
-    }
+  const publishBefore = await readOptional(publishPath);
+  const authBefore = await readOptional(authPath);
+  let publish = publishBefore ?? '<?xml version="1.0" encoding="UTF-8"?>\n<jsplugins>\n</jsplugins>\n';
+  if (!/<jsplugins(?:\s[^>]*)?>/.test(publish) || !/<\/jsplugins>\s*$/.test(publish) || !(await validWpsXml(publish))) {
+    return { ok: false, reason: 'publish.xml 格式无法识别，未修改' };
   }
+  let data;
+  try {
+    data = authBefore === null ? {} : JSON.parse(authBefore);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error();
+    for (const section of ['wps', 'et']) {
+      if (data[section] !== undefined && (!data[section] || typeof data[section] !== 'object' || Array.isArray(data[section]))) throw new Error();
+      if (data[section]?.namelist !== undefined && typeof data[section].namelist !== 'string') throw new Error();
+    }
+  } catch {
+    return { ok: false, reason: 'authaddin.json 格式无法识别，未修改' };
+  }
+  // 仅更新本插件独立名称；原版和其他加载项保持原样。
+  publish = publish.replace(/^[ \t]*<jspluginonline\b[^>]*\/>(?:\r?\n)?/gm, (entry) => {
+    const attr = (name) => { const m = new RegExp(`\\b${name}\\s*=\\s*(["'])(.*?)\\1`).exec(entry); return m ? xmlUnescape(m[2]) : ''; };
+    return isOwnedWpsEntry(attr('name'), attr('url'), base) ? '' : entry;
+  });
+  // 不能安全识别的同名条目（例如行内或非自闭合 XML）拒绝操作，避免重复注册。
+  if (Object.values(WPS_DEFS).some((def) => publish.includes(def.name))) {
+    return { ok: false, reason: 'publish.xml 存在无法安全更新的同名入口，未修改' };
+  }
+  const entries = Object.values(WPS_DEFS).map((d) =>
+    `    <jspluginonline type="${d.type}" image="${xmlEscape(iconUrl)}" name="${d.name}" debug="" icon="${xmlEscape(iconUrl)}" enable="enable" install="null" imageUrl="${xmlEscape(iconUrl)}" url="${xmlEscape(base)}/"/>`).join('\n');
+  const publishAfter = publish.replace(/<\/jsplugins>\s*$/, `${entries}\n</jsplugins>\n`);
+  if (!(await validWpsXml(publishAfter))) return { ok: false, reason: '生成的 publish.xml 格式无效，未修改' };
   for (const section of ['et', 'wps']) {
-    if (!data[section] || typeof data[section] !== 'object') data[section] = { namelist: '' };
-    const sec = data[section];
+    const sec = data[section] ??= { namelist: '' };
+    const removed = new Set();
     for (const [key, item] of Object.entries(sec)) {
-      if (key !== 'namelist' && isConnectorItem(item)) delete sec[key];
+      if (key !== 'namelist' && item && typeof item === 'object' && isOwnedWpsEntry(item.name, item.path, base)) {
+        removed.add(key);
+        delete sec[key];
+      }
     }
     const def = WPS_DEFS[section];
     const key = wpsItemKey(def.name, base);
-    sec[key] = {
-      enable: true, icon: iconUrl, image: iconUrl, imageUrl: iconUrl,
-      isload: false, md5: '', mode: 1, name: def.name, path: base,
-    };
-    const current = String(sec.namelist || '').split(';').filter(Boolean);
-    const others = current.filter((k) => sec[k] && !isConnectorItem(sec[k]));
-    sec.namelist = [...new Set([...others, key])].join(';');
+    if (Object.hasOwn(sec, key)) return { ok: false, reason: `authaddin.json 的 ${section} 键冲突，未修改` };
+    sec[key] = { enable: true, icon: iconUrl, image: iconUrl, imageUrl: iconUrl,
+      isload: false, md5: '', mode: 1, name: def.name, path: base };
+    const current = String(sec.namelist || '').split(';').filter(Boolean).filter((k) => !removed.has(k) && k !== key);
+    sec.namelist = [...current, key].join(';');
   }
-  // 是否改动只看最终内容与原内容是否不同。中间步骤（先删后加）即使结果一样也不算改动。
-  const serialized = `${JSON.stringify(data, null, 4)}\n`;
-  const authChanged = authBefore !== serialized;
-  if (authChanged) {
-    await backupFile(authPath, backupDir);
-    await writeFile(authPath, serialized);
+  const authAfter = `${JSON.stringify(data, null, 4)}\n`;
+  const publishChanged = publishAfter !== publishBefore;
+  const authChanged = authAfter !== authBefore;
+  if (!publishChanged && !authChanged) return { ok: true, dir, backupDir: null, publishChanged, authChanged };
+  await mkdir(dir, { recursive: true });
+  await mkdir(p.wpsBackupRoot, { recursive: true });
+  const backupDir = await mkdtemp(join(p.wpsBackupRoot, `${shortStamp()}-`));
+  // 按读取快照备份，不能把并发修改后的文件误当成原始备份。
+  if (publishChanged && publishBefore !== null) await writeFile(join(backupDir, 'publish.xml'), publishBefore, { flag: 'wx', mode: 0o600 });
+  if (authChanged && authBefore !== null) await writeFile(join(backupDir, 'authaddin.json'), authBefore, { flag: 'wx', mode: 0o600 });
+  const files = [
+    { path: publishPath, before: publishBefore, after: publishAfter, changed: publishChanged, written: false },
+    { path: authPath, before: authBefore, after: authAfter, changed: authChanged, written: false },
+  ];
+  try {
+    for (const file of files) {
+      if (!file.changed) continue;
+      if (testHooks?.beforeWrite) await testHooks.beforeWrite(basename(file.path));
+      // 每次写入前重验两个文件，避免覆盖已观察到的并发变更。
+      for (const current of files) {
+        if (await readOptional(current.path) !== (current.written ? current.after : current.before)) {
+          throw new Error(`${basename(current.path)} 在配置期间已变化`);
+        }
+      }
+      await atomicWpsWrite(dir, file.path, file.after);
+      file.written = true;
+    }
+  } catch (error) {
+    const rollbackErrors = [];
+    for (const file of files.filter((f) => f.written).reverse()) {
+      try {
+        // 外部已经修改过则绝不回滚覆盖它，保留备份供手工处理。
+        if (await readOptional(file.path) !== file.after) { rollbackErrors.push(`${basename(file.path)} 已被外部修改`); continue; }
+        if (file.before === null) await unlink(file.path);
+        else await atomicWpsWrite(dir, file.path, file.before);
+      } catch (e) { rollbackErrors.push(`${basename(file.path)}: ${e.message}`); }
+    }
+    return { ok: false, dir, backupDir, publishChanged: false, authChanged: false,
+      reason: `WPS 配置未完成：${error.message}${rollbackErrors.length ? `；回滚未完成：${rollbackErrors.join('；')}` : '；已回滚本次写入'}` };
   }
-
-  return { ok: true, dir, backupDir: publishChanged || authChanged ? backupDir : null, publishChanged, authChanged };
+  return { ok: true, dir, backupDir, publishChanged, authChanged };
 }
 
 // ───────────────────────── 总入口 ─────────────────────────
@@ -334,6 +391,19 @@ export async function runSetup(opts = {}) {
   const dryRun = opts.dryRun === true;
   const steps = [];
   const manual = [];
+
+  // WPS-only 必须在任何证书或 Office 检查前返回。
+  if (opts.scope === 'wps') {
+    const p = resolvePaths(opts.home);
+    if (dryRun) {
+      steps.push({ step: 'WPS 加载项', changed: false, note: `将写入 ${p.wpsJsaddons}，地址 ${wpsAddinUrl}` });
+    } else {
+      const r = await installWpsAddin({ wpsAddinUrl, home: opts.home });
+      steps.push({ step: 'WPS 加载项', changed: Boolean(r.publishChanged || r.authChanged), ok: r.ok, note: r.ok ? `publish.xml ${r.publishChanged ? '已更新' : '无需改动'}，authaddin.json ${r.authChanged ? '已更新' : '无需改动'}` : r.reason });
+      if (r.ok) manual.push('完全退出 WPS 再重新打开，在"工具 → 开发工具 → 加载项"里启用');
+    }
+    return { ok: !steps.some((s) => s.ok === false), scope: 'wps', dryRun, wpsAddinUrl, steps, manual };
+  }
 
   // 1. 证书
   const certBefore = await inspectCert();
@@ -378,7 +448,7 @@ export async function runSetup(opts = {}) {
     steps.push({ step: 'WPS 加载项', changed: false, note: `将写入 ${paths.wpsJsaddons}，地址 ${wpsAddinUrl}` });
   } else {
     const r = await installWpsAddin({ wpsAddinUrl });
-    steps.push({ step: 'WPS 加载项', changed: r.publishChanged || r.authChanged, ok: r.ok, note: `publish.xml ${r.publishChanged ? '已更新' : '无需改动'}，authaddin.json ${r.authChanged ? '已更新' : '无需改动'}` });
+    steps.push({ step: 'WPS 加载项', changed: r.publishChanged || r.authChanged, ok: r.ok, note: r.ok ? `publish.xml ${r.publishChanged ? '已更新' : '无需改动'}，authaddin.json ${r.authChanged ? '已更新' : '无需改动'}` : r.reason });
     if (r.ok) manual.push('完全退出 WPS 再重新打开，在"工具 → 开发工具 → 加载项"里启用');
   }
 
@@ -389,11 +459,6 @@ export async function runSetup(opts = {}) {
 /** 只检查当前状态，不做任何写入。给状态工具用。 */
 export async function inspectSetup(opts = {}) {
   const p = resolvePaths(opts.home);
-  const cert = await inspectCert();
-  const office = p.officeWef.map((dir) => ({
-    dir,
-    installed: existsSync(join(dir, 'office-connector.xml')),
-  }));
   const wpsPublish = join(p.wpsJsaddons, 'publish.xml');
   const wpsAuth = join(p.wpsJsaddons, 'authaddin.json');
   let wpsRegistered = false;
@@ -401,12 +466,15 @@ export async function inspectSetup(opts = {}) {
     try {
       const data = JSON.parse(await readFile(wpsAuth, 'utf8'));
       const base = (opts.wpsAddinUrl || DEFAULT_WPS_ADDIN_URL).replace(/\/$/, '');
-      wpsRegistered = ['et', 'wps'].some((s) => Object.values(data?.[s] || {}).some((item) => isConnectorItem(item) && item.path === base));
+      wpsRegistered = ['et', 'wps'].every((s) => Object.values(data?.[s] || {}).some((item) => item?.name === WPS_DEFS[s].name && item.path === base));
     } catch { wpsRegistered = false; }
   }
-  return {
-    certificate: cert,
-    office,
-    wps: { publishExists: existsSync(wpsPublish), authExists: existsSync(wpsAuth), registered: wpsRegistered },
-  };
+  const wps = { publishExists: existsSync(wpsPublish), authExists: existsSync(wpsAuth), registered: wpsRegistered };
+  if (opts.scope === 'wps') return { scope: 'wps', wps };
+  const cert = await inspectCert();
+  const office = p.officeWef.map((dir) => ({
+    dir,
+    installed: existsSync(join(dir, 'office-connector.xml')),
+  }));
+  return { certificate: cert, office, wps };
 }
