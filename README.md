@@ -1,0 +1,199 @@
+# Connector Suite · DSH 插件形态
+
+在 DeepSeek Harness 进程内提供 Office / WPS 加载项的接口。装上插件后不需要独立后台程序、不需要开机自启任务、不需要额外安装运行环境。
+
+## 安装后能做什么
+
+装好插件，打开 Office 或 WPS 文档，DSH 里的助手就能读写表格和文档内容。
+
+## 安装
+
+### 方式一：从 GitHub 克隆（推荐）
+
+```bash
+git clone git@github.com:zer0-lyz/connector-suite-dsh.git
+```
+
+然后在**这台机器**上做一次本地链接：
+
+1. 在 profile 的 `package.json`（`~/.dsh/profiles/<profile>/package.json`）的 `dependencies` 里加一行：
+   `"@local/connector-suite-dsh": "link:/克隆出来的绝对路径"`
+2. 在同目录的 `node_modules/@local/` 下建符号链接指向克隆目录。
+3. 在 profile 的 `cordis.patch.yml` 末尾追加：
+   ```yaml
+   - insert:
+       - id: connector-suite-dsh
+         name: '@local/connector-suite-dsh'
+         config: {}
+   ```
+4. 重启 DSH。
+5. 在对话里说「一键配置连接器」，再打开 Office 或 WPS 点一次「信任此加载项」。
+
+### 方式二：桌面版界面添加
+
+DSH 桌面版「插件 → 添加插件」里填本地目录路径，效果同方式一的第 3 步之后。
+
+### 换机器要改什么
+
+| 项 | 说明 |
+|---|---|
+| 绑定与对话状态 | 存在 `~/.local/share/wps-connector/runtime/`，不会跟着仓库走，换机器后绑定要重新绑 |
+| 固定端口 | 默认 40260（http）/ 40261（https），被占用时插件会降级并记日志 |
+| 系统适配 | 目前只在 macOS 上验证过。Windows 的证书信任和加载项注册路径不同，`setup.js` 尚未适配 |
+
+## 首次使用要配置一次
+
+插件登记了两个工具，在 DSH 对话里直接说就行：
+
+| 你说 | 工具 | 做什么 |
+|---|---|---|
+| 检查连接器配置状态 | `connector_suite_setup_check` | 只读检查：证书、Office 加载项、WPS 加载项现在是什么状态 |
+| 一键配置连接器 | `connector_suite_setup` | 写入 Office 加载项清单、注册 WPS 加载项，全部先备份 |
+| 连接器插件状态 | `connector_suite_status` | 只读检查：插件是否加载、固定端口是否就绪、上次配置结果 |
+
+配置是幂等的，重复执行不会产生副作用，已经是目标状态就报告"无需改动"。所有写入都在用户目录内，不碰系统位置；需要管理员权限的动作（信任证书）不会代劳，会把要执行的命令回报给你。
+
+**仍需手动的一步**：Office 和 WPS 首次打开加载项时会弹出"信任此加载项"提示，必须点一次。这是 Office 和 WPS 的安全要求，任何插件都绕不开。
+
+## 工作方式
+
+插件在两个地方提供接口：
+
+| 位置 | 地址 | 谁用 |
+|---|---|---|
+| 固定端口 | `http://127.0.0.1:40260/api/*` | 加载项（地址固定，不受 DSH 端口变化影响） |
+| DSH 端口 | `http://127.0.0.1:<DSH端口>/api/connector/*` | 调试用，DSH 每次启动端口会变 |
+
+固定端口上两种前缀都认（`/api/handshake` 和 `/api/connector/handshake` 都返回 200），加载项用的是前者。
+
+访问需要先握手拿标识：
+
+```bash
+# 1. 握手（无需标识）
+curl http://127.0.0.1:40260/api/handshake
+
+# 2. 带标识访问
+curl -H "x-connector-token: <上一步返回的 token>" \
+     http://127.0.0.1:40260/api/sessions
+```
+
+安全边界：只监听 `127.0.0.1`；跨站请求（`sec-fetch-site: cross-site`）直接拒绝；无标识或标识错误返回 401。
+
+## 接口
+
+| 接口 | 说明 |
+|---|---|
+| `GET /api/connector/health` | 存活检查 |
+| `GET /api/connector/handshake` | 取访问标识 |
+| `GET /api/connector/ping` | 连通检查 |
+| `POST /api/connector/echo` | 回显测试 |
+| `GET /api/connector/sessions` | 在线文档列表 |
+| `POST /api/connector/sessions/register` | 加载项注册文档 |
+| `POST /api/connector/sessions/reconcile` | 加载项上报"还开着哪些文档"，服务端按清单对齐并清掉已关闭的会话 |
+| `GET|POST|DELETE /api/connector/sessions/{id}/binding` | 读写/解除项目绑定 |
+| `POST /api/connector/sessions/{id}/heartbeat` | 加载项心跳（带当前选区） |
+| `GET /api/connector/sessions/{id}/commands/next` | 加载项拉取待执行命令 |
+| `POST /api/connector/commands/{id}/result` | 加载项回传执行结果 |
+| `POST /api/connector/tools/{组}/{名}` | DSH 调用工具（134 条） |
+| `GET /api/connector/tools/schema` | 工具清单 |
+| `POST /api/connector/call` | 转发任意接口（仅限 `/api` 下） |
+| `GET /api/connector/clipboard` | 读系统剪贴板 |
+| `POST /api/connector/clipboard` | 写系统剪贴板 |
+| `POST /api/connector/deepseek/sessions` | 按对话列出文档 |
+| `POST /api/connector/deepseek/tool` | DSH 工具入口 |
+
+接口路径、字段和错误码与原版后台程序一致，加载项不改代码即可切换。
+
+## 配置项
+
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `fixedPort` | `40260` | 加载项访问的固定端口（https 固定用 40261，不可配） |
+| `officeBaseUrl` | `https://localhost:40261` | Office 加载项页面地址 |
+| `wpsAddinUrl` | `http://127.0.0.1:40260` | WPS 加载项页面地址 |
+
+改端口或地址后重新执行一次 `connector_suite_setup`。
+
+## 怎么用（三种入口）
+
+### 1. 斜杠技能（推荐，明确指定）
+
+插件自带三个技能，在对话输入框打 `/` 就能看到：
+
+| 技能 | 什么时候用 |
+|---|---|
+| `/connector-suite` | 不确定是 WPS 还是 Office，或者两种都有 |
+| `/wps-connector` | 只操作 WPS 表格 / WPS 文字 |
+| `/office-connector` | 只操作 Excel / Word |
+
+技能会告诉模型按"列文档 → 绑定 → 读写 → 回读核对"的顺序做，并把工具名、参数、常见坑写清楚。**这是原来 Codex 里 `/wps-connector` `/connector-suite` 的等价物。**
+
+### 2. 直接说人话
+
+不用打斜杠。说"读一下这个表格 A1 到 D20""把这段文字加粗""在文档里插入一张表"就行——技能 description 里写了触发条件，模型会自动路由过去。
+
+### 3. 侧边栏面板
+
+右侧栏「连接器」里能看到两个后台的连通状态、当前打开着的文档、哪些已绑到本对话，每个文档后面有「绑定 / 解绑」按钮。**每个文档各自绑、各自解，绑新的不影响已经绑好的。**
+
+### 绑了多个文档之后
+
+调用文档工具时必须带 `sessionId`（面板和技能都会提示），否则原版后台会报「多个文档绑定了当前对话，请指定文档」。工具参数里本来就支持 `sessionId`，直接传就行。
+
+## 工具
+
+登记进 DSH 对话的文档工具共 182 个，按 `documentTools.js` 里的 `ALLOWED` 白名单放行：
+
+| 族 | 数量 | 例子 |
+|---|---|---|
+| `et_*` WPS 表格 | 22 | `et_read_range` `et_write_blocks` `et_format_range` |
+| `wpp_*` WPS 文字 | 94 | `wpp_read_document_text` `wpp_insert_text` `wpp_apply_style` |
+| `excel_*` Excel | 31 | `excel_read_range` `excel_write_blocks` `excel_format_range` |
+| `word_*` Word | 35 | `word_read_tables` `word_insert_text` `word_format_paragraphs` |
+| `connector_suite_*` 插件自带 | 6 | `connector_suite_list_documents` `connector_suite_bind_document` |
+
+随包的两份工具定义（`assets/shared/toolSchemas.js` 134 条、`officeToolSchemas.js` 91 条，共 225 条）比白名单多 4 条，加载项侧也没有对应能力，所以不放行：`et.group_rows`、`et.ungroup_rows`、`et.read_row_outline`、`wpp.apply_table_settings`。
+
+**装了原版薄插件时，同名工具由原版提供（功能一样，同一个后台），本插件自动跳过不重复登记。**
+
+## 与原版的关系
+
+原版（独立后台程序 + 开机自启 + 安装器）继续保留、照常可用，两边互不影响。插件和新旧后台共用同一份绑定文件，所以切换时文档的项目绑定不会丢；但不要让两边同时操作同一个文档。
+
+## 已知限制
+
+- DSH 没开的时候加载项用不了（接口在 DSH 进程内）
+- 固定端口被占用时，加载项只能通过 DSH 端口访问，而 DSH 端口每次启动都会变
+- 目前只在 macOS 上验证过；Windows 上证书和加载项注册路径不同，配置工具尚未适配
+- Excel 侧没有保存工具（改动在用户窗口里实时生效），要落盘得用户自己按保存
+
+## 文件
+
+| 文件 | 作用 |
+|---|---|
+| `index.js` | 入口：登记路由、固定端口、工具 |
+| `routes.js` | 接口处理 + 固定端口监听 |
+| `sessionStore.js` | 文档会话与命令队列 |
+| `bindingStore.js` | 项目绑定读写 |
+| `toolRunner.js` | 工具调用分发 |
+| `clipboard.js` | 系统剪贴板读写 |
+| `setup.js` | 一键配置实现 |
+| `setupTool.js` | 配置工具 |
+| `statusTool.js` | 状态查询工具 |
+| `bindTools.js` | 列文档 / 绑定 / 解绑工具 |
+| `documentTools.js` | 182 个文档工具的登记与撞名跳过 |
+| `paneRoutes.js` | 侧边栏面板接口 |
+| `client.js` | 侧边栏面板前端 |
+| `skills/` | 三个技能：`connector-suite` / `wps-connector` / `office-connector` |
+| `assets/shared/toolSchemas.js` | 134 条 WPS 工具定义（随包分发） |
+| `assets/shared/officeToolSchemas.js` | 91 条 Office 工具定义（随包分发） |
+| `assets/office/manifest.xml` | Office 加载项清单模板 |
+| `assets/office-addin/` | Office 加载项任务窗格页面（`taskpane.html/js/css` 等） |
+
+## 文档列表怎么保持和 WPS 一致
+
+面板列出的文档来自服务端会话表。加载项每 3~6 秒（表格 3 秒、文字 6 秒）向 `POST /api/sessions/reconcile` 报一次"本宿主还开着哪些文档"，服务端按清单对齐：
+
+- 清单里的文档已在册 → 只刷新时间和身份，**不重新注册**（重新注册会清空命令通道的轮询状态，导致命令发不出去）
+- 清单里没有、但同属一个加载项实例的旧会话 → 删除，所以关掉的标签页会从面板消失
+- 文档另存成新路径 → 视为另一个文件，旧会话消失、新会话按未绑定出现（绑定不会继承，避免误绑到别的文件）

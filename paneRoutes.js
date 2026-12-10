@@ -1,0 +1,220 @@
+// 侧边栏面板用的接口。
+//
+// 面板跑在 DSH 页面里，和接口同源，所以不需要加载项那套「先握手拿标识」的流程；
+// 安全检查交给 DSH 自己的 requestRejection（本机 + 同源），和插件其它 DSH 路由一致。
+//
+// 面板做的事只有三件：列出打开着的文档、绑定到当前对话、解除绑定。
+// 读写和绑定都走插件自己的会话库，所以面板和对话看到的必然是同一份绑定。
+import { listDocuments, bindDocument, unbindDocument } from './bindTools.js';
+import { inspectSetup, runSetup } from './setup.js';
+import { loadManifestText } from './setupTool.js';
+
+const json = (status, body) => new Response(JSON.stringify(body), {
+  status,
+  headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+});
+
+const fail = (status, code, message, details = {}) => json(status, {
+  ok: false,
+  error: { code, message, details },
+});
+
+/** 面板要登记到 DSH 端口上的精确路径（不含前缀）。 */
+export const PANE_ROUTES = [
+  ['pane/status', ['GET']],
+  ['pane/documents', ['POST']],
+  ['pane/bind', ['POST']],
+  ['pane/unbind', ['POST']],
+  // 一键配置：检查只读、执行会写本机文件，所以分成两条。
+  ['pane/setup/check', ['GET']],
+  ['pane/setup/run', ['POST']],
+];
+
+/** 把配置状态整理成面板直接能画的结构。 */
+function summarizeSetup(status) {
+  const cert = status.certificate || {};
+  const certState = cert.state || 'missing';
+  // 证书只要不是 ready 就算没到位；untrusted 的意思是证书在但系统不认，
+  // 面板要提示的是"还差一步信任"，不是"证书坏了"。
+  const officeInstalled = status.office.filter((x) => x.installed).length;
+  const officeTotal = status.office.length;
+  return {
+    ready: certState === 'ready' && officeInstalled === officeTotal && Boolean(status.wps.registered),
+    certificate: {
+      state: certState,
+      reason: cert.reason || null,
+      ok: certState === 'ready',
+      // untrusted 单独标出来，面板好给"需要管理员权限"的说法
+      needsTrust: certState === 'untrusted',
+    },
+    office: { installed: officeInstalled, total: officeTotal, ok: officeInstalled === officeTotal },
+    wps: { registered: Boolean(status.wps.registered), ok: Boolean(status.wps.registered) },
+  };
+}
+
+async function readJson(request) {
+  try { return await request.json(); } catch { return {}; }
+}
+
+// bindTools 抛的是带 code 的普通对象，没有 status。面板要给出正确的 HTTP 状态码，
+// 所以在这里把已知的业务错误码映射过去；没列到的按 500。
+const STATUS_BY_CODE = {
+  NO_THREAD: 400,
+  SESSION_NOT_ONLINE: 404,
+  NO_DOCUMENT_OPEN: 409,
+  AMBIGUOUS_DOCUMENT: 409,
+  SESSION_NOT_BOUND: 409,
+};
+
+function statusOf(error) {
+  if (error?.status) return error.status;
+  return STATUS_BY_CODE[error?.code] || 500;
+}
+
+/** 状态里没有线程号就说明面板没挂在任何对话上，绑定无从谈起。 */
+function requireThreadId(body) {
+  const threadId = String(body?.threadId || '').trim();
+  if (!threadId) {
+    throw {
+      code: 'NO_THREAD',
+      status: 400,
+      message: '当前没有打开的对话。请先打开或新建一个对话，再绑定文档。',
+      details: {},
+    };
+  }
+  return threadId;
+}
+
+/**
+ * 处理面板请求。
+ * @param request 标准 Request
+ * @param opts.admit  DSH 的安全检查（ctx.connection.requestRejection）
+ * @param opts.state  插件运行状态，用来回报固定端口等信息
+ * @param opts.config 插件配置：officeBaseUrl / wpsAddinUrl
+ * @param opts.setup  覆盖配置读写实现（测试用）：{ inspectSetup, runSetup, loadManifestText }
+ */
+export async function handlePaneFetch(request, { admit, state = {}, config = {}, setup = null } = {}) {
+  const url = new URL(request.url || '/', 'http://127.0.0.1');
+  const path = url.pathname.replace(/^\/api\/connector/, '');
+  const method = (request.method || 'GET').toUpperCase();
+
+  if (admit) {
+    const rejection = admit({
+      method,
+      url: url.pathname + url.search,
+      headers: Object.fromEntries(request.headers),
+    });
+    if (rejection !== undefined && rejection !== null) {
+      return fail(rejection, rejection === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN', 'rejected by host');
+    }
+  }
+
+  try {
+    // 配置读写默认走真实实现；测试时传 setup 进来顶替，避免真的写本机文件。
+    const inspect = setup?.inspectSetup || inspectSetup;
+    const run = setup?.runSetup || runSetup;
+    const loadManifest = setup?.loadManifestText || loadManifestText;
+
+    if (path === '/pane/status' && method === 'GET') {
+      // 端口是插件自己开的，监听结果由 index.js 写在 state 里；这里只读不探测，
+      // 否则每刷一次面板就要对两个端口各发一次请求。字段名沿用 bridges，
+      // 面板画绿点/红点那段代码不用改。
+      const httpPort = state.fixedPort ?? null;
+      const httpsPort = state.httpsPort ?? null;
+      const bridges = [
+        {
+          id: 'wps',
+          label: 'WPS',
+          url: httpPort ? `http://127.0.0.1:${httpPort}` : '',
+          // 端口没开起来、或开的时候报过错，都算不可达。
+          reachable: Boolean(httpPort) && !state.fixedPortError,
+          error: state.fixedPortError ?? null,
+        },
+        {
+          id: 'office',
+          label: 'Office',
+          url: httpsPort ? `https://localhost:${httpsPort}` : '',
+          reachable: Boolean(httpsPort) && !state.httpsPortError,
+          error: state.httpsPortError ?? null,
+        },
+      ];
+      return json(200, {
+        ok: true,
+        plugin: 'connector-suite-dsh',
+        startedAt: state.startedAt ?? null,
+        fixedPort: httpPort,
+        fixedPortError: state.fixedPortError ?? null,
+        httpsPort,
+        httpsPortError: state.httpsPortError ?? null,
+        documentToolCount: state.documentToolCount ?? 0,
+        lastBindAt: state.lastBindAt ?? null,
+        lastBindDocument: state.lastBindDocument ?? null,
+        bridges,
+      });
+    }
+
+    if (path === '/pane/documents' && method === 'POST') {
+      const threadId = requireThreadId(await readJson(request));
+      const result = await listDocuments({ threadId });
+      return json(200, result);
+    }
+
+    if (path === '/pane/bind' && method === 'POST') {
+      const body = await readJson(request);
+      const threadId = requireThreadId(body);
+      const result = await bindDocument({
+        threadId,
+        sessionId: body?.sessionId ? String(body.sessionId) : undefined,
+        threadTitle: body?.threadTitle ? String(body.threadTitle) : '',
+      });
+      state.lastBindAt = result.boundAt;
+      state.lastBindDocument = result.documentName;
+      return json(200, result);
+    }
+
+    if (path === '/pane/unbind' && method === 'POST') {
+      const body = await readJson(request);
+      const threadId = requireThreadId(body);
+      // 给了 sessionId 就只解这一个文档；不给才全解（面板上的"全部解绑"按钮）。
+      return json(200, await unbindDocument({
+        threadId,
+        sessionId: body?.sessionId ? String(body.sessionId) : undefined,
+      }));
+    }
+
+    // 只读：当前配置到位情况。面板每次刷新都会调，所以不做任何写入。
+    if (path === '/pane/setup/check' && method === 'GET') {
+      const status = await inspect({ wpsAddinUrl: config.wpsAddinUrl });
+      return json(200, { ok: true, ...summarizeSetup(status) });
+    }
+
+    // 执行一键配置。dryRun 只预览不写，面板先跑一次预览给用户看再确认。
+    if (path === '/pane/setup/run' && method === 'POST') {
+      const body = await readJson(request);
+      const manifestText = await loadManifest();
+      if (!manifestText) {
+        return fail(500, 'MANIFEST_MISSING', '插件目录里找不到 assets/office/manifest.xml，无法写入 Office 加载项清单');
+      }
+      const result = await run({
+        officeBaseUrl: config.officeBaseUrl,
+        wpsAddinUrl: config.wpsAddinUrl,
+        manifestText,
+        dryRun: body?.dryRun === true,
+      });
+      state.lastSetupAt = new Date().toISOString();
+      state.lastSetupOk = result.ok;
+      // manual 里是需要用户自己做的动作（点信任、退出重开 WPS、证书要管理员权限），
+      // 原样交给面板去显示。
+      return json(200, { ...result, summary: summarizeSetup(await inspect({ wpsAddinUrl: config.wpsAddinUrl })) });
+    }
+
+    return fail(404, 'NOT_FOUND', `面板接口不存在：${method} ${path}`);
+  } catch (error) {
+    return fail(
+      statusOf(error),
+      error?.code || 'INTERNAL_ERROR',
+      error?.message || String(error),
+      error?.details || {},
+    );
+  }
+}

@@ -1,0 +1,489 @@
+// 会话与命令队列。
+// 这是 DSH 与文档加载项之间的中间层：
+//   DSH 调用工具 → 命令入队 → 加载项轮询取走 → 加载项在文档里执行 → 回传结果 → DSH 拿到结果
+// 字段名与旧 bridge 保持一致，这样加载项不需要改代码就能继续工作。
+import { randomUUID } from 'node:crypto';
+
+// ── 可调参数（都可用环境变量覆盖，与旧 bridge 同名）──────────────────────
+const num = (value, fallback) => {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+
+export const config = {
+  commandTimeoutMs: num(process.env.WPS_CONNECTOR_COMMAND_TIMEOUT_MS, 60000),
+  sessionOfflineMs: num(process.env.WPS_CONNECTOR_SESSION_OFFLINE_MS, 30000),
+  sessionRetainOfflineMs: num(process.env.WPS_CONNECTOR_SESSION_RETAIN_OFFLINE_MS, 300000),
+  maxOfflineSessions: num(process.env.WPS_CONNECTOR_MAX_OFFLINE_SESSIONS, 200),
+  commandPumpGraceMs: num(process.env.WPS_CONNECTOR_COMMAND_PUMP_GRACE_MS, 5000),
+  commandPumpStaleMs: num(process.env.WPS_CONNECTOR_COMMAND_PUMP_STALE_MS, 30000),
+  sessionInFlightGraceMs: num(process.env.WPS_CONNECTOR_SESSION_IN_FLIGHT_GRACE_MS, 120000),
+};
+
+// ── 状态（放在工厂里，方便测试时隔离）───────────────────────────────────
+export function createStore() {
+  return {
+    sessions: new Map(),
+    commands: new Map(),
+  };
+}
+
+// ── 小工具 ──────────────────────────────────────────────────────────────
+export const nowIso = () => new Date().toISOString();
+export const normalizeText = (value) => String(value ?? '').trim();
+
+export function queryBool(value, fallback = false) {
+  if (value === undefined || value === null || value === '') return fallback;
+  return /^(1|true|yes|on)$/i.test(String(value));
+}
+
+/**
+ * 把加载项上报的宿主名归一成 et / wpp / excel / word / wps。
+ * Office 和 WPS 必须分开：两者用的是两套加载项、两套工具名（et 与 wpp 对 excel 与 word），
+ * 混成同一个值的话面板会把 Excel 文档标成"WPS 表格"，工具也会被派到错的宿主上。
+ * 先判 Office：'excel' 不含 'et'，'word' 不含 'wpp'，顺序换不换都不误伤，但先判更直白。
+ */
+export function normalizeHost(value) {
+  const text = String(value ?? '').toLowerCase();
+  if (text.includes('excel')) return 'excel';
+  if (text.includes('word')) return 'word';
+  if (text.includes('spreadsheet') || text.includes('et')) return 'et';
+  if (text.includes('writer') || text.includes('wpp')) return 'wpp';
+  return value || 'wps';
+}
+
+/** 去掉 documentKey 上的 "et::" / "wpp::" 前缀。 */
+export function canonicalDocumentKey(value) {
+  const text = normalizeText(value);
+  return /^(et|wpp)::/.test(text) ? text.replace(/^(et|wpp)::/, '') : text;
+}
+
+/** 会话没有 documentKey 时，依次用路径、网址、文档名、会话号顶上。 */
+export function documentKeyFor(session) {
+  return session.documentKey
+    || session.documentIdentity?.fullPath
+    || session.documentIdentity?.url
+    || session.documentName
+    || session.sessionId;
+}
+
+export function sessionLastSeenMs(session) {
+  const value = Date.parse(session?.lastSeenAt || session?.registeredAt || 0);
+  return Number.isFinite(value) ? value : 0;
+}
+
+/** 工具名决定它只能在哪种宿主里执行。 */
+export function expectedHostForTool(toolName) {
+  if (toolName.startsWith('et.')) return 'et';
+  if (toolName.startsWith('wpp.')) return 'wpp';
+  if (toolName.startsWith('excel.')) return 'excel';
+  if (toolName.startsWith('word.')) return 'word';
+  return '';
+}
+
+// ── 在途命令 ────────────────────────────────────────────────────────────
+/**
+ * 某个会话有没有"已发给加载项但还没回传"的命令。
+ * ignoreGrace 为 true 时不看宽限期（加载项来取命令时用，避免卡死）。
+ */
+export function sessionInFlightCommand(store, session, options = {}) {
+  const commandId = String(session?.inFlightCommandId || '');
+  if (!commandId) return null;
+  const command = store.commands.get(commandId);
+  if (!command || !['delivered', 'timed_out'].includes(command.status)) return null;
+  const startedAt = Date.parse(command.deliveredAt || command.createdAt || 0);
+  if (!options.ignoreGrace && (!startedAt || Date.now() - startedAt > config.sessionInFlightGraceMs)) return null;
+  return command;
+}
+
+// ── 会话对外形态 ────────────────────────────────────────────────────────
+function sessionDocumentFlags(session) {
+  const identity = session.documentIdentity || {};
+  const fullPath = String(identity.fullPath || identity.url || session.documentKey || '').trim();
+  const documentName = String(session.documentName || identity.name || '').trim();
+  return { emptyDocumentName: !documentName, emptyDocumentPath: !fullPath, documentPath: fullPath };
+}
+
+function sessionAvailability(session) {
+  if (session.status === 'online') return { availability: 'executable', executable: true, displayStatus: '当前可执行' };
+  if (session.binding) return { availability: 'waiting_for_document', executable: false, displayStatus: '等待切回绑定文档' };
+  return { availability: 'offline', executable: false, displayStatus: '离线' };
+}
+
+/** 命令通道是否通畅。加载项长时间不来取命令，说明面板没开。 */
+function commandPumpStatus(store, session) {
+  const lastPollMs = Date.parse(session?.lastCommandPollAt || 0);
+  const registeredMs = Date.parse(session?.sessionStartedAt || session?.registeredAt || 0);
+  const now = Date.now();
+  const inFlight = sessionInFlightCommand(store, session);
+  if (inFlight) {
+    return {
+      state: 'busy', active: true, lastPollAt: session.lastCommandPollAt || null,
+      pollAgeMs: lastPollMs ? now - lastPollMs : null,
+      inFlightCommandId: inFlight.commandId, reason: 'COMMAND_IN_FLIGHT',
+    };
+  }
+  if (!session?.commandPollSeen && registeredMs && now - registeredMs > config.commandPumpGraceMs) {
+    return { state: 'inactive', active: false, lastPollAt: null, pollAgeMs: now - registeredMs, reason: 'NO_COMMAND_POLL' };
+  }
+  if (lastPollMs && now - lastPollMs > config.commandPumpStaleMs) {
+    return { state: 'stale', active: false, lastPollAt: session.lastCommandPollAt, pollAgeMs: now - lastPollMs, reason: 'COMMAND_POLL_STALE' };
+  }
+  if (lastPollMs) return { state: 'active', active: true, lastPollAt: session.lastCommandPollAt, pollAgeMs: now - lastPollMs, reason: '' };
+  return { state: 'unknown', active: null, lastPollAt: null, pollAgeMs: null, reason: 'COMMAND_POLL_UNKNOWN' };
+}
+
+export function publicSession(store, session) {
+  return {
+    sessionId: session.sessionId,
+    host: session.host,
+    documentName: session.documentName,
+    documentKey: session.documentKey,
+    documentIdentity: session.documentIdentity || null,
+    status: session.status,
+    ...sessionAvailability(session),
+    registeredAt: session.registeredAt,
+    lastSeenAt: session.lastSeenAt,
+    activeContext: session.activeContext,
+    operationScope: session.operationScope || { mode: 'document' },
+    capabilities: session.capabilities,
+    clientVersion: session.clientVersion || '',
+    clientBuild: session.clientBuild || '',
+    binding: session.binding,
+    commandQueueLength: Array.isArray(session.queue) ? session.queue.length : 0,
+    commandPump: commandPumpStatus(store, session),
+    ...sessionDocumentFlags(session),
+  };
+}
+
+// ── 离线清理 ────────────────────────────────────────────────────────────
+/** 太久没心跳的会话标为离线；太久没动的直接删掉。有在途命令的会话不动。 */
+export function pruneOfflineSessions(store) {
+  const now = Date.now();
+  const offline = [];
+  for (const [sessionId, session] of store.sessions.entries()) {
+    const age = now - sessionLastSeenMs(session);
+    const inFlight = sessionInFlightCommand(store, session);
+    if (age > config.sessionRetainOfflineMs && !inFlight) {
+      store.sessions.delete(sessionId);
+      continue;
+    }
+    if (age > config.sessionOfflineMs && !inFlight) session.status = 'offline';
+    if (inFlight && age > config.sessionOfflineMs) session.status = 'online';
+    if (session.status !== 'online') offline.push(session);
+  }
+  offline.sort((a, b) => sessionLastSeenMs(b) - sessionLastSeenMs(a));
+  for (const session of offline.slice(Math.max(0, config.maxOfflineSessions))) {
+    store.sessions.delete(session.sessionId);
+  }
+}
+
+// ── 命令队列 ────────────────────────────────────────────────────────────
+/** 工具参数里带上当前作用域（选区 or 整篇文档）。 */
+function commandInputWithScope(session, toolName, input = {}) {
+  const scope = session.operationScope?.mode === 'selection' ? session.operationScope : { mode: 'document' };
+  const next = { ...input, operationScope: scope };
+  const context = session.activeContext || {};
+  if (toolName.startsWith('et.')) {
+    if (!next.address && context.address) next.address = context.address;
+    if (!next.sheetName && context.sheetName) next.sheetName = context.sheetName;
+  }
+  if (toolName.startsWith('wpp.')) {
+    if (next.start === undefined && Number.isFinite(Number(context.start))) next.start = Number(context.start);
+    if (next.end === undefined && Number.isFinite(Number(context.end))) next.end = Number(context.end);
+  }
+  return next;
+}
+
+export function enqueueCommand(store, session, toolName, input) {
+  const commandId = randomUUID();
+  const command = {
+    commandId,
+    sessionId: session.sessionId,
+    toolName,
+    input: commandInputWithScope(session, toolName, input),
+    status: 'queued',
+    createdAt: nowIso(),
+  };
+  store.commands.set(commandId, command);
+  session.queue.push(commandId);
+  return command;
+}
+
+/** 等加载项回传结果。超时按 COMMAND_TIMEOUT 抛出。 */
+export function waitForCommand(command, timeoutMs = config.commandTimeoutMs) {
+  return new Promise((resolve, reject) => {
+    const effective = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : config.commandTimeoutMs;
+    const timer = setTimeout(() => {
+      command.status = 'timed_out';
+      command.timedOutAt = nowIso();
+      command.error = { code: 'COMMAND_TIMEOUT', message: `Command timed out after ${effective}ms.` };
+      // 让出在途位，否则这个会话会一直卡在 busy。
+      reject(command.error);
+    }, effective);
+    command.resolve = (result) => { clearTimeout(timer); resolve(result); };
+    command.reject = (error) => { clearTimeout(timer); reject(error); };
+  });
+}
+
+export function publicCommand(command) {
+  return {
+    commandId: command.commandId,
+    sessionId: command.sessionId,
+    toolName: command.toolName,
+    status: command.status,
+    createdAt: command.createdAt,
+    deliveredAt: command.deliveredAt || null,
+    completedAt: command.completedAt || null,
+    timedOutAt: command.timedOutAt || null,
+    ageMs: Date.now() - Date.parse(command.createdAt || nowIso()),
+    error: command.error ? { code: command.error.code || 'COMMAND_FAILED', message: command.error.message || String(command.error) } : null,
+  };
+}
+
+export function commandDebugSummary(store) {
+  const all = [...store.commands.values()].sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0));
+  const active = all.filter((command) => ['queued', 'delivered'].includes(command.status));
+  const byStatus = all.reduce((acc, command) => { acc[command.status] = (acc[command.status] || 0) + 1; return acc; }, {});
+  return {
+    total: all.length,
+    activeCount: active.length,
+    byStatus,
+    active: active.map(publicCommand),
+    recent: all.slice(0, 20).map(publicCommand),
+  };
+}
+
+// ── 会话增删改查 ────────────────────────────────────────────────────────
+/**
+ * 加载项注册或重新注册一个文档会话。
+ * 同一个宿主 + 同一个文档只保留一个会话，旧会话（换了会话号的）会被清掉。
+ */
+export function registerSession(store, body = {}) {
+  const sessionId = body.sessionId || randomUUID();
+  const previous = store.sessions.get(sessionId);
+  const session = {
+    sessionId,
+    host: normalizeHost(body.host),
+    documentName: body.documentName || '',
+    documentKey: canonicalDocumentKey(body.documentKey),
+    documentIdentity: body.documentIdentity || null,
+    status: 'online',
+    registeredAt: previous?.registeredAt || nowIso(),
+    sessionStartedAt: nowIso(),
+    lastSeenAt: nowIso(),
+    activeContext: body.activeContext || null,
+    operationScope: previous?.operationScope || { mode: 'document' },
+    capabilities: body.capabilities || [],
+    clientVersion: body.clientVersion || previous?.clientVersion || '',
+    clientBuild: body.clientBuild || previous?.clientBuild || '',
+    queue: previous?.queue || [],
+    binding: previous?.binding || null,
+    clientId: body.clientId || previous?.clientId || '',
+    commandPollSeen: false,
+    lastCommandPollAt: null,
+    lastCommandCompletedAt: null,
+  };
+  if (!session.documentKey) session.documentKey = documentKeyFor(session);
+  if (session.documentKey) {
+    for (const [existingId, existing] of store.sessions.entries()) {
+      if (existingId !== sessionId && existing.host === session.host && existing.documentKey === session.documentKey) {
+        store.sessions.delete(existingId);
+      }
+    }
+  }
+  store.sessions.set(sessionId, session);
+  return session;
+}
+
+/** 加载项心跳：刷新在线状态和当前选区等上下文。 */
+export function heartbeatSession(store, session, body = {}) {
+  session.status = 'online';
+  session.lastSeenAt = nowIso();
+  session.activeContext = body.activeContext || session.activeContext;
+  session.clientVersion = body.clientVersion || session.clientVersion || '';
+  session.clientBuild = body.clientBuild || session.clientBuild || '';
+  if (body.clientId) session.clientId = body.clientId;
+  if (body.documentIdentity || body.documentName || body.documentPath || body.host) {
+    session.documentIdentity = body.documentIdentity || session.documentIdentity;
+    session.documentName = body.documentName || session.documentName;
+    session.host = normalizeHost(body.host || session.host);
+    session.documentKey = documentKeyFor(session);
+  }
+  return session;
+}
+
+/**
+ * 加载项上报"我现在还开着哪些文档"。
+ *
+ * 加载项是按宿主进程运行的，一个 WPS 表格进程可能同时开着好几个工作簿。
+ * 之前只有"当前活跃文档"会被注册，同一个进程里另外几个文档在面板上看不到；
+ * 文档关掉以后会话也一直留着，面板会把已经关掉的文件继续列成"在线"。
+ * 这里用客户端上报的存活清单对齐：清单外的会话直接删掉，清单内的补登记。
+ *
+ * 返回值告诉加载项每个文档对上了哪个会话号——面板按会话号显示，编号变了显示会跳。
+ */
+export function reconcileSessions(store, body = {}) {
+  const clientId = normalizeText(body.clientId);
+  const host = normalizeHost(body.host);
+  const documents = Array.isArray(body.documents) ? body.documents : [];
+  const seen = new Set();
+  const sessions = [];
+
+  for (const document of documents) {
+    const documentKey = canonicalDocumentKey(document.documentKey);
+    if (!documentKey) continue;
+    const sessionId = document.sessionId
+      || `wps-${host}-${hashKey(documentKey)}`;
+    if (seen.has(sessionId)) continue;
+    seen.add(sessionId);
+    const existing = store.sessions.get(sessionId);
+    // 会话号是按文档键算出来的，正常情况下同一个会话号一定对应同一个文档。
+    // 万一对不上（文档键变了但会话号没变），宁可当新会话登记，别把旧文档的状态带到新文档上。
+    const reusable = existing && canonicalDocumentKey(existing.documentKey) === documentKey;
+    if (existing && !reusable) store.sessions.delete(sessionId);
+    let session;
+    if (reusable) {
+      // 已经在册的会话只做刷新，不重新登记：
+      // registerSession 会把 commandPollSeen / lastCommandPollAt 清空，
+      // 加载项每几秒报一次清单，命令通道状态会被反复重置。
+      session = existing;
+      session.host = host;
+      session.documentName = document.documentName || session.documentName || '';
+      session.documentIdentity = document.documentIdentity || session.documentIdentity || null;
+      session.documentKey = documentKey;
+      session.capabilities = document.capabilities || session.capabilities || [];
+      if (body.clientVersion) session.clientVersion = body.clientVersion;
+      if (body.clientBuild) session.clientBuild = body.clientBuild;
+      if (clientId) session.clientId = clientId;
+      session.status = 'online';
+      session.lastSeenAt = nowIso();
+    } else {
+      session = registerSession(store, {
+        sessionId,
+        host,
+        documentName: document.documentName || '',
+        documentKey,
+        documentIdentity: document.documentIdentity || null,
+        capabilities: document.capabilities || [],
+        clientVersion: body.clientVersion,
+        clientBuild: body.clientBuild,
+        clientId,
+      });
+      session.status = 'online';
+      session.lastSeenAt = nowIso();
+    }
+    session.binding = findBindingByDocumentKey(store, session) || null;
+    sessions.push(publicSession(store, session));
+  }
+
+  // 清单之外的旧会话要清掉：文档已经关了。
+  // 三条判定：同 clientId 的（这个加载项进程自己报的）；同 host 且没记 clientId 的
+  // （改造之前注册的遗留会话，不清掉的话面板会一直显示已经关掉的文件）；
+  // 没传 clientId 时退化成按 host 清。
+  const stale = [];
+  for (const [sessionId, session] of store.sessions.entries()) {
+    if (seen.has(sessionId)) continue;
+    if (clientId && session.clientId === clientId) stale.push(sessionId);
+    else if (session.host === host && !session.clientId) stale.push(sessionId);
+    else if (!clientId && session.host === host) stale.push(sessionId);
+  }
+  for (const sessionId of stale) store.sessions.delete(sessionId);
+
+  return { sessions, removed: stale };
+}
+
+/** 与加载项侧 wpsConnectorHash 同算法，保证两边算出的会话号一致。 */
+function hashKey(text) {
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function findBindingByDocumentKey(store, session) {
+  const key = canonicalDocumentKey(documentKeyFor(session));
+  return (store.bindings?.bindings || []).find(
+    (binding) => canonicalDocumentKey(binding.documentKey) === key,
+  ) || null;
+}
+
+/** 加载项来取下一条命令。 */
+export function takeNextCommand(store, session) {
+  session.status = 'online';
+  session.commandPollSeen = true;
+  session.lastCommandPollAt = nowIso();
+  session.lastSeenAt = nowIso();
+  if (sessionInFlightCommand(store, session, { ignoreGrace: true })) {
+    return { command: null, busy: true };
+  }
+  const commandId = session.queue.shift();
+  if (!commandId) return { command: null };
+  const command = store.commands.get(commandId);
+  command.status = 'delivered';
+  command.deliveredAt = nowIso();
+  session.inFlightCommandId = command.commandId;
+  return { command: { commandId, toolName: command.toolName, input: command.input } };
+}
+
+/** 加载项回传命令结果。 */
+export function completeCommand(store, command, body = {}) {
+  command.completedAt = nowIso();
+  const session = store.sessions.get(command.sessionId);
+  if (session) {
+    session.lastCommandCompletedAt = command.completedAt;
+    if (session.inFlightCommandId === command.commandId) session.inFlightCommandId = '';
+    session.status = 'online';
+    session.lastSeenAt = command.completedAt;
+  }
+  if (command.cancelRequested || command.status === 'cancelled') {
+    command.status = 'cancelled';
+    command.error = command.error || { code: 'TABLE_SYNC_CANCELLED', message: '命令所属的表格插入已取消。' };
+    command.reject?.(command.error);
+    return command.status;
+  }
+  if (body.ok === false) {
+    command.status = 'failed';
+    command.error = body.error || { code: 'COMMAND_FAILED', message: 'Command failed.' };
+    command.reject?.(command.error);
+  } else {
+    command.status = 'completed';
+    command.result = body.result || {};
+    command.resolve?.(command.result);
+  }
+  return command.status;
+}
+
+/** 列出在线会话（可按会话号、文档键、宿主、是否已绑定筛选）。 */
+export function listSessions(store, input = {}) {
+  pruneOfflineSessions(store);
+  const requested = input.__requestedBinding || null;
+  let items = [...store.sessions.values()];
+  const includeOffline = queryBool(input.includeOffline, false);
+  const onlyOnline = queryBool(input.onlyOnline, false);
+  const sessionId = normalizeText(input.sessionId);
+  const documentKey = normalizeText(input.documentKey);
+  if (sessionId) items = items.filter((session) => session.sessionId === sessionId);
+  if (documentKey) items = items.filter((session) => session.documentKey === documentKey);
+  if (onlyOnline || (!includeOffline && !sessionId && !documentKey)) {
+    items = items.filter((session) => session.status === 'online');
+  }
+  if (input.onlyBound) items = items.filter((session) => Boolean(session.binding));
+  if (input.host) {
+    const host = normalizeHost(input.host);
+    items = items.filter((session) => String(session.host || '').startsWith(host));
+  }
+  const score = (session) => {
+    let s = 0;
+    if (requested && session.binding) s += 5;
+    if (session.status === 'online') s += 100;
+    const flags = sessionDocumentFlags(session);
+    if (!flags.emptyDocumentPath) s += 20;
+    if (!flags.emptyDocumentName) s += 10;
+    return s;
+  };
+  items.sort((a, b) => score(b) - score(a) || Date.parse(b.lastSeenAt || 0) - Date.parse(a.lastSeenAt || 0));
+  return items.map((session) => publicSession(store, session));
+}

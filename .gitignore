@@ -1,0 +1,5 @@
+
+# 开发期备份（.npmignore 管打包，.gitignore 管版本库）
+.dev-backups/
+documentTools.js.bak-*
+*.bak-*
