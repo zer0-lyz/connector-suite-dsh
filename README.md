@@ -8,22 +8,38 @@
 
 ## 安装
 
-### 方式一：插件市场（推荐）
+### 方式一：从 GitHub 克隆（推荐）
 
-在 DSH 的插件页搜索 `connector-suite` 安装，然后重启 DSH。
+```bash
+git clone git@github.com:zer0-lyz/connector-suite-dsh.git
+```
 
-### 方式二：本地链接（开发用）
+然后在**这台机器**上做一次本地链接：
 
-1. 在 profile 的 `package.json` 的 `dependencies` 里加一行：
-   `"@local/connector-suite-dsh": "link:/本机插件目录绝对路径"`
-2. 在 `cordis.patch.yml` 末尾追加：
+1. 在 profile 的 `package.json`（`~/.dsh/profiles/<profile>/package.json`）的 `dependencies` 里加一行：
+   `"@local/connector-suite-dsh": "link:/克隆出来的绝对路径"`
+2. 在同目录的 `node_modules/@local/` 下建符号链接指向克隆目录。
+3. 在 profile 的 `cordis.patch.yml` 末尾追加：
    ```yaml
    - insert:
        - id: connector-suite-dsh
          name: '@local/connector-suite-dsh'
          config: {}
    ```
-3. 重启 DSH。
+4. 重启 DSH。
+5. 在对话里说「一键配置连接器」，再打开 Office 或 WPS 点一次「信任此加载项」。
+
+### 方式二：桌面版界面添加
+
+DSH 桌面版「插件 → 添加插件」里填本地目录路径，效果同方式一的第 3 步之后。
+
+### 换机器要改什么
+
+| 项 | 说明 |
+|---|---|
+| 绑定与对话状态 | 存在 `~/.local/share/wps-connector/runtime/`，不会跟着仓库走，换机器后绑定要重新绑 |
+| 固定端口 | 默认 40260（http）/ 40261（https），被占用时插件会降级并记日志 |
+| 系统适配 | 目前只在 macOS 上验证过。Windows 的证书信任和加载项注册路径不同，`setup.js` 尚未适配 |
 
 ## 首次使用要配置一次
 
@@ -45,18 +61,20 @@
 
 | 位置 | 地址 | 谁用 |
 |---|---|---|
-| 固定端口 | `http://127.0.0.1:40260/api/connector/*` | 加载项（地址固定，不受 DSH 端口变化影响） |
+| 固定端口 | `http://127.0.0.1:40260/api/*` | 加载项（地址固定，不受 DSH 端口变化影响） |
 | DSH 端口 | `http://127.0.0.1:<DSH端口>/api/connector/*` | 调试用，DSH 每次启动端口会变 |
+
+固定端口上两种前缀都认（`/api/handshake` 和 `/api/connector/handshake` 都返回 200），加载项用的是前者。
 
 访问需要先握手拿标识：
 
 ```bash
 # 1. 握手（无需标识）
-curl http://127.0.0.1:40260/api/connector/handshake
+curl http://127.0.0.1:40260/api/handshake
 
 # 2. 带标识访问
 curl -H "x-connector-token: <上一步返回的 token>" \
-     http://127.0.0.1:40260/api/connector/sessions
+     http://127.0.0.1:40260/api/sessions
 ```
 
 安全边界：只监听 `127.0.0.1`；跨站请求（`sec-fetch-site: cross-site`）直接拒绝；无标识或标识错误返回 401。
@@ -71,6 +89,7 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 | `POST /api/connector/echo` | 回显测试 |
 | `GET /api/connector/sessions` | 在线文档列表 |
 | `POST /api/connector/sessions/register` | 加载项注册文档 |
+| `POST /api/connector/sessions/reconcile` | 加载项上报"还开着哪些文档"，服务端按清单对齐并清掉已关闭的会话 |
 | `GET|POST|DELETE /api/connector/sessions/{id}/binding` | 读写/解除项目绑定 |
 | `POST /api/connector/sessions/{id}/heartbeat` | 加载项心跳（带当前选区） |
 | `GET /api/connector/sessions/{id}/commands/next` | 加载项拉取待执行命令 |
@@ -89,9 +108,9 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
-| `fixedPort` | `40260` | 加载项访问的固定端口 |
-| `officeBaseUrl` | `https://localhost:40116` | Office 加载项页面地址 |
-| `wpsAddinUrl` | `http://127.0.0.1:3891` | WPS 加载项页面地址 |
+| `fixedPort` | `40260` | 加载项访问的固定端口（https 固定用 40261，不可配） |
+| `officeBaseUrl` | `https://localhost:40261` | Office 加载项页面地址 |
+| `wpsAddinUrl` | `http://127.0.0.1:40260` | WPS 加载项页面地址 |
 
 改端口或地址后重新执行一次 `connector_suite_setup`。
 
@@ -123,6 +142,8 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 
 ## 工具
 
+登记进 DSH 对话的文档工具共 182 个，按 `documentTools.js` 里的 `ALLOWED` 白名单放行：
+
 | 族 | 数量 | 例子 |
 |---|---|---|
 | `et_*` WPS 表格 | 22 | `et_read_range` `et_write_blocks` `et_format_range` |
@@ -131,7 +152,9 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 | `word_*` Word | 35 | `word_read_tables` `word_insert_text` `word_format_paragraphs` |
 | `connector_suite_*` 插件自带 | 6 | `connector_suite_list_documents` `connector_suite_bind_document` |
 
-共 182 个文档工具 + 6 个插件工具。**装了原版薄插件时，同名工具由原版提供（功能一样，同一个后台），本插件自动跳过不重复登记。**
+随包的两份工具定义（`assets/shared/toolSchemas.js` 134 条、`officeToolSchemas.js` 91 条，共 225 条）比白名单多 4 条，加载项侧也没有对应能力，所以不放行：`et.group_rows`、`et.ungroup_rows`、`et.read_row_outline`、`wpp.apply_table_settings`。
+
+**装了原版薄插件时，同名工具由原版提供（功能一样，同一个后台），本插件自动跳过不重复登记。**
 
 ## 与原版的关系
 
@@ -165,3 +188,12 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 | `assets/shared/toolSchemas.js` | 134 条 WPS 工具定义（随包分发） |
 | `assets/shared/officeToolSchemas.js` | 91 条 Office 工具定义（随包分发） |
 | `assets/office/manifest.xml` | Office 加载项清单模板 |
+| `assets/office-addin/` | Office 加载项任务窗格页面（`taskpane.html/js/css` 等） |
+
+## 文档列表怎么保持和 WPS 一致
+
+面板列出的文档来自服务端会话表。加载项每 3~6 秒（表格 3 秒、文字 6 秒）向 `POST /api/sessions/reconcile` 报一次"本宿主还开着哪些文档"，服务端按清单对齐：
+
+- 清单里的文档已在册 → 只刷新时间和身份，**不重新注册**（重新注册会清空命令通道的轮询状态，导致命令发不出去）
+- 清单里没有、但同属一个加载项实例的旧会话 → 删除，所以关掉的标签页会从面板消失
+- 文档另存成新路径 → 视为另一个文件，旧会话消失、新会话按未绑定出现（绑定不会继承，避免误绑到别的文件）
