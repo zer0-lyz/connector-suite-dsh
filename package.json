@@ -12,6 +12,7 @@
   "files": [
     "index.js",
     "codexCatalog.js",
+    "deepseekCatalog.js",
     "routes.js",
     "paneRoutes.js",
     "client.js",

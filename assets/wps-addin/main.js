@@ -59,6 +59,10 @@ let wpsConnectorAutoStartScheduled = false;
 let wpsConnectorLastIdentityRefreshAt = 0;
 let wpsConnectorReconcileTimer = null;
 let wpsConnectorReconcileInFlight = false;
+let wpsConnectorKnownHost = "";
+// null means enumeration is not yet trustworthy; an empty array is authoritative.
+let wpsConnectorOpenSessionIds = null;
+let wpsConnectorEnumerationFailed = false;
 const wpsConnectorCommentIdMap = {};
 const wpsConnectorRangeIdMap = {};
 const wpsConnectorFallbackDocumentKeys = {};
@@ -173,14 +177,28 @@ function wpsConnectorRangeAnchor(range) {
 }
 /**
  * 返回一个尺寸与矩阵完全一致的区域。
- * 尺寸本来就一致时原样返回；不一致时按左上角锚点重新取区域，
+ * 尺寸本来就一致时原样返回；矩阵比地址区域小时按左上角锚点缩小区域，
  * 并把实际写入地址一起带出去，调用方能在返回值里看到写到了哪里。
+ *
+ * 矩阵比地址区域大（任一方向）时直接报 ET_RANGE_SIZE_MISMATCH，不写入。
+ * WPS 对这种写入是"多出来的行/列静默丢掉、仍返回成功"，而调用方给的
+ * address 是它声明要写的范围，替它悄悄扩到别处等于改了它没同意的单元格。
  */
 function wpsConnectorRangeForMatrix(sheet, range, matrix, field) {
   const want = wpsConnectorMatrixSize(matrix);
   const have = wpsConnectorRangeSize(range);
   if (have.rowCount === want.rowCount && have.columnCount === want.columnCount) {
     return { range, address: "", resized: false };
+  }
+  if (want.rowCount > have.rowCount || want.columnCount > have.columnCount) {
+    wpsConnectorFail("ET_RANGE_SIZE_MISMATCH", `${field} 是 ${want.rowCount} 行×${want.columnCount} 列，比 address 区域（${have.rowCount} 行×${have.columnCount} 列）大。WPS 会静默丢弃多出的部分，已拒绝写入；请把 address 扩到 ${want.rowCount}×${want.columnCount} 或缩小矩阵。`, {
+      field,
+      requestedAddress: wpsConnectorMember(range, "Address") || "",
+      rangeRowCount: have.rowCount,
+      rangeColumnCount: have.columnCount,
+      matrixRowCount: want.rowCount,
+      matrixColumnCount: want.columnCount,
+    });
   }
   const anchor = wpsConnectorRangeAnchor(range);
   const address = `${wpsConnectorA1(anchor.row, anchor.column)}:${wpsConnectorA1(anchor.row + want.rowCount - 1, anchor.column + want.columnCount - 1)}`;
@@ -192,6 +210,24 @@ function wpsConnectorRangeForMatrix(sheet, range, matrix, field) {
     });
   }
   return { range: resized, address, resized: true };
+}
+/**
+ * 要求矩阵与 range 完全同尺寸，否则报 ET_RANGE_SIZE_MISMATCH。
+ * 给"整块属性赋值"的矩阵用（如 NumberFormatLocal）：WPS 对这类赋值在尺寸不符时
+ * 既不是截断也不是只写左上角，而是把格式铺满/丢行，调用方完全无法预期结果。
+ */
+function wpsConnectorRequireSameMatrixSize(range, matrix, field) {
+  const have = wpsConnectorRangeSize(range);
+  const want = wpsConnectorMatrixSize(matrix);
+  if (have.rowCount !== want.rowCount || have.columnCount !== want.columnCount) {
+    wpsConnectorFail("ET_RANGE_SIZE_MISMATCH", `${field} 是 ${want.rowCount} 行×${want.columnCount} 列，与写入区域（${have.rowCount} 行×${have.columnCount} 列）尺寸不一致。WPS 对整块属性赋值会铺满或丢行，已拒绝写入；请让 ${field} 与写入区域同为 ${have.rowCount}×${have.columnCount}。`, {
+      field,
+      rangeRowCount: have.rowCount,
+      rangeColumnCount: have.columnCount,
+      matrixRowCount: want.rowCount,
+      matrixColumnCount: want.columnCount,
+    });
+  }
 }
 const WPS_CONNECTOR_ET_CHART_TYPE_CONSTANTS = {
   column: 51,
@@ -886,8 +922,10 @@ function wpsConnectorScope() {
   const app = wpsConnectorApp();
   const host = wpsConnectorDetectHost(app);
   const documentIdentity = wpsConnectorDocumentIdentity(app, host);
-  const documentKey = wpsConnectorDocumentKey(host, documentIdentity);
-  const sessionId = `wps-${host}-${wpsConnectorHash(documentKey)}`;
+  // A host window alone is not a document. An unnamed real COM object has a
+  // runtimeKey and remains eligible even if both Name and FullName are empty.
+  const documentKey = documentIdentity.runtimeKey ? wpsConnectorDocumentKey(host, documentIdentity) : "";
+  const sessionId = documentKey ? `wps-${host}-${wpsConnectorHash(documentKey)}` : "";
   const capabilities = host === "et" ? ["et.read_selection", "et.select_range", "et.inspect_sheet_overlays", "et.delete_sheet_overlays", "et.list_worksheets", "et.add_worksheet", "et.rename_worksheet", "et.delete_worksheet", "et.read_range", "et.write_range", "et.format_range", "et.read_format_sample", "et.verify_range", "et.clear_range", "et.insert_range", "et.delete_range", "et.find_cells", "et.write_blocks", "et.save_workbook", "et.create_chart", "et.insert_picture", "et.insert_shape"] : host === "wpp" ? ["wpp.read_selection", "wpp.read_document_identity", "wpp.read_document_text", "wpp.select_range", "wpp.select_paragraph", "wpp.select_current_paragraph", "wpp.get_selection_range", "wpp.list_paragraphs", "wpp.get_paragraph_range", "wpp.find_block", "wpp.find_text", "wpp.replace_text", "wpp.replace_between_anchors", "wpp.replace_paragraph", "wpp.replace_current_paragraph", "wpp.replace_block", "wpp.insert_after_paragraph", "wpp.insert_before_paragraph", "wpp.insert_table_after_paragraph", "wpp.insert_table_before_paragraph", "wpp.read_format", "wpp.read_text_format", "wpp.apply_text_format", "wpp.read_paragraph_format", "wpp.apply_paragraph_format_by_indexes", "wpp.copy_paragraph_format", "wpp.copy_selected_paragraph_format_to_indexes", "wpp.compare_paragraph_format", "wpp.list_tables", "wpp.select_table", "wpp.replace_table_values", "wpp.ensure_table_sync_anchor", "wpp.resolve_table_sync_anchor", "wpp.read_table", "wpp.read_table_cell", "wpp.write_table_cell", "wpp.insert_table_rows", "wpp.delete_table_rows", "wpp.insert_table_columns", "wpp.delete_table_columns", "wpp.merge_table_cells", "wpp.format_table", "wpp.format_table_range", "wpp.format_table_rows", "wpp.format_table_columns", "wpp.read_table_format_sample", "wpp.read_table_format_range", "wpp.read_table_structure", "wpp.read_table_cell_styles", "wpp.read_table_format", "wpp.capture_table_format", "wpp.save_table_format_template", "wpp.list_table_format_templates", "wpp.apply_table_format_template", "wpp.delete_table_format_template", "wpp.apply_table_format", "wpp.copy_table_style", "wpp.duplicate_table_appearance", "wpp.insert_table_with_layout", "wpp.reset_table_layout", "wpp.read_cell_format", "wpp.apply_cell_format", "wpp.read_row_heights", "wpp.set_row_heights", "wpp.read_column_widths", "wpp.set_column_widths", "wpp.read_merged_cells", "wpp.apply_merged_cells", "wpp.insert_image", "wpp.read_images", "wpp.format_image", "wpp.delete_image", "wpp.add_comment", "wpp.add_comment_by_text", "wpp.add_comments_batch", "wpp.read_comments", "wpp.delete_comment", "wpp.set_track_changes", "wpp.read_revisions", "wpp.accept_revision", "wpp.reject_revision", "wpp.accept_all_revisions", "wpp.reject_all_revisions", "wpp.list_styles", "wpp.apply_style", "wpp.insert_page_break", "wpp.insert_paragraph_break", "wpp.delete_extra_blank_paragraphs", "wpp.save_document", "wpp.insert_text", "wpp.insert_news_article", "wpp.format_selection", "wpp.set_paragraph", "wpp.insert_table", "wps.open_pane"] : [];
   if (host === "et") capabilities.push("et.group_rows", "et.ungroup_rows", "et.read_row_outline");
   return { app, host, documentIdentity, documentKey, sessionId, capabilities };
@@ -895,6 +933,8 @@ function wpsConnectorScope() {
 async function wpsConnectorRegister(options = {}) {
   const background = options.background === true;
   const { app, host, documentIdentity, documentKey, sessionId, capabilities } = wpsConnectorScope();
+  if (host === "et" || host === "wpp") wpsConnectorKnownHost = host;
+  if (!sessionId || (wpsConnectorOpenSessionIds !== null && !wpsConnectorOpenSessionIds.includes(sessionId))) return null;
   wpsConnectorSessionId = sessionId;
   wpsConnectorCurrentDocumentKey = documentKey;
   const activeContext = background ? null : wpsConnectorActiveContext(app, host);
@@ -943,15 +983,18 @@ async function wpsConnectorEnsureSession() {
  */
 function wpsConnectorOpenDocuments(host) {
   const documents = [];
-  const app = wpsConnectorApp();
   try {
+    const app = wpsConnectorApp();
     if (host === "et") {
       const workbooks = app?.Workbooks;
-      const count = Number(wpsConnectorMember(workbooks, "Count") || 0);
+      if (!workbooks) throw new Error("WPS Workbooks collection unavailable");
+      const rawCount = wpsConnectorMember(workbooks, "Count");
+      const count = Number(rawCount);
+      if (rawCount === "" || rawCount == null || !Number.isInteger(count) || count < 0) throw new Error("Invalid WPS Workbooks count");
       for (let index = 1; index <= count; index += 1) {
         let workbook;
-        try { workbook = wpsConnectorMember(workbooks, "Item", index) || workbooks.Item(index); } catch { continue; }
-        if (!workbook) continue;
+        workbook = wpsConnectorMember(workbooks, "Item", index);
+        if (!workbook) throw new Error(`WPS workbook ${index} unavailable`);
         let sheet = null;
         try { sheet = workbook.ActiveSheet || wpsConnectorMember(workbook.Worksheets, "Item", 1); } catch {}
         const identity = wpsConnectorEtWorkbookIdentity(workbook, sheet);
@@ -965,11 +1008,14 @@ function wpsConnectorOpenDocuments(host) {
       }
     } else if (host === "wpp") {
       const collection = app?.Documents;
-      const count = Number(wpsConnectorMember(collection, "Count") || 0);
+      if (!collection) throw new Error("WPS Documents collection unavailable");
+      const rawCount = wpsConnectorMember(collection, "Count");
+      const count = Number(rawCount);
+      if (rawCount === "" || rawCount == null || !Number.isInteger(count) || count < 0) throw new Error("Invalid WPS Documents count");
       for (let index = 1; index <= count; index += 1) {
         let document;
-        try { document = wpsConnectorMember(collection, "Item", index) || collection.Item(index); } catch { continue; }
-        if (!document) continue;
+        document = wpsConnectorMember(collection, "Item", index);
+        if (!document) throw new Error(`WPS document ${index} unavailable`);
         const identity = wpsConnectorWppDocumentIdentityOf(document);
         const documentKey = wpsConnectorDocumentKey("wpp", identity);
         documents.push({
@@ -982,16 +1028,30 @@ function wpsConnectorOpenDocuments(host) {
     }
   } catch (error) {
     console.error(error);
+    return null; // Partial or failed enumeration must never delete live sessions.
   }
   return documents;
 }
 
 /** 把"还开着哪些文档"报给服务端，换回每个文档对上的会话号。 */
 async function wpsConnectorReconcile() {
-  const host = wpsConnectorSessionInfo?.host || (wpsConnectorSessionId.match(/^wps-([^-]+)/)?.[1] || "");
+  const host = wpsConnectorSessionInfo?.host || (wpsConnectorSessionId.match(/^wps-([^-]+)/)?.[1] || "") || wpsConnectorKnownHost;
   if (host !== "et" && host !== "wpp") return null;
   const documents = wpsConnectorOpenDocuments(host);
-  if (!documents.length) return null;
+  if (documents === null) {
+    wpsConnectorEnumerationFailed = true;
+    return null;
+  }
+  wpsConnectorEnumerationFailed = false;
+  // Only IDs observed in this runtime can be polled. Apply the snapshot before
+  // awaiting the bridge so a concurrent heartbeat cannot revive a closed tab.
+  wpsConnectorOpenSessionIds = documents.map((document) => document.sessionId);
+  if (!wpsConnectorOpenSessionIds.includes(wpsConnectorSessionId)) {
+    wpsConnectorSessionId = "";
+    wpsConnectorCurrentDocumentKey = "";
+    wpsConnectorSessionInfo = null;
+    if (typeof window !== "undefined") window.wpsConnectorSessionInfo = null;
+  }
   let json;
   try {
     json = await wpsConnectorRequest("/api/sessions/reconcile", {
@@ -1941,33 +2001,42 @@ function wpsConnectorEtWriteRange(input = {}) {
   const { sheet, range: requestedRange, address: requestedAddress } = wpsConnectorRange(input);
   const values = input.values !== undefined ? wpsConnectorRequireMatrix(input.values, "values") : null;
   const explicitFormulas = input.formulas !== undefined ? wpsConnectorRequireMatrix(input.formulas, "formulas") : null;
+  const numberFormats = input.numberFormats != null ? wpsConnectorRequireMatrix(input.numberFormats, "numberFormats") : null;
+  const formulaRanges = Array.isArray(input.formulaRanges)
+    ? input.formulaRanges.map((item) => ({
+        address: wpsConnectorValidateAddress(item?.address, "formulaRanges[].address"),
+        formulas: wpsConnectorRequireMatrix(item.formulas, "formulaRanges[].formulas"),
+      }))
+    : [];
   // 尺寸以"真正会被写入的那个矩阵"为准：values 在就按 values，否则按显式 formulas。
   const sizingMatrix = values || explicitFormulas;
   // 地址是 A1 单格、矩阵是 13×8 时，WPS 只写左上角一格并返回成功。
-  // 这里先把区域对齐到矩阵尺寸，写到哪片区域一并回给调用方。
+  // 这里先把区域对齐到矩阵尺寸（矩阵比区域大则报错、不写），写到哪片区域一并回给调用方。
   const fitted = sizingMatrix
     ? wpsConnectorRangeForMatrix(sheet, requestedRange, sizingMatrix, values ? "values" : "formulas")
     : { range: requestedRange, address: "", resized: false };
   const range = fitted.range;
   const address = fitted.address || requestedAddress;
+  // 所有尺寸校验都放在第一次写入之前：任何一块矩阵超出它声明的区域都在这里抛出，
+  // 不会出现"值已经写进去、后面的格式/公式矩阵才报错"的半成品。
+  if (values && explicitFormulas) wpsConnectorRangeForMatrix(sheet, range, explicitFormulas, "formulas");
+  // 数字格式走的是整块属性赋值：矩阵比区域小，WPS 会把一个格式铺满整个区域（或丢行），
+  // 所以这里要求与写入区域完全同尺寸，而不是"不超出就行"。
+  if (numberFormats) wpsConnectorRequireSameMatrixSize(range, numberFormats, "numberFormats");
+  for (const item of formulaRanges) {
+    wpsConnectorRangeForMatrix(sheet, sheet.Range(item.address), item.formulas, "formulaRanges[].formulas");
+  }
   let formulasApplied = false;
   let numberFormatsApplied = false;
   if (values) range.Value2 = wpsConnectorNormalizeValues(values);
   const formulas = explicitFormulas || (input.treatLeadingEqualsAsFormula !== false && values ? wpsConnectorLeadingEqualsToFormulas(values) : null);
   if (formulas) formulasApplied = wpsConnectorApplyFormulaMatrix(sheet, range, formulas);
-  if (Array.isArray(input.formulaRanges)) {
-    for (const item of input.formulaRanges) {
-      const targetAddress = wpsConnectorValidateAddress(item?.address, "formulaRanges[].address");
-      const target = sheet.Range(targetAddress);
-      wpsConnectorApplyFormulaMatrix(sheet, target, wpsConnectorRequireMatrix(item.formulas, "formulaRanges[].formulas"));
-    }
-    formulasApplied = true;
+  for (const item of formulaRanges) {
+    if (wpsConnectorApplyFormulaMatrix(sheet, sheet.Range(item.address), item.formulas)) formulasApplied = true;
   }
-  if (input.numberFormats) {
-    // numberFormats 与 values 同尺寸才对得上，尺寸不同也按矩阵重新取区域，
-    // 否则 WPS 会把同一个格式铺满整个区域（或者丢掉多出来的行）。
-    const formatFitted = wpsConnectorRangeForMatrix(sheet, range, wpsConnectorRequireMatrix(input.numberFormats, "numberFormats"), "numberFormats");
-    numberFormatsApplied = wpsConnectorSetMatrixProperty(formatFitted.range, "NumberFormatLocal", wpsConnectorRequireMatrix(input.numberFormats, "numberFormats"));
+  if (numberFormats) {
+    // numberFormats 与写入区域同尺寸（上面已校验），不会再触发 WPS 的"同一格式铺满"或"丢行"。
+    numberFormatsApplied = wpsConnectorSetMatrixProperty(range, "NumberFormatLocal", numberFormats);
   }
   const shape = wpsConnectorRangeShape(range, values || formulas || [[null]]);
   return {
@@ -1990,9 +2059,22 @@ function wpsConnectorColorValue(value) {
   const b = parseInt(text.slice(4, 6), 16);
   return r + g * 256 + b * 65536;
 }
-function wpsConnectorAlignment(value) {
-  const map = { left: -4131, center: -4108, right: -4152 };
-  return map[String(value || "").toLowerCase()];
+// 水平 / 垂直对齐在 WPS 里是两套常量：垂直的 top(-4160) 恰好等于水平的 left(-4131) 之外的另一个值，
+// 早先垂直复用水平映射，top/bottom 查不到就被静默跳过（调用方却看到 applied 里有它或没有它）。
+const WPS_CONNECTOR_ET_HORIZONTAL_ALIGNMENT = { left: -4131, center: -4108, centre: -4108, right: -4152, justify: -4130, distributed: -4117 };
+const WPS_CONNECTOR_ET_VERTICAL_ALIGNMENT = { top: -4160, center: -4108, centre: -4108, middle: -4108, bottom: -4107 };
+function wpsConnectorAlignment(value, field = "horizontalAlignment") {
+  if (value === undefined || value === null || String(value).trim() === "") return undefined;
+  const map = field === "verticalAlignment" ? WPS_CONNECTOR_ET_VERTICAL_ALIGNMENT : WPS_CONNECTOR_ET_HORIZONTAL_ALIGNMENT;
+  const text = String(value).trim().toLowerCase();
+  const mapped = map[text];
+  // 拼错或传了别的宿主的词（如 "middle" 给水平）必须报错：静默跳过等于调用方以为已经设上了。
+  if (mapped === undefined) {
+    wpsConnectorFail("INVALID_ARGUMENT", `${field} 不支持 "${value}"。可用值：${[...new Set(Object.keys(map))].join(" / ")}。`, {
+      field, value, allowed: [...new Set(Object.keys(map))],
+    });
+  }
+  return mapped;
 }
 function wpsConnectorEtFormatRange(input = {}) {
   const { sheet, range, address } = wpsConnectorRange(input);
@@ -2005,9 +2087,9 @@ function wpsConnectorEtFormatRange(input = {}) {
   if (input.fontColor) { range.Font.Color = wpsConnectorColorValue(input.fontColor); applied.push("fontColor"); }
   if (input.fillColor) { range.Interior.Color = wpsConnectorColorValue(input.fillColor); applied.push("fillColor"); }
   if (input.numberFormat) { range.NumberFormatLocal = input.numberFormat; applied.push("numberFormat"); }
-  const hAlign = wpsConnectorAlignment(input.horizontalAlignment);
+  const hAlign = wpsConnectorAlignment(input.horizontalAlignment, "horizontalAlignment");
   if (hAlign !== undefined) { range.HorizontalAlignment = hAlign; applied.push("horizontalAlignment"); }
-  const vAlign = wpsConnectorAlignment(input.verticalAlignment);
+  const vAlign = wpsConnectorAlignment(input.verticalAlignment, "verticalAlignment");
   if (vAlign !== undefined) { range.VerticalAlignment = vAlign; applied.push("verticalAlignment"); }
   if (typeof input.wrapText === "boolean") { range.WrapText = input.wrapText; applied.push("wrapText"); }
   for (const [field, property] of [["indentLevel", "IndentLevel"], ["leftIndent", "LeftIndent"], ["firstLineIndent", "FirstLineIndent"], ["rightIndent", "RightIndent"]]) {
@@ -3935,14 +4017,90 @@ function wpsConnectorWppReadMergedCells(input = {}) {
 }
 function wpsConnectorWppApplyMergedCells(input = {}) { const { table, tableIndex } = wpsConnectorWppTable(input); const mergedCells = input.mergedCells || []; const results = []; for (const item of mergedCells) { try { const startRow = wpsConnectorInteger(item.startRow, "startRow", 1); const startColumn = wpsConnectorInteger(item.startColumn, "startColumn", 1); const endRow = wpsConnectorInteger(item.endRow, "endRow", 1); const endColumn = wpsConnectorInteger(item.endColumn, "endColumn", 1); wpsConnectorWppAssertCell(table, startRow, startColumn); wpsConnectorWppAssertCell(table, endRow, endColumn); table.Cell(startRow, startColumn).Merge(table.Cell(endRow, endColumn)); results.push({ ...item, ok: true }); } catch (error) { results.push({ ...item, ok: false, error: error.code || "MERGE_FAILED" }); } } return { host: "wpp", tableIndex, appliedMergedCells: results.filter((r) => r.ok).length, results }; }
 function wpsConnectorWppReadCellFormat(input = {}) { const { table, tableIndex } = wpsConnectorWppTable(input); const row = wpsConnectorInteger(input.row, "row", 1); const column = wpsConnectorInteger(input.col ?? input.column, "col", 1); wpsConnectorWppAssertCell(table, row, column); return { host: "wpp", tableIndex, row, column, format: wpsConnectorWppCellFormat(table.Cell(row, column), row, column) }; }
+const WPS_CONNECTOR_WPP_CELL_FORMAT_PASSTHROUGH = new Set(["font", "paragraph", "shading", "borders", "padding", "verticalAlignment", "width", "height", "wrapText", "numberFormat", "numberFormatLocal"]);
+const WPS_CONNECTOR_WPP_CELL_FORMAT_BORDER_KEYS = new Set(["border", "borderColor", "borderStyle", "borderWidth"]);
+const WPS_CONNECTOR_WPP_CELL_FORMAT_FLAT_MAP = {
+  fontName: ["font", "name"], nameFarEast: ["font", "nameFarEast"], nameAscii: ["font", "nameAscii"], fontSize: ["font", "size"], bold: ["font", "bold"], italic: ["font", "italic"], underline: ["font", "underline"], fontColor: ["font", "color"], color: ["font", "color"], highlightColor: ["font", "highlightColor"],
+  alignment: ["paragraph", "alignment"], horizontalAlignment: ["paragraph", "alignment"], spaceBefore: ["paragraph", "spaceBefore"], spaceAfter: ["paragraph", "spaceAfter"], lineSpacing: ["paragraph", "lineSpacing"], lineSpacingRule: ["paragraph", "lineSpacingRule"], lineSpacingValue: ["paragraph", "lineSpacingValue"], leftIndent: ["paragraph", "leftIndent"], firstLineIndent: ["paragraph", "firstLineIndent"], rightIndent: ["paragraph", "rightIndent"], wordWrap: ["paragraph", "wordWrap"], keepWithNext: ["paragraph", "keepWithNext"], keepTogether: ["paragraph", "keepTogether"], pageBreakBefore: ["paragraph", "pageBreakBefore"],
+  shadingColor: ["shading", "backgroundColor"], backgroundColor: ["shading", "backgroundColor"], foregroundColor: ["shading", "foregroundColor"], texture: ["shading", "texture"], pattern: ["shading", "texture"],
+  paddingTop: ["padding", "top"], paddingBottom: ["padding", "bottom"], paddingLeft: ["padding", "left"], paddingRight: ["padding", "right"],
+};
+const WPS_CONNECTOR_WPP_CELL_FORMAT_BORDER_EDGES = ["top", "left", "bottom", "right"];
+const WPS_CONNECTOR_WPP_CELL_FORMAT_BOOLEAN_FIELDS = new Set(["font.bold", "font.italic"]);
+function wpsConnectorWppCoerceBoolean(value) {
+  if (typeof value === "boolean") return value;
+  if (value === -1 || value === 1) return true;
+  if (value === 0) return false;
+  const text = String(value ?? "").trim().toLowerCase();
+  if (["true", "-1", "1", "yes", "on"].includes(text)) return true;
+  if (["false", "0", "no", "off"].includes(text)) return false;
+  return undefined;
+}
+// wpp.apply_cell_format accepts the flat keys its sibling tools (wpp.apply_text_format,
+// wpp.set_paragraph, wpp.format_table) use. wpsConnectorApplyWppCellFormat only reads the
+// nested font/paragraph/shading/borders/padding groups, so flat keys used to be dropped
+// without a trace. Normalize them here and report anything unrecognized as unsupported.
+function wpsConnectorWppNormalizeCellFormat(format = {}, diagnostics = null) {
+  const source = format && typeof format === "object" && !Array.isArray(format) ? format : {};
+  const out = {};
+  const unknownFields = [];
+  const assign = (group, key, value) => {
+    if (value === undefined) return;
+    if (!out[group] || typeof out[group] !== "object" || Array.isArray(out[group])) out[group] = {};
+    if (out[group][key] === undefined) out[group][key] = value;
+  };
+  // Explicit nested groups win over flat aliases of the same field.
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    if (WPS_CONNECTOR_WPP_CELL_FORMAT_PASSTHROUGH.has(key)) out[key] = value;
+  }
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    if (WPS_CONNECTOR_WPP_CELL_FORMAT_PASSTHROUGH.has(key)) continue;
+    if (WPS_CONNECTOR_WPP_CELL_FORMAT_BORDER_KEYS.has(key)) continue;
+    const target = WPS_CONNECTOR_WPP_CELL_FORMAT_FLAT_MAP[key];
+    if (!target) { unknownFields.push(key); continue; }
+    const path = `${target[0]}.${target[1]}`;
+    if (WPS_CONNECTOR_WPP_CELL_FORMAT_BOOLEAN_FIELDS.has(path)) {
+      // wpsConnectorApplyWppRangeFormat only writes booleans; "true"/1/-1 used to be dropped silently.
+      const coerced = wpsConnectorWppCoerceBoolean(value);
+      if (coerced === undefined) { unknownFields.push(key); continue; }
+      assign(target[0], target[1], coerced);
+      continue;
+    }
+    assign(target[0], target[1], value);
+  }
+  if (source.border !== undefined || source.borderColor !== undefined || source.borderStyle !== undefined || source.borderWidth !== undefined) {
+    const item = {};
+    if (source.borderStyle !== undefined) item.lineStyle = source.borderStyle;
+    if (source.borderWidth !== undefined) item.lineWidth = source.borderWidth;
+    if (source.borderColor !== undefined) item.color = source.borderColor;
+    const existing = out.borders && typeof out.borders === "object" && !Array.isArray(out.borders) ? out.borders : {};
+    const next = { ...existing };
+    // border:true/false is the enable switch; without it a style-only request still turns borders on.
+    if (source.border !== undefined && source.border !== null) next.enable = wpsConnectorBoolFormat(source.border) || source.border === true || source.border === 1 || source.border === -1;
+    else if (Object.keys(item).length) next.enable = true;
+    if (Object.keys(item).length) {
+      const edges = {};
+      for (const edge of WPS_CONNECTOR_WPP_CELL_FORMAT_BORDER_EDGES) edges[edge] = { ...item };
+      next.edges = { ...(existing.edges || {}), ...edges };
+    }
+    out.borders = next;
+  }
+  if (unknownFields.length && diagnostics?.unsupported instanceof Set) {
+    for (const key of unknownFields) diagnostics.unsupported.add(`cells.${key}`);
+  }
+  return { format: out, unknownFields };
+}
 function wpsConnectorWppApplyCellFormat(input = {}) {
   const { table, tableIndex } = wpsConnectorWppTable(input);
   const row = wpsConnectorInteger(input.row, "row", 1);
   const column = wpsConnectorInteger(input.col ?? input.column, "col", 1);
   wpsConnectorWppAssertCell(table, row, column);
   const diagnostics = { attempted: new Set(), unsupported: new Set(), attemptedButUnverified: new Set() };
-  const applied = wpsConnectorApplyWppCellFormat(table.Cell(row, column), input.format || {}, diagnostics);
-  return { host: "wpp", tableIndex, row, column, applied, unsupportedFields: [...diagnostics.unsupported], attemptedButUnverified: [...diagnostics.attemptedButUnverified], attemptedFields: [...diagnostics.attempted] };
+  const normalized = wpsConnectorWppNormalizeCellFormat(input.format || {}, diagnostics);
+  const applied = wpsConnectorApplyWppCellFormat(table.Cell(row, column), normalized.format, diagnostics);
+  return { host: "wpp", tableIndex, row, column, applied, unsupportedFields: [...diagnostics.unsupported], attemptedButUnverified: [...diagnostics.attemptedButUnverified], attemptedFields: [...diagnostics.attempted], unknownFields: normalized.unknownFields };
 }
 function wpsConnectorWppReadTableFormat(input = {}) {
   if (input.summaryOnly === true || Array.isArray(input.cells) || Array.isArray(input.fields) || input.startRow !== undefined || input.endRow !== undefined || input.startCol !== undefined || input.endCol !== undefined || input.startColumn !== undefined || input.endColumn !== undefined) {
@@ -4406,9 +4564,46 @@ function wpsConnectorWppFormatTableColumns(input = {}) {
   for (let row = startRow; row <= endRow; row += 1) for (const column of columns) targets.push({ row, column });
   return { ...wpsConnectorWppFormatTableCells(table, tableIndex, targets, input.format || {}, input), columns, affectedRange: { columns, startRow, endRow } };
 }
+const WPS_CONNECTOR_WPP_CELL_FORMAT_FIELD_GROUPS = {
+  font: ["font.name", "font.nameFarEast", "font.nameAscii", "font.size", "font.bold", "font.italic", "font.underline", "font.color", "font.highlightColor"],
+  paragraph: ["paragraph.alignment", "paragraph.spaceBefore", "paragraph.spaceAfter", "paragraph.lineSpacing", "paragraph.lineSpacingRule", "paragraph.leftIndent", "paragraph.firstLineIndent", "paragraph.rightIndent", "paragraph.wordWrap", "paragraph.keepWithNext", "paragraph.keepTogether", "paragraph.pageBreakBefore"],
+  shading: ["shading.backgroundColor", "shading.foregroundColor", "shading.texture"],
+  borders: ["borders.enable", "borders.top.lineStyle", "borders.top.lineWidth", "borders.top.color", "borders.left.lineStyle", "borders.left.lineWidth", "borders.left.color", "borders.bottom.lineStyle", "borders.bottom.lineWidth", "borders.bottom.color", "borders.right.lineStyle", "borders.right.lineWidth", "borders.right.color"],
+  padding: ["padding.top", "padding.bottom", "padding.left", "padding.right"],
+  cell: ["width", "height", "verticalAlignment", "padding.top", "padding.bottom", "padding.left", "padding.right"],
+};
+WPS_CONNECTOR_WPP_CELL_FORMAT_FIELD_GROUPS.cells = WPS_CONNECTOR_WPP_CELL_FORMAT_FIELD_GROUPS.cell;
+const WPS_CONNECTOR_WPP_CELL_FORMAT_KNOWN_FIELDS = new Set([
+  "width", "height", "verticalAlignment", "cells.verticalAlignment",
+  "padding.top", "padding.bottom", "padding.left", "padding.right",
+  "cells.padding.top", "cells.padding.bottom", "cells.padding.left", "cells.padding.right",
+  "font.name", "font.nameFarEast", "font.nameAscii", "font.size", "font.bold", "font.italic", "font.underline", "font.color", "font.highlightColor",
+  "paragraph.alignment", "paragraph.spaceBefore", "paragraph.spaceAfter", "paragraph.lineSpacing", "paragraph.lineSpacingRule", "paragraph.leftIndent", "paragraph.firstLineIndent", "paragraph.rightIndent", "paragraph.wordWrap", "paragraph.keepWithNext", "paragraph.keepTogether", "paragraph.pageBreakBefore",
+  "shading.backgroundColor", "shading.foregroundColor", "shading.texture",
+]);
+// wpp.read_table_format_sample / read_table_format_range take `fields` as dotted paths,
+// but callers also pass group names ("font", "borders", "padding"). A group name matched no
+// branch and the sample came back as { row, column } only. Expand groups to their members
+// and report names that match nothing instead of dropping them silently.
+function wpsConnectorWppExpandCellFormatFields(fields = []) {
+  const list = Array.isArray(fields) ? fields : [];
+  const expanded = [];
+  const unknownFields = [];
+  const push = (field) => { if (!expanded.includes(field)) expanded.push(field); };
+  for (const raw of list) {
+    const field = typeof raw === "string" ? raw.trim() : "";
+    if (!field) { if (raw !== undefined && raw !== null && String(raw) !== "") unknownFields.push(String(raw)); continue; }
+    const group = WPS_CONNECTOR_WPP_CELL_FORMAT_FIELD_GROUPS[field];
+    if (group) { for (const member of group) push(member); continue; }
+    if (WPS_CONNECTOR_WPP_CELL_FORMAT_KNOWN_FIELDS.has(field) || field.startsWith("borders.")) { push(field); continue; }
+    unknownFields.push(field);
+  }
+  return { fields: expanded, unknownFields };
+}
 function wpsConnectorWppCellFormatFields(cell, row, column, fields = []) {
   if (!Array.isArray(fields) || !fields.length) return wpsConnectorWppCellFormat(cell, row, column);
-  const want = new Set(fields);
+  const expandedFields = wpsConnectorWppExpandCellFormatFields(fields).fields;
+  const want = new Set(expandedFields);
   const has = (field) => want.has(field);
   const range = wpsConnectorSafeGet(cell, "Range");
   const out = { row, column };
@@ -4416,9 +4611,9 @@ function wpsConnectorWppCellFormatFields(cell, row, column, fields = []) {
   if (has("height")) out.height = wpsConnectorSafeGet(cell, "Height");
   if (has("verticalAlignment") || has("cells.verticalAlignment")) out.verticalAlignment = wpsConnectorSafeGet(cell, "VerticalAlignment");
   const padding = {};
-  for (const key of ["top", "bottom", "left", "right"]) if (has(`padding.${key}`)) padding[key] = wpsConnectorSafeGet(cell, `${key[0].toUpperCase()}${key.slice(1)}Padding`);
+  for (const key of ["top", "bottom", "left", "right"]) if (has(`padding.${key}`) || has(`cells.padding.${key}`)) padding[key] = wpsConnectorSafeGet(cell, `${key[0].toUpperCase()}${key.slice(1)}Padding`);
   if (Object.keys(padding).length) out.padding = padding;
-  const fontFields = fields.filter((field) => field.startsWith("font."));
+  const fontFields = expandedFields.filter((field) => field.startsWith("font."));
   if (fontFields.length) {
     const font = wpsConnectorSafeGet(range, "Font");
     const next = {};
@@ -4433,7 +4628,7 @@ function wpsConnectorWppCellFormatFields(cell, row, column, fields = []) {
     if (has("font.highlightColor")) next.highlightColor = wpsConnectorWppColorText(wpsConnectorSafeGet(font, "HighlightColor"));
     out.font = next;
   }
-  const paragraphFields = fields.filter((field) => field.startsWith("paragraph."));
+  const paragraphFields = expandedFields.filter((field) => field.startsWith("paragraph."));
   if (paragraphFields.length) {
     const paragraph = wpsConnectorSafeGet(range, "ParagraphFormat");
     const next = {};
@@ -4441,7 +4636,7 @@ function wpsConnectorWppCellFormatFields(cell, row, column, fields = []) {
     for (const [field, property] of [["wordWrap", "WordWrap"], ["keepWithNext", "KeepWithNext"], ["keepTogether", "KeepTogether"], ["pageBreakBefore", "PageBreakBefore"]]) if (has(`paragraph.${field}`)) next[field] = wpsConnectorBoolFormat(wpsConnectorSafeGet(paragraph, property));
     out.paragraph = next;
   }
-  const shadingFields = fields.filter((field) => field.startsWith("shading."));
+  const shadingFields = expandedFields.filter((field) => field.startsWith("shading."));
   if (shadingFields.length) {
     const shading = wpsConnectorSafeGet(range, "Shading");
     const next = {};
@@ -4450,7 +4645,7 @@ function wpsConnectorWppCellFormatFields(cell, row, column, fields = []) {
     if (has("shading.texture")) next.texture = wpsConnectorSafeGet(shading, "Texture");
     out.shading = next;
   }
-  const borderFields = fields.filter((field) => field.startsWith("borders."));
+  const borderFields = expandedFields.filter((field) => field.startsWith("borders."));
   if (borderFields.length) {
     const borders = wpsConnectorSafeGet(cell, "Borders");
     out.borders = has("borders.enable") && borderFields.length === 1 ? { enable: wpsConnectorBoolFormat(wpsConnectorSafeGet(borders, "Enable")) } : wpsConnectorBorderFormat(borders);
@@ -4458,20 +4653,25 @@ function wpsConnectorWppCellFormatFields(cell, row, column, fields = []) {
   return out;
 }
 function wpsConnectorWppCellStyleSample(cell, row, column, fields) {
-  return { row, column, format: wpsConnectorWppCellFormatFields(cell, row, column, fields || []) };
+  const requested = Array.isArray(fields) && fields.length ? fields : [];
+  const expanded = wpsConnectorWppExpandCellFormatFields(requested);
+  return { row, column, format: wpsConnectorWppCellFormatFields(cell, row, column, requested), unknownFields: expanded.unknownFields };
 }
 function wpsConnectorWppReadTableFormatSample(input = {}) {
   const { table, tableIndex } = wpsConnectorWppTable(input);
   const started = Date.now();
   const cells = Array.isArray(input.cells) ? input.cells : [];
   if (!cells.length) wpsConnectorFail("INVALID_ARGUMENT", "cells is required.", { field: "cells" });
+  const requested = Array.isArray(input.fields) ? input.fields : [];
+  const expanded = wpsConnectorWppExpandCellFormatFields(requested);
+  if (requested.length && !expanded.fields.length) wpsConnectorFail("INVALID_ARGUMENT", "fields must name at least one readable cell format field or group.", { field: "fields", unknownFields: expanded.unknownFields });
   const results = cells.map((item) => {
     const row = wpsConnectorInteger(item.row, "cells[].row", 1);
     const column = wpsConnectorInteger(item.col ?? item.column, "cells[].col", 1);
     wpsConnectorWppAssertCell(table, row, column);
-    return wpsConnectorWppCellStyleSample(table.Cell(row, column), row, column, input.fields || []);
+    return wpsConnectorWppCellStyleSample(table.Cell(row, column), row, column, requested);
   });
-  return { host: "wpp", tableIndex, count: results.length, fields: input.fields || [], cells: results, durationMs: Date.now() - started };
+  return { host: "wpp", tableIndex, count: results.length, fields: requested, resolvedFields: expanded.fields, unknownFields: expanded.unknownFields, cells: results, durationMs: Date.now() - started };
 }
 function wpsConnectorWppFormatReadPath(object, path) { return String(path).split(".").reduce((value, key) => value == null ? undefined : value[key], object); }
 function wpsConnectorWppFormatComparable(path, value) {
@@ -4511,10 +4711,13 @@ function wpsConnectorWppReadTableFormatRange(input = {}) {
   const started = Date.now();
   const bounds = wpsConnectorWppTableBounds(input, table);
   const cells = [];
+  const requested = Array.isArray(input.fields) ? input.fields : [];
+  const expanded = wpsConnectorWppExpandCellFormatFields(requested);
+  if (requested.length && !expanded.fields.length) wpsConnectorFail("INVALID_ARGUMENT", "fields must name at least one readable cell format field or group.", { field: "fields", unknownFields: expanded.unknownFields });
   for (let row = bounds.startRow; row <= bounds.endRow; row += 1) for (let column = bounds.startCol; column <= bounds.endCol; column += 1) {
-    try { cells.push(wpsConnectorWppCellStyleSample(table.Cell(row, column), row, column, input.fields || [])); } catch {}
+    try { cells.push(wpsConnectorWppCellStyleSample(table.Cell(row, column), row, column, requested)); } catch {}
   }
-  return { host: "wpp", tableIndex, count: cells.length, fields: input.fields || [], affectedRange: { startRow: bounds.startRow, endRow: bounds.endRow, startCol: bounds.startCol, endCol: bounds.endCol }, cells, durationMs: Date.now() - started };
+  return { host: "wpp", tableIndex, count: cells.length, fields: requested, resolvedFields: expanded.fields, unknownFields: expanded.unknownFields, affectedRange: { startRow: bounds.startRow, endRow: bounds.endRow, startCol: bounds.startCol, endCol: bounds.endCol }, cells, durationMs: Date.now() - started };
 }
 function wpsConnectorWppReadTableStructure(input = {}) {
   const { table, tableIndex } = wpsConnectorWppTable(input);
@@ -5494,21 +5697,14 @@ async function wpsConnectorPollSession(sessionId) {
   return true;
 }
 async function wpsConnectorPollOnce() {
-  if (!wpsConnectorSessionId) await wpsConnectorRegister({ background: true });
-  const host = wpsConnectorSessionInfo?.host || (wpsConnectorSessionId.match(/^wps-([^-]+)/)?.[1] || "");
-  let sessionIds = [wpsConnectorSessionId];
-  // Writer is sensitive after table insertion. Do not read document identity or enumerate
-  // all WPP sessions on every poll; heartbeat will refresh identity at a low cadence.
-  // Commands must execute in the host that owns their COM object model. A Writer
-  // runtime can see the ET queue, but cannot safely activate or operate an ET
-  // workbook; the ET runtime remains responsible for all ET sessions.
-  if (host === "et") {
-    try {
-      const sessions = await wpsConnectorListHostSessions("et");
-      sessionIds = [...new Set([wpsConnectorSessionId, ...sessions.map((session) => session.sessionId).filter(Boolean)])];
-    } catch {}
-  }
-  const results = await Promise.all(sessionIds.map((sessionId) => wpsConnectorPollSession(sessionId)));
+  if (wpsConnectorEnumerationFailed) return false;
+  if (!wpsConnectorSessionId && wpsConnectorOpenSessionIds === null) await wpsConnectorRegister({ background: true });
+  const host = wpsConnectorSessionInfo?.host || (wpsConnectorSessionId.match(/^wps-([^-]+)/)?.[1] || "") || wpsConnectorKnownHost;
+  // ET can serve every workbook enumerated by this runtime, never every session
+  // reported by the server (other processes and closed documents may be there).
+  const sessionIds = host === "et" && wpsConnectorOpenSessionIds !== null
+    ? wpsConnectorOpenSessionIds : (wpsConnectorSessionId ? [wpsConnectorSessionId] : []);
+  const results = await Promise.all([...new Set(sessionIds)].map((sessionId) => wpsConnectorPollSession(sessionId)));
   if (results.some(Boolean)) wpsConnectorFastPollUntil = Date.now() + 5000;
   return results.some(Boolean);
 }
@@ -5531,6 +5727,7 @@ function wpsConnectorSchedulePoll(delay) {
   }, Math.max(250, Number(delay) || wpsConnectorCurrentPollDelay()));
 }
 async function wpsConnectorHeartbeat() {
+  if (wpsConnectorEnumerationFailed || !wpsConnectorSessionId) return;
   const currentHost = wpsConnectorSessionInfo?.host || (wpsConnectorSessionId.match(/^wps-([^-]+)/)?.[1] || "");
   // WPS Writer typing is very sensitive to background Automation calls. Once the
   // Writer session is registered, keep heartbeat transport-only: do not re-read

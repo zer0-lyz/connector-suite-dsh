@@ -10,9 +10,9 @@ import { registerDocumentTools } from './documentTools.js';
 import { handlePaneFetch, PANE_ROUTES } from './paneRoutes.js';
 
 export const name = 'connector-suite-dsh';
-// connection：路由登记（connection.fetch）和安全检查（requestRejection）都从这里拿。
-// 注意：inject 里不要写不存在的服务名，否则整条插件会一直等待、加载不了。
-export const inject = ['connection'];
+// Declare every Host service accessed by this plugin; Cordis rejects undeclared access.
+// All three services must be mounted before the plugin can activate.
+export const inject = ['connection', 'workspaceRegistry', 'sessionController'];
 
 // 不要导出 Config。cordis 的 resolveConfig 写的是 `if (!runtime.Config) return config;
 // const result = runtime.Config["~standard"].validate(config)`，导出空对象会被当成有 schema，
@@ -134,7 +134,7 @@ export function apply(ctx, config = {}) {
                   state,
                   config: { officeBaseUrl: config.officeBaseUrl, wpsAddinUrl: config.wpsAddinUrl },
                 })
-                : await handleConnectorFetch(request, { admit, origin });
+                : await handleConnectorFetch(request, { admit, origin, dshContext: ctx });
             } catch (error) {
               ctx.logger?.error?.(`connector-suite: ${error?.message || error}`);
               return new Response(JSON.stringify({ ok: false, error: { code: 'INTERNAL', message: String(error?.message || error) } }), {
@@ -155,7 +155,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => {
     let close;
     let disposed = false;
-    listenFixedPort(fixedPort, '127.0.0.1', paneHandler).then((fn) => {
+    listenFixedPort(fixedPort, '127.0.0.1', paneHandler, ctx).then((fn) => {
       if (disposed) return fn();
       close = fn;
       state.fixedPort = fixedPort;
@@ -176,6 +176,7 @@ export function apply(ctx, config = {}) {
       certPath: join(CERT_DIR, 'localhost.pem'),
       keyPath: join(CERT_DIR, 'localhost-key.pem'),
       paneHandler,
+      dshContext: ctx,
     }).then((fn) => {
       if (disposed) return fn();
       close = fn;

@@ -1,12 +1,19 @@
 // 插件自己当加载项后台的四件事：静态文件、https 监听、握手标识、补齐接口。
 // 不起真实端口：直接调 handleConnectorFetch / handleAddinStatic，用 WHATWG Request 造请求。
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { resolve, join } from 'node:path';
 
-import { handleConnectorFetch, listenFixedPortHttps, _store } from '../routes.js';
-import { handleAddinStatic, ASSETS_ROOT, resolveTarget } from '../addinStatic.js';
+// routes/bindingStore capture paths during import: never run these tests against
+// a user's real bindings or provider state, even when environment overrides exist.
+const testRoot = mkdtempSync(join(tmpdir(), 'connector-server-test-'));
+process.env.WPS_CONNECTOR_RUNTIME_ROOT = testRoot;
+process.env.WPS_CONNECTOR_BINDINGS_PATH = join(testRoot, 'bindings.json');
+process.env.WPS_CONNECTOR_AGENT_PROVIDER_STATE_PATH = join(testRoot, 'provider-state.json');
+process.env.CODEX_HOME = join(testRoot, 'codex');
+const { handleConnectorFetch, listenFixedPortHttps, _store } = await import('../routes.js');
+const { handleAddinStatic, ASSETS_ROOT, resolveTarget } = await import('../addinStatic.js');
 
 const ORIGIN = 'http://127.0.0.1:61344';
 const results = [];
@@ -264,8 +271,9 @@ await test('接口：provider-binding 读写落盘、current-thread、context、
   assert.ok(providers.data.providers.some((p) => p.id === 'deepseek'));
 
   const catalog = await call('GET', '/api/agent/catalog?provider=deepseek', { token });
-  assert.equal(catalog.status, 200);
-  assert.deepEqual(catalog.data.projects, []);
+  // Without the DSH host services, failure is explicit; Codex is not a fallback.
+  assert.equal(catalog.status, 503);
+  assert.equal(catalog.data.error.code, 'DEEPSEEK_CATALOG_UNAVAILABLE');
 
   const removed = await call('DELETE', `/api/sessions/${id}`, { token });
   assert.equal(removed.status, 200);
@@ -401,7 +409,7 @@ await test('reconcile：文档另存成新文件后旧会话消失、新会话�
   reset();
   const token = await handshakeToken();
   // 先按旧路径注册并绑到对话 T-1
-  const old = (await register(token, { documentKey: '/tmp/235.xlsx', documentName: '工作簿(235).xlsx' })).data.session;
+  const old = (await register(token, { clientId: 'wps-client-a', documentKey: '/tmp/235.xlsx', documentName: '工作簿(235).xlsx' })).data.session;
   const bound = await call('POST', `/api/sessions/${old.sessionId}/binding`, {
     token,
     body: { binding: { threadId: 'T-1', threadTitle: '评估对话' } },
@@ -433,4 +441,5 @@ for (const r of results) {
   if (!r.ok) console.log(`   ${String(r.error?.stack || r.error).split('\n').slice(0, 6).join('\n   ')}`);
 }
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
-if (failed.length) process.exit(1);
+rmSync(testRoot, { recursive: true, force: true });
+if (failed.length) process.exitCode = 1;

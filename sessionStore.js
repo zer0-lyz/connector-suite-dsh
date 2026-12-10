@@ -280,7 +280,7 @@ export function commandDebugSummary(store) {
  * 加载项注册或重新注册一个文档会话。
  * 同一个宿主 + 同一个文档只保留一个会话，旧会话（换了会话号的）会被清掉。
  */
-export function registerSession(store, body = {}) {
+export function registerSession(store, body = {}, options = {}) {
   const sessionId = body.sessionId || randomUUID();
   const previous = store.sessions.get(sessionId);
   const session = {
@@ -306,7 +306,7 @@ export function registerSession(store, body = {}) {
     lastCommandCompletedAt: null,
   };
   if (!session.documentKey) session.documentKey = documentKeyFor(session);
-  if (session.documentKey) {
+  if (session.documentKey && !options.preserveOtherSessions) {
     for (const [existingId, existing] of store.sessions.entries()) {
       if (existingId !== sessionId && existing.host === session.host && existing.documentKey === session.documentKey) {
         store.sessions.delete(existingId);
@@ -345,23 +345,41 @@ export function heartbeatSession(store, session, body = {}) {
  * 返回值告诉加载项每个文档对上了哪个会话号——面板按会话号显示，编号变了显示会跳。
  */
 export function reconcileSessions(store, body = {}) {
-  const clientId = normalizeText(body.clientId);
-  const host = normalizeHost(body.host);
-  const documents = Array.isArray(body.documents) ? body.documents : [];
+  const clientId = typeof body.clientId === 'string' ? normalizeText(body.clientId) : '';
+  const hostText = typeof body.host === 'string' ? normalizeText(body.host) : '';
+  const host = hostText ? normalizeHost(hostText) : '';
+  // 缺失宿主或清单时不能确定作用域，绝不把无效输入当成空清单。
+  if (!['et', 'wpp', 'excel', 'word'].includes(host) || !Array.isArray(body.documents)) {
+    return { sessions: [], removed: [] };
+  }
+  const documents = body.documents;
+  let complete = true;
   const seen = new Set();
   const sessions = [];
 
   for (const document of documents) {
+    if (!document || typeof document !== 'object' || typeof document.documentKey !== 'string') {
+      complete = false;
+      continue;
+    }
     const documentKey = canonicalDocumentKey(document.documentKey);
-    if (!documentKey) continue;
-    const sessionId = document.sessionId
-      || `wps-${host}-${hashKey(documentKey)}`;
-    if (seen.has(sessionId)) continue;
+    if (!documentKey || (document.sessionId != null && (typeof document.sessionId !== 'string' || !document.sessionId.trim()))) {
+      complete = false;
+      continue;
+    }
+    const sessionId = document.sessionId || `wps-${host}-${hashKey(documentKey)}`;
+    if (seen.has(sessionId)) { complete = false; continue; }
     seen.add(sessionId);
     const existing = store.sessions.get(sessionId);
+    // ID 冲突并不能证明所有权：不得刷新、覆盖或删除其他客户端/宿主的会话。
+    if (existing && (existing.host !== host || normalizeText(existing.clientId) !== clientId)) {
+      complete = false;
+      continue;
+    }
     // 会话号是按文档键算出来的，正常情况下同一个会话号一定对应同一个文档。
     // 万一对不上（文档键变了但会话号没变），宁可当新会话登记，别把旧文档的状态带到新文档上。
     const reusable = existing && canonicalDocumentKey(existing.documentKey) === documentKey;
+    if (existing && !reusable && !clientId) { complete = false; continue; }
     if (existing && !reusable) store.sessions.delete(sessionId);
     let session;
     if (reusable) {
@@ -390,7 +408,7 @@ export function reconcileSessions(store, body = {}) {
         clientVersion: body.clientVersion,
         clientBuild: body.clientBuild,
         clientId,
-      });
+      }, { preserveOtherSessions: true });
       session.status = 'online';
       session.lastSeenAt = nowIso();
     }
@@ -398,16 +416,11 @@ export function reconcileSessions(store, body = {}) {
     sessions.push(publicSession(store, session));
   }
 
-  // 清单之外的旧会话要清掉：文档已经关了。
-  // 三条判定：同 clientId 的（这个加载项进程自己报的）；同 host 且没记 clientId 的
-  // （改造之前注册的遗留会话，不清掉的话面板会一直显示已经关掉的文件）；
-  // 没传 clientId 时退化成按 host 清。
+  // 只有完整清单且同时匹配非空 clientId 与 host 才能证明清理范围。
+  // 旧客户端仍可刷新/登记，但无法识别归属的遗留会话只能靠离线过期清理。
   const stale = [];
-  for (const [sessionId, session] of store.sessions.entries()) {
-    if (seen.has(sessionId)) continue;
-    if (clientId && session.clientId === clientId) stale.push(sessionId);
-    else if (session.host === host && !session.clientId) stale.push(sessionId);
-    else if (!clientId && session.host === host) stale.push(sessionId);
+  if (clientId && complete) for (const [sessionId, session] of store.sessions.entries()) {
+    if (!seen.has(sessionId) && session.host === host && session.clientId === clientId) stale.push(sessionId);
   }
   for (const sessionId of stale) store.sessions.delete(sessionId);
 

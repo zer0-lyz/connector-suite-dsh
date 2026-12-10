@@ -20,7 +20,7 @@ export function statusForError(error) {
     'SESSION_WAITING_FOR_DOCUMENT', 'AMBIGUOUS_SESSION', 'AGENT_THREAD_BINDING_REQUIRED',
     'AGENT_TURN_ACTIVE', 'AGENT_DESKTOP_SYNC_REQUIRED',
   ].includes(code) || code.endsWith('_REFUSED')) return 409;
-  if (code === 'INVALID_ARGUMENT' || code === 'INVALID_ADDRESS') return 400;
+  if (code === 'INVALID_ARGUMENT' || code === 'INVALID_ADDRESS' || code === 'ET_RANGE_SIZE_MISMATCH') return 400;
   if (code.endsWith('_NOT_FOUND') || code === 'AGENT_TURN_NOT_FOUND') return 404;
   if (code === 'HOST_UNSUPPORTED') return 501;
   if (code === 'COMMAND_TIMEOUT') return 504;

@@ -177,7 +177,7 @@ export const tools = [
   },
   {
     name: "et.write_range",
-    description: "Write values to a WPS Spreadsheet range.",
+    description: "Write values to a WPS Spreadsheet range. The matrix must fit inside address: a matrix larger than the address region is rejected with ET_RANGE_SIZE_MISMATCH and nothing is written (WPS would silently drop the extra cells). A smaller matrix shrinks the region to the matrix size and the result reports the written address with addressResized true. numberFormats must match the written region exactly. Every matrix is checked before the first write.",
     inputSchema: {
       type: "object",
       properties: {
@@ -196,7 +196,7 @@ export const tools = [
   },
   {
     name: "et.format_range",
-    description: "Format a WPS Spreadsheet range.",
+    description: "Format a WPS Spreadsheet range. horizontalAlignment accepts left / center / right / justify / distributed and verticalAlignment accepts top / center / bottom; any other value is rejected with INVALID_ARGUMENT instead of being skipped.",
     inputSchema: {
       type: "object",
       properties: {
@@ -325,7 +325,7 @@ export const tools = [
   },
   {
     name: "et.write_blocks",
-    description: "Apply multiple WPS Spreadsheet write and format blocks with per-block results.",
+    description: "Apply multiple WPS Spreadsheet write and format blocks with per-block results. Each block follows et.write_range size rules: a matrix larger than its address fails that block with ET_RANGE_SIZE_MISMATCH and writes nothing. The run stops at the first failed block unless continueOnError is true.",
     inputSchema: {
       type: "object",
       properties: { sessionId: { type: "string" }, continueOnError: { type: "boolean" }, blocks: { type: "array", items: { type: "object", properties: { sheetName: { type: "string" }, address: { type: "string" }, values: matrixSchema, formulas: matrixSchema, formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema }, required: ["address", "formulas"], additionalProperties: false } }, numberFormats: matrixSchema, format: { type: "object", additionalProperties: true } }, required: ["address"], additionalProperties: false } } },
@@ -785,12 +785,12 @@ export const tools = [
   },
   {
     name: "wpp.read_table_format_sample",
-    description: "Read only selected WPS Writer table cell style fields for fast format acceptance checks.",
+    description: "Read only selected WPS Writer table cell style fields for fast format acceptance checks. fields takes dotted paths (font.size, paragraph.alignment, shading.backgroundColor, borders.top.lineStyle, padding.top, verticalAlignment) or group names (font, paragraph, shading, borders, padding, cell); the result carries resolvedFields and unknownFields, and a fields list that names nothing readable is rejected.",
     inputSchema: { type: "object", properties: { sessionId: { type: "string" }, tableIndex: { type: "number" }, cells: { type: "array", items: tableCellAddressSchema }, fields: tableFieldsSchema }, required: ["tableIndex", "cells"], additionalProperties: false },
   },
   {
     name: "wpp.read_table_format_range",
-    description: "Read selected style fields from a rectangular WPS Writer table range without scanning heavy table metadata.",
+    description: "Read selected style fields from a rectangular WPS Writer table range without scanning heavy table metadata. fields takes dotted paths or group names (font, paragraph, shading, borders, padding, cell); the result carries resolvedFields and unknownFields, and a fields list that names nothing readable is rejected.",
     inputSchema: { type: "object", properties: { sessionId: { type: "string" }, tableIndex: { type: "number" }, startRow: { type: "number" }, endRow: { type: "number" }, startCol: { type: "number" }, endCol: { type: "number" }, startColumn: { type: "number" }, endColumn: { type: "number" }, fields: tableFieldsSchema }, required: ["tableIndex"], additionalProperties: false },
   },
   {
@@ -840,7 +840,7 @@ export const tools = [
   },
   {
     name: "wpp.apply_cell_format",
-    description: "Apply formatting to one WPS Writer table cell without changing its text.",
+    description: "Apply formatting to one WPS Writer table cell without changing its text. Accepts nested groups (font, paragraph, shading, borders, padding, verticalAlignment, width, height) and the flat keys of wpp.apply_text_format / wpp.set_paragraph (fontName, fontSize, bold, italic, fontColor, alignment, leftIndent, shadingColor, paddingTop, border, borderStyle, borderWidth, borderColor ...); an explicit nested group wins over its flat alias. Keys that are not recognized come back in unknownFields and unsupportedFields instead of being dropped silently.",
     inputSchema: { type: "object", properties: { sessionId: { type: "string" }, tableIndex: { type: "number" }, row: { type: "number" }, col: { type: "number" }, column: { type: "number" }, format: tableFormatSchema }, required: ["tableIndex", "row", "format"], additionalProperties: false },
   },
   {

@@ -1920,13 +1920,10 @@ function renderThreadOptions() {
     : null;
   const filteredThreads = selectedProject
     ? allThreads.filter((thread) => {
-        const threadProject = thread.cwd || thread.projectPath || thread.projectId;
-        return (
-          threadProject === selectedProject.projectPath ||
-          threadProject === selectedProject.projectId ||
-          thread.projectId === selectedProject.projectId ||
-          thread.projectName === selectedProject.projectName
-        );
+        if (thread.projectId && selectedProject.projectId) return thread.projectId === selectedProject.projectId;
+        const threadPath = thread.cwd || thread.projectPath;
+        if (threadPath && selectedProject.projectPath) return threadPath === selectedProject.projectPath;
+        return Boolean(thread.projectName && thread.projectName === selectedProject.projectName);
       })
     : allThreads;
   threadPickerList.append(createPickerOption({
@@ -2079,7 +2076,14 @@ function setAgentProvider(providerId) {
   bindingDraftState.threadExplicit = false;
   renderAgentProviderOptions();
   void refreshProviderBinding({ silent: true });
-  void loadProviderCatalog().catch(() => {});
+  void loadProviderCatalog().then(() => {
+    if (activeAgentProviderId() === provider) {
+      renderProjectOptions();
+      renderThreadOptions();
+    }
+  }).catch((error) => {
+    if (activeAgentProviderId() === provider) setStatus(`${agentProviderLabel()}目录加载失败：${error?.message || error}`);
+  });
 }
 
 async function loadProviderCatalog() {

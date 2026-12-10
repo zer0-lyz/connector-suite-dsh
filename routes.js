@@ -25,6 +25,7 @@ import {
 import { readSystemClipboard, writeSystemClipboard } from './clipboard.js';
 import { handleAddinStatic, isStaticPath } from './addinStatic.js';
 import { readCodexCatalog, invalidateCodexCatalog } from './codexCatalog.js';
+import { readDeepseekCatalog } from './deepseekCatalog.js';
 
 // connection.fetch 只接受 /api 下的精确路径，所以新接口统一挂在这个前缀下。
 // 固定端口上同时提供原版路径（/api/sessions/...），加载项不用改。
@@ -213,7 +214,7 @@ function setPaneView(sessionId, view) {
  * @param opts.admit  可选。DSH 环境下传入 ctx.connection.requestRejection，沿用 DSH 的安全检查。
  * @param opts.origin 可选。当前 DSH 的访问地址，用于告诉加载项。
  */
-export async function handleConnectorFetch(request, { admit, origin } = {}) {
+export async function handleConnectorFetch(request, { admit, origin, dshContext } = {}) {
   const url = new URL(request.url || '/', 'http://127.0.0.1');
   const rawPath = url.pathname;
   const path = normalizePath(rawPath);
@@ -292,14 +293,14 @@ export async function handleConnectorFetch(request, { admit, origin } = {}) {
 
   try {
     await ensureLoaded();
-    return await dispatch(request, url, path, method);
+    return await dispatch(request, url, path, method, dshContext);
   } catch (error) {
     return sendError(error);
   }
 }
 
 /** 真正的路由分发表。 */
-async function dispatch(request, url, path, method) {
+async function dispatch(request, url, path, method, dshContext) {
   // ── 通用转发：DSH 端口上没法登记带会话号/命令号的路径，用这一条代转 ──
   // 用法：POST /api/connector/call  {"method":"POST","path":"/api/sessions/S1/heartbeat","body":{}}
   if (path === '/api/call' && method === 'POST') {
@@ -326,7 +327,7 @@ async function dispatch(request, url, path, method) {
     forwardHeaders.set('x-connector-token', processToken);
     const forwardBody = targetMethod === 'GET' || input.body === undefined ? undefined : JSON.stringify(input.body);
     const forwardRequest = new Request(forwardUrl, { method: targetMethod, headers: forwardHeaders, body: forwardBody });
-    return dispatch(forwardRequest, forwardUrl, targetPath, targetMethod);
+    return dispatch(forwardRequest, forwardUrl, targetPath, targetMethod, dshContext);
   }
 
   // ── 辅助接口 ──
@@ -538,10 +539,10 @@ async function dispatch(request, url, path, method) {
 
   if (path === '/api/agent/catalog' && method === 'GET') {
     const provider = normalizeAgentProvider(url.searchParams.get('provider'));
-    // Codex 的项目和对话就在本机 Codex 的存储里，读出来给面板。
-    // DeepSeek 在 DSH 里没有可枚举的对话目录，如实返回空，不拿 Codex 的顶替。
-    if (provider !== 'codex') {
-      return json(200, { ok: true, provider, projects: [], threads: [], updatedAt: '', source: 'connector-suite-dsh' });
+    // Two independent catalogs; never substitute Codex data for DSH.
+    if (provider === 'deepseek') {
+      const catalog = await readDeepseekCatalog(dshContext, request.signal);
+      return json(200, { ok: true, provider, ...catalog });
     }
     const catalog = await readCodexCatalog({ force: queryBool(url.searchParams.get('refresh'), false) });
     return json(200, { ok: true, provider, ...catalog });
@@ -666,7 +667,7 @@ export async function runTool(toolName, input = {}) {
  * 两条监听共用的请求处理：把 node 的 req/res 包成 WHATWG Request 交给同一套逻辑，
  * 再把 Response 写回去。http 和 https 只有"怎么建 server"不同，路由、静态、标识检查完全一样。
  */
-function createRequestListener(host, port, paneHandler = null) {
+function createRequestListener(host, port, paneHandler = null, dshContext = null) {
   return async (req, res) => {
     try {
       const url = new URL(req.url || '/', `http://${host}:${port}`);
@@ -684,7 +685,7 @@ function createRequestListener(host, port, paneHandler = null) {
       const isPane = paneHandler && url.pathname.startsWith(`${ROUTE_PREFIX}/pane/`);
       const response = isPane
         ? await paneHandler(request)
-        : await handleConnectorFetch(request, { origin: null });
+        : await handleConnectorFetch(request, { origin: null, dshContext });
       res.writeHead(response.status, Object.fromEntries(response.headers));
       res.end(Buffer.from(await response.arrayBuffer()));
     } catch (error) {
@@ -700,8 +701,8 @@ function createRequestListener(host, port, paneHandler = null) {
  * @param paneHandler 可选。面板接口的处理函数，传了才响应 /api/connector/pane/…
  * @returns 关闭函数
  */
-export async function listenFixedPort(port, host = '127.0.0.1', paneHandler = null) {
-  const server = createServer(createRequestListener(host, port, paneHandler));
+export async function listenFixedPort(port, host = '127.0.0.1', paneHandler = null, dshContext = null) {
+  const server = createServer(createRequestListener(host, port, paneHandler, dshContext));
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
   return () => new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections?.(); });
 }
@@ -712,9 +713,9 @@ export async function listenFixedPort(port, host = '127.0.0.1', paneHandler = nu
  * 证书读不到就抛出去，由调用方决定降级——Office 侧不能用了但 WPS 侧照常。
  * @returns 关闭函数
  */
-export async function listenFixedPortHttps(port, { host = '127.0.0.1', certPath, keyPath, paneHandler = null } = {}) {
+export async function listenFixedPortHttps(port, { host = '127.0.0.1', certPath, keyPath, paneHandler = null, dshContext = null } = {}) {
   const [cert, key] = [readFileSync(certPath), readFileSync(keyPath)];
-  const server = createHttpsServer({ cert, key }, createRequestListener(host, port, paneHandler));
+  const server = createHttpsServer({ cert, key }, createRequestListener(host, port, paneHandler, dshContext));
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
   return () => new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections?.(); });
 }
