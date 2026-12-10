@@ -338,19 +338,41 @@ export function reconcileSessions(store, body = {}) {
     if (seen.has(sessionId)) continue;
     seen.add(sessionId);
     const existing = store.sessions.get(sessionId);
-    const session = registerSession(store, {
-      sessionId,
-      host,
-      documentName: document.documentName || existing?.documentName || '',
-      documentKey,
-      documentIdentity: document.documentIdentity || existing?.documentIdentity || null,
-      capabilities: document.capabilities || existing?.capabilities || [],
-      clientVersion: body.clientVersion,
-      clientBuild: body.clientBuild,
-      clientId,
-    });
-    session.status = 'online';
-    session.lastSeenAt = nowIso();
+    // 会话号是按文档键算出来的，正常情况下同一个会话号一定对应同一个文档。
+    // 万一对不上（文档键变了但会话号没变），宁可当新会话登记，别把旧文档的状态带到新文档上。
+    const reusable = existing && canonicalDocumentKey(existing.documentKey) === documentKey;
+    if (existing && !reusable) store.sessions.delete(sessionId);
+    let session;
+    if (reusable) {
+      // 已经在册的会话只做刷新，不重新登记：
+      // registerSession 会把 commandPollSeen / lastCommandPollAt 清空，
+      // 加载项每几秒报一次清单，命令通道状态会被反复重置。
+      session = existing;
+      session.host = host;
+      session.documentName = document.documentName || session.documentName || '';
+      session.documentIdentity = document.documentIdentity || session.documentIdentity || null;
+      session.documentKey = documentKey;
+      session.capabilities = document.capabilities || session.capabilities || [];
+      if (body.clientVersion) session.clientVersion = body.clientVersion;
+      if (body.clientBuild) session.clientBuild = body.clientBuild;
+      if (clientId) session.clientId = clientId;
+      session.status = 'online';
+      session.lastSeenAt = nowIso();
+    } else {
+      session = registerSession(store, {
+        sessionId,
+        host,
+        documentName: document.documentName || '',
+        documentKey,
+        documentIdentity: document.documentIdentity || null,
+        capabilities: document.capabilities || [],
+        clientVersion: body.clientVersion,
+        clientBuild: body.clientBuild,
+        clientId,
+      });
+      session.status = 'online';
+      session.lastSeenAt = nowIso();
+    }
     session.binding = findBindingByDocumentKey(store, session) || null;
     sessions.push(publicSession(store, session));
   }
