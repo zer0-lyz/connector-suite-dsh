@@ -7,6 +7,7 @@
 // 身份从 exec.agent.session.id 取，不能自己造；工具名里的点号换成下划线，
 // 因为 DSH 的工具名不允许点号。这两点和原版薄插件的做法一致。
 import { runTool } from './routes.js';
+import { resolveThreadIdentity } from './deepseekCatalog.js';
 
 // 对话里暴露的工具：两侧加载项实际声明的全部 182 个能力
 // （WPS 116 + Office 66），和各自后台放行的清单一一对应。
@@ -84,11 +85,11 @@ const ROUTING_FIELDS = [
   'documentRole', 'bindingId', 'documentKey', 'binding',
 ];
 
-async function callTool(toolName, input, exec, runner) {
+async function callTool(toolName, input, exec, runner, ctx) {
   // 模型输入不能决定身份或绑定范围；sessionId 是明确选择文档的业务参数。
   const safeInput = { ...(input || {}) };
   for (const field of ROUTING_FIELDS) delete safeInput[field];
-  const result = await runner(toolName, safeInput, { trustedThreadId: threadIdOf(exec) });
+  const result = await runner(toolName, safeInput, { identity: await resolveThreadIdentity(ctx, threadIdOf(exec)) });
   if (result?.ok === false) {
     throw new Error(result.error?.message || `${toolName} 执行失败`);
   }
@@ -145,7 +146,7 @@ export async function registerDocumentTools(ctx, state = {}, { runner = runTool,
             render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }],
           },
           async execute(input, exec) {
-            return callTool(name, input, exec, runner);
+            return callTool(name, input, exec, runner, ctx);
           },
         }));
         registered.push(publicName);

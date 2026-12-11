@@ -46,7 +46,7 @@ function addSession(sessionId, host, documentName, { stale = false } = {}) {
 
 /** 文档工具链路：绑定后调 runTool，再模拟加载项取命令、回传结果。 */
 async function callViaRunTool(toolName, input) {
-  const pending = routes.runTool(toolName, input, { trustedThreadId: T1 });
+  const pending = routes.runTool(toolName, input, { identity: identity(T1) });
   await new Promise((resolve) => setTimeout(resolve, 20));
   const [session] = [...store.sessions.values()];
   const next = sessionStore.takeNextCommand(store, session);
@@ -68,11 +68,12 @@ async function test(name, fn) {
 
 const T1 = 'thread-aaa';
 const T2 = 'thread-bbb';
+const identity = threadId => ({threadId, projectId:'P', projectPath:'/synthetic', projectName:'P'});
 
 console.log('列出文档');
 
 await test('没有打开的文档时返回空列表', async () => {
-  const res = await bind.listDocuments({ threadId: T1 });
+  const res = await bind.listDocuments({ identity: identity(T1), threadId: T1 });
   assert.equal(res.ok, true);
   assert.equal(res.count, 0);
   assert.deepEqual(res.documents, []);
@@ -81,7 +82,7 @@ await test('没有打开的文档时返回空列表', async () => {
 await test('列出两个文档并带中文主机名', async () => {
   addSession('S1', 'et', '预算表.xlsx');
   addSession('S2', 'wpp', '合同.docx');
-  const res = await bind.listDocuments({ threadId: T1 });
+  const res = await bind.listDocuments({ identity: identity(T1), threadId: T1 });
   assert.equal(res.count, 2);
   const labels = res.documents.map((d) => d.hostLabel).sort();
   assert.deepEqual(labels, ['WPS 文字', 'WPS 表格']);
@@ -91,22 +92,22 @@ await test('列出两个文档并带中文主机名', async () => {
 await test('心跳过期的会话不算在线', async () => {
   addSession('S1', 'et', '预算表.xlsx', { stale: true });
   addSession('S2', 'et', '在用.xlsx');
-  const res = await bind.listDocuments({ threadId: T1 });
+  const res = await bind.listDocuments({ identity: identity(T1), threadId: T1 });
   assert.equal(res.count, 1);
   assert.equal(res.documents[0].sessionId, 'S2');
 });
 
 await test('已绑定的文档标出 boundToThisThread', async () => {
   addSession('S1', 'et', '预算表.xlsx');
-  await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
-  const res = await bind.listDocuments({ threadId: T1 });
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
+  const res = await bind.listDocuments({ identity: identity(T1), threadId: T1 });
   assert.equal(res.documents[0].boundToThisThread, true);
 });
 
 await test('别的对话绑定的文档不算本对话的', async () => {
   addSession('S1', 'et', '预算表.xlsx');
-  await bind.bindDocument({ threadId: T2, sessionId: 'S1' });
-  const res = await bind.listDocuments({ threadId: T1 });
+  await bind.bindDocument({ identity: identity(T2), threadId: T2, sessionId: 'S1' });
+  const res = await bind.listDocuments({ identity: identity(T1), threadId: T1 });
   assert.equal(res.documents[0].boundToThisThread, false);
 });
 
@@ -114,7 +115,7 @@ console.log('绑定');
 
 await test('只有一个文档开着时可以省略会话号', async () => {
   addSession('S1', 'et', '预算表.xlsx');
-  const res = await bind.bindDocument({ threadId: T1 });
+  const res = await bind.bindDocument({ identity: identity(T1), threadId: T1 });
   assert.equal(res.ok, true);
   assert.equal(res.sessionId, 'S1');
   assert.equal(res.hostLabel, 'WPS 表格');
@@ -123,7 +124,7 @@ await test('只有一个文档开着时可以省略会话号', async () => {
 
 await test('绑定写进插件自己的会话库而不是发 HTTP', async () => {
   addSession('S1', 'et', '预算表.xlsx');
-  await bind.bindDocument({ threadId: T1, sessionId: 'S1', threadTitle: '预算复核' });
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1', threadTitle: '预算复核' });
   const session = store.sessions.get('S1');
   assert.equal(session.binding.threadId, T1);
   assert.equal(session.binding.threadTitle, '预算复核');
@@ -132,7 +133,7 @@ await test('绑定写进插件自己的会话库而不是发 HTTP', async () => 
 });
 
 await test('没有文档开着时拒绝并说明该怎么做', async () => {
-  await assert.rejects(() => bind.bindDocument({ threadId: T1 }), (error) => {
+  await assert.rejects(() => bind.bindDocument({ identity: identity(T1), threadId: T1 }), (error) => {
     assert.equal(error.code, 'NO_DOCUMENT_OPEN');
     assert.match(error.message, /先打开一个表格或文档/);
     return true;
@@ -142,7 +143,7 @@ await test('没有文档开着时拒绝并说明该怎么做', async () => {
 await test('多个文档开着且没指定时要求指定', async () => {
   addSession('S1', 'et', '预算表.xlsx');
   addSession('S2', 'wpp', '合同.docx');
-  await assert.rejects(() => bind.bindDocument({ threadId: T1 }), (error) => {
+  await assert.rejects(() => bind.bindDocument({ identity: identity(T1), threadId: T1 }), (error) => {
     assert.equal(error.code, 'AMBIGUOUS_DOCUMENT');
     assert.equal(error.details.onlineCount, 2);
     assert.equal(error.details.documents.length, 2);
@@ -153,7 +154,7 @@ await test('多个文档开着且没指定时要求指定', async () => {
 await test('多个文档时指定会话号可以绑定', async () => {
   addSession('S1', 'et', '预算表.xlsx');
   addSession('S2', 'wpp', '合同.docx');
-  const res = await bind.bindDocument({ threadId: T1, sessionId: 'S2' });
+  const res = await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S2' });
   assert.equal(res.sessionId, 'S2');
   assert.equal(res.hostLabel, 'WPS 文字');
   assert.equal(store.sessions.get('S2').binding.threadId, T1);
@@ -162,7 +163,7 @@ await test('多个文档时指定会话号可以绑定', async () => {
 
 await test('指定了不存在的会话号时报错', async () => {
   addSession('S1', 'et', '预算表.xlsx');
-  await assert.rejects(() => bind.bindDocument({ threadId: T1, sessionId: 'NOPE' }), (error) => {
+  await assert.rejects(() => bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'NOPE' }), (error) => {
     assert.equal(error.code, 'SESSION_NOT_ONLINE');
     return true;
   });
@@ -173,8 +174,8 @@ console.log('多文档并存与互不干扰');
 await test('同一个对话绑第二个文档不会顶掉第一个', async () => {
   addSession('S1', 'et', '预算表.xlsx');
   addSession('S2', 'wpp', '合同.docx');
-  await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
-  const res = await bind.bindDocument({ threadId: T1, sessionId: 'S2' });
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
+  const res = await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S2' });
   assert.equal(res.sessionId, 'S2');
   assert.equal(store.sessions.get('S1').binding.threadId, T1);
   assert.equal(store.sessions.get('S2').binding.threadId, T1);
@@ -186,7 +187,7 @@ await test('同一个对话绑第二个文档不会顶掉第一个', async () =>
 
 await test('只绑一个文档时不提示要带 sessionId', async () => {
   addSession('S1', 'et', '预算表.xlsx');
-  const res = await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
+  const res = await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
   assert.equal(res.boundCount, 1);
   assert.equal(res.needsSessionId, false);
   assert.equal(res.hint, '');
@@ -195,10 +196,10 @@ await test('只绑一个文档时不提示要带 sessionId', async () => {
 await test('两个对话各自绑不同文档互不影响', async () => {
   addSession('S1', 'et', '预算表.xlsx');
   addSession('S2', 'wpp', '合同.docx');
-  await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
-  await bind.bindDocument({ threadId: T2, sessionId: 'S2' });
-  const list1 = await bind.listDocuments({ threadId: T1 });
-  const list2 = await bind.listDocuments({ threadId: T2 });
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
+  await bind.bindDocument({ identity: identity(T2), threadId: T2, sessionId: 'S2' });
+  const list1 = await bind.listDocuments({ identity: identity(T1), threadId: T1 });
+  const list2 = await bind.listDocuments({ identity: identity(T2), threadId: T2 });
   assert.equal(list1.documents.find((d) => d.sessionId === 'S1').boundToThisThread, true);
   assert.equal(list1.documents.find((d) => d.sessionId === 'S2').boundToThisThread, false);
   assert.equal(list2.documents.find((d) => d.sessionId === 'S2').boundToThisThread, true);
@@ -207,14 +208,14 @@ await test('两个对话各自绑不同文档互不影响', async () => {
 
 await test('别的对话已经绑定的文档不允许本对话直接顶掉', async () => {
   addSession('S1', 'et', '预算表.xlsx');
-  await bind.bindDocument({ threadId: T2, sessionId: 'S1' });
+  await bind.bindDocument({ identity: identity(T2), threadId: T2, sessionId: 'S1' });
 
   await assert.rejects(
-    () => bind.bindDocument({ threadId: T1, sessionId: 'S1' }),
+    () => bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' }),
     (error) => {
-      assert.equal(error.code, 'DOCUMENT_BOUND_TO_OTHER_THREAD');
+      assert.equal(error.code, 'DOCUMENT_BINDING_OCCUPIED');
       assert.equal(error.status, 409);
-      assert.equal(error.details.boundThreadId, T2);
+      assert.equal(error.details.occupancy, 'other-thread');
       return true;
     },
   );
@@ -222,16 +223,16 @@ await test('别的对话已经绑定的文档不允许本对话直接顶掉', as
   // 原绑定必须原样留着，两个对话都不能因此拿到这个文档。
   assert.equal(store.sessions.get('S1').binding.threadId, T2);
   assert.equal(routes.savedAgentThread(store, store.sessions.get('S1'), 'deepseek').threadId, T2);
-  const list1 = await bind.listDocuments({ threadId: T1 });
+  const list1 = await bind.listDocuments({ identity: identity(T1), threadId: T1 });
   assert.equal(list1.documents.find((d) => d.sessionId === 'S1').boundToThisThread, false);
 });
 
 await test('原对话解绑之后别的对话才能接手', async () => {
   addSession('S1', 'et', '预算表.xlsx');
-  await bind.bindDocument({ threadId: T2, sessionId: 'S1' });
-  await bind.unbindDocument({ threadId: T2, sessionId: 'S1' });
+  await bind.bindDocument({ identity: identity(T2), threadId: T2, sessionId: 'S1' });
+  await bind.unbindDocument({ identity: identity(T2), threadId: T2, sessionId: 'S1' });
 
-  const res = await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
+  const res = await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
   assert.equal(res.ok, true);
   assert.equal(store.sessions.get('S1').binding.threadId, T1);
   assert.equal(routes.savedAgentThread(store, store.sessions.get('S1'), 'deepseek').threadId, T1);
@@ -239,8 +240,8 @@ await test('原对话解绑之后别的对话才能接手', async () => {
 
 await test('同一个对话重复绑定同一个文档不算抢占', async () => {
   addSession('S1', 'et', '预算表.xlsx');
-  await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
-  const res = await bind.bindDocument({ threadId: T1, sessionId: 'S1', threadTitle: '改名' });
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
+  const res = await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1', threadTitle: '改名' });
   assert.equal(res.ok, true);
   assert.equal(res.boundCount, 1);
   assert.equal(store.sessions.get('S1').binding.threadTitle, '改名');
@@ -250,11 +251,11 @@ await test('只解一个文档不影响同一对话绑着的其它文档', async
   addSession('S1', 'et', '预算表.xlsx');
   addSession('S2', 'wpp', '合同.docx');
   addSession('S3', 'et', '台账.xlsx');
-  await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
-  await bind.bindDocument({ threadId: T1, sessionId: 'S2' });
-  await bind.bindDocument({ threadId: T1, sessionId: 'S3' });
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S2' });
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S3' });
 
-  const res = await bind.unbindDocument({ threadId: T1, sessionId: 'S2' });
+  const res = await bind.unbindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S2' });
   assert.equal(res.ok, true);
   assert.equal(res.sessionId, 'S2');
   assert.equal(res.boundCount, 2);
@@ -268,11 +269,11 @@ await test('只解一个文档不影响同一对话绑着的其它文档', async
 await test('解绑一个没绑到本对话的文档报 SESSION_NOT_BOUND 且不动其它绑定', async () => {
   addSession('S1', 'et', '预算表.xlsx');
   addSession('S2', 'wpp', '合同.docx');
-  await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
-  await bind.bindDocument({ threadId: T2, sessionId: 'S2' }); // 绑在别的对话上
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
+  await bind.bindDocument({ identity: identity(T2), threadId: T2, sessionId: 'S2' }); // 绑在别的对话上
 
   await assert.rejects(
-    () => bind.unbindDocument({ threadId: T1, sessionId: 'S2' }),
+    () => bind.unbindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S2' }),
     (error) => {
       assert.equal(error.code, 'SESSION_NOT_BOUND');
       assert.equal(error.status, 409);
@@ -288,10 +289,10 @@ await test('解绑一个没绑到本对话的文档报 SESSION_NOT_BOUND 且不�
 await test('不给 sessionId 时仍然解掉本对话的全部绑定', async () => {
   addSession('S1', 'et', '预算表.xlsx');
   addSession('S2', 'wpp', '合同.docx');
-  await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
-  await bind.bindDocument({ threadId: T1, sessionId: 'S2' });
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S2' });
 
-  const res = await bind.unbindDocument({ threadId: T1 });
+  const res = await bind.unbindDocument({ identity: identity(T1), threadId: T1 });
   assert.equal(res.ok, true);
   assert.equal(res.boundCount, 0);
   assert.equal(store.sessions.get('S1').binding, null);
@@ -302,26 +303,26 @@ console.log('解除绑定');
 
 await test('解除绑定后不再算本对话的文档', async () => {
   addSession('S1', 'et', '预算表.xlsx');
-  await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
-  const res = await bind.unbindDocument({ threadId: T1 });
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
+  const res = await bind.unbindDocument({ identity: identity(T1), threadId: T1 });
   assert.equal(res.count, 1);
   assert.equal(res.cleared[0].sessionId, 'S1');
-  const list = await bind.listDocuments({ threadId: T1 });
+  const list = await bind.listDocuments({ identity: identity(T1), threadId: T1 });
   assert.equal(list.documents[0].boundToThisThread, false);
 });
 
 await test('解除时不影响别的对话', async () => {
   addSession('S1', 'et', '预算表.xlsx');
   addSession('S2', 'wpp', '合同.docx');
-  await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
-  await bind.bindDocument({ threadId: T2, sessionId: 'S2' });
-  await bind.unbindDocument({ threadId: T1 });
-  assert.equal((await bind.listDocuments({ threadId: T1 })).documents.every((d) => !d.boundToThisThread), true);
-  assert.equal((await bind.listDocuments({ threadId: T2 })).documents.find((d) => d.sessionId === 'S2').boundToThisThread, true);
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
+  await bind.bindDocument({ identity: identity(T2), threadId: T2, sessionId: 'S2' });
+  await bind.unbindDocument({ identity: identity(T1), threadId: T1 });
+  assert.equal((await bind.listDocuments({ identity: identity(T1), threadId: T1 })).documents.every((d) => !d.boundToThisThread), true);
+  assert.equal((await bind.listDocuments({ identity: identity(T2), threadId: T2 })).documents.find((d) => d.sessionId === 'S2').boundToThisThread, true);
 });
 
 await test('没绑过就解除不报错', async () => {
-  const res = await bind.unbindDocument({ threadId: T1 });
+  const res = await bind.unbindDocument({ identity: identity(T1), threadId: T1 });
   assert.equal(res.ok, true);
   assert.equal(res.count, 0);
 });
@@ -330,7 +331,7 @@ console.log('调用文档工具');
 
 await test('绑定后文档工具直接走插件自己的命令通道', async () => {
   addSession('S1', 'et', '预算表.xlsx');
-  await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
   const result = await callViaRunTool('et.read_range', { threadId: T1, address: 'A1:B10' });
   assert.equal(result.ok, true);
   assert.equal(result.sessionId, 'S1');
@@ -340,7 +341,7 @@ await test('绑定后文档工具直接走插件自己的命令通道', async ()
 
 await test('没绑定就调工具时报出中文说明', async () => {
   addSession('S1', 'et', '预算表.xlsx');
-  await assert.rejects(() => routes.runTool('et.read_range', { threadId: T1 }, { trustedThreadId: T1 }), (error) => {
+  await assert.rejects(() => routes.runTool('et.read_range', { threadId: T1 }, { identity: identity(T1) }), (error) => {
     assert.equal(error.code, 'DEEPSEEK_BOUND_SESSION_NOT_FOUND');
     return true;
   });
@@ -348,7 +349,7 @@ await test('没绑定就调工具时报出中文说明', async () => {
 
 await test('未知工具名直接拒绝', async () => {
   addSession('S1', 'et', '预算表.xlsx');
-  await bind.bindDocument({ threadId: T1, sessionId: 'S1' });
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
   await assert.rejects(() => routes.runTool('et.no_such_tool', { threadId: T1 }), (error) => {
     assert.equal(error.code, 'TOOL_NOT_FOUND');
     return true;
@@ -405,7 +406,7 @@ await test('tools.register 抛错不影响整体', async () => {
 
 await test('能登记三个绑定工具并拿到当前对话号', async () => {
   const registered = [];
-  const ctx = { get: () => ({ register: (def) => { registered.push(def); return () => {}; } }) };
+  const ctx = { get: () => ({ register: (def) => { registered.push(def); return () => {}; } }), workspaceRegistry: {list: () => [{id:'P',path:'/synthetic',title:'P',sessionIds:[T1]}]}, sessionController: {list: async () => ({items:[{sessionId:T1}]})} };
   const off = bind.registerBindTools(ctx);
   assert.deepEqual(registered.map((d) => d.name).sort(), [
     'connector_suite_bind_document',

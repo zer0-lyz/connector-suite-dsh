@@ -102,6 +102,7 @@ export function apply(ctx, config = {}) {
                 ? await handlePaneFetch(request, {
                   admit,
                   state,
+                  dshContext: ctx,
                   config: { officeBaseUrl: config.officeBaseUrl, wpsAddinUrl: config.wpsAddinUrl },
                 })
                 : await handleConnectorFetch(request, { admit, origin, dshContext: ctx });

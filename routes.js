@@ -378,6 +378,15 @@ async function dispatch(request, url, path, method, dshContext) {
     return json(200, { ok: true, ...result, count: result.sessions.length });
   }
 
+  // HTTP bodies, including forwarded /api/call bodies, cannot authenticate a DSH conversation.
+  if ((/^\/api\/sessions\/[^/]+\/binding$/.test(path) && method !== 'GET')
+    || (/^\/api\/agent\/[^/]+\/(?:provider-binding|rebind)$/.test(path) && method !== 'GET')
+    || (/^\/api\/sessions\/[^/]+\/(?:active-context\/refresh|operation-scope)$/.test(path) && method === 'POST')
+    || (/^\/api\/tools\//.test(path) && method === 'POST')
+    || (/^\/api\/deepseek\/(?:sessions|tool)$/.test(path) && method === 'POST')) {
+    throw { code: 'TRUSTED_IDENTITY_REQUIRED', status: 403, message: 'HTTP 请求无法认证当前 DSH 对话，请使用对话工具。' };
+  }
+
   // ── 会话级接口（带会话号）──
   const binding = /^\/api\/sessions\/([^/]+)\/binding$/.exec(path);
   if (binding) {
@@ -657,10 +666,10 @@ async function dispatch(request, url, path, method, dshContext) {
 }
 
 /** 供插件内部直接调用工具（不经过 HTTP），跳过来源和标识检查。 */
-export async function runTool(toolName, input = {}, { trustedThreadId } = {}) {
+export async function runTool(toolName, input = {}, { identity } = {}) {
   await ensureLoaded();
   if (!(await toolExists(toolName))) throw { code: 'TOOL_NOT_FOUND', message: `Unknown tool: ${toolName}` };
-  return dispatchToAgentSession(store, toolName, input, trustedThreadId);
+  return dispatchToAgentSession(store, toolName, input, identity);
 }
 
 /**

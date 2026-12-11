@@ -3,9 +3,9 @@
 // 面板跑在 DSH 页面里，和接口同源，所以不需要加载项那套「先握手拿标识」的流程；
 // 安全检查交给 DSH 自己的 requestRejection（本机 + 同源），和插件其它 DSH 路由一致。
 //
-// 面板做的事只有三件：列出打开着的文档、绑定到当前对话、解除绑定。
-// 读写和绑定都走插件自己的会话库，所以面板和对话看到的必然是同一份绑定。
-import { listDocuments, bindDocument, unbindDocument } from './bindTools.js';
+// 面板只展示声明对话的绑定状态；未认证的面板请求不能执行绑定或解绑。
+import { listDocuments } from './bindTools.js';
+import { resolveThreadIdentity } from './deepseekCatalog.js';
 import { inspectSetup, runSetup } from './setup.js';
 import { loadManifestText, checkWpsRegistrationTarget } from './setupTool.js';
 
@@ -95,7 +95,7 @@ function requireThreadId(body) {
  * @param opts.config 插件配置：officeBaseUrl / wpsAddinUrl
  * @param opts.setup  覆盖配置读写实现（测试用）：{ inspectSetup, runSetup, loadManifestText }
  */
-export async function handlePaneFetch(request, { admit, state = {}, config = {}, setup = null } = {}) {
+export async function handlePaneFetch(request, { admit, state = {}, config = {}, setup = null, dshContext = null } = {}) {
   const url = new URL(request.url || '/', 'http://127.0.0.1');
   const path = url.pathname.replace(/^\/api\/connector/, '');
   const method = (request.method || 'GET').toUpperCase();
@@ -157,31 +157,15 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
 
     if (path === '/pane/documents' && method === 'POST') {
       const threadId = requireThreadId(await readJson(request));
-      const result = await listDocuments({ threadId });
-      return json(200, result);
+      // 目录仅核对声明的对话与项目关系，不证明请求来自该对话。
+      const resolved = await resolveThreadIdentity(dshContext, threadId, request.signal);
+      const result = await listDocuments({ threadId, claimedProjectId: resolved.projectId });
+      return json(200, { ...result, identity: { ...resolved, source: 'client-claim+catalog', trusted: false } });
     }
 
-    if (path === '/pane/bind' && method === 'POST') {
-      const body = await readJson(request);
-      const threadId = requireThreadId(body);
-      const result = await bindDocument({
-        threadId,
-        sessionId: body?.sessionId ? String(body.sessionId) : undefined,
-        threadTitle: body?.threadTitle ? String(body.threadTitle) : '',
-      });
-      state.lastBindAt = result.boundAt;
-      state.lastBindDocument = result.documentName;
-      return json(200, result);
-    }
-
-    if (path === '/pane/unbind' && method === 'POST') {
-      const body = await readJson(request);
-      const threadId = requireThreadId(body);
-      // 给了 sessionId 就只解这一个文档；不给才全解（面板上的"全部解绑"按钮）。
-      return json(200, await unbindDocument({
-        threadId,
-        sessionId: body?.sessionId ? String(body.sessionId) : undefined,
-      }));
+    if ((path === '/pane/bind' || path === '/pane/unbind') && method === 'POST') {
+      // 同源和目录归属校验均不能认证请求体中的 threadId；不以其执行绑定写入。
+      return fail(403, 'PANE_IDENTITY_UNVERIFIED', '面板无法认证当前对话身份。请在目标对话中使用绑定或解绑文档工具。');
     }
 
     // WPS 专用配置不读取或修改 Office/证书，也不要求 Office 清单存在。

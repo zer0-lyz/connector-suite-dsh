@@ -12,6 +12,10 @@ process.env.WPS_CONNECTOR_RUNTIME_ROOT = runtimeRoot;
 
 const routes = await import('../routes.js');
 const store = routes._store;
+const bind = await import('../bindTools.js');
+const identity = {threadId:'T1',projectId:'P',projectName:'P',projectPath:'/p'};
+const bindTrusted = () => bind.bindDocument({threadId:'T1',sessionId:'S1',identity});
+async function trustedCall(tool, input) { try { return {status:200,data:await routes.runTool(tool,input,{identity})}; } catch (e) { return {status:routes.statusForError?.(e) || (e.code?.endsWith('_NOT_FOUND') ? 404 : 409),data:{error:e}}; } }
 
 // 每个用例前把内存状态清干净，避免互相串
 function reset() {
@@ -94,36 +98,18 @@ await test('同宿主同文档重复注册只留一个会话', async () => {
   assert.equal(list.data.sessions[0].sessionId, 'S2');
 });
 
-await test('绑定保存后能查回', async () => {
-  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
-  const saved = await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { projectName: 'P', projectId: '/p' } } });
-  assert.equal(saved.status, 200);
-  assert.ok(saved.data.binding.bindingId);
-  const read = await call('GET', '/api/sessions/S1/binding', { token });
-  assert.equal(read.data.binding.projectName, 'P');
-});
-
-await test('绑定内容为空等于解除绑定', async () => {
-  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
-  await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { projectName: 'P', projectId: '/p' } } });
-  const res = await call('POST', '/api/sessions/S1/binding', { token, body: { binding: {} } });
-  assert.equal(res.status, 200);
-  assert.equal(res.data.binding, null);
-});
-
-await test('只有对话号没有项目时也能绑定', async () => {
-  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
-  const res = await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { threadId: 'T1' } } });
-  assert.equal(res.status, 200);
-  assert.equal(res.data.binding.threadId, 'T1');
-});
-
-await test('解除绑定', async () => {
-  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
-  await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { projectName: 'P', projectId: '/p' } } });
-  const res = await call('DELETE', '/api/sessions/S1/binding', { token });
-  assert.equal(res.status, 200);
-  assert.equal(res.data.binding, null);
+await test('可信对话绑定可读回，不可信 HTTP 不能覆盖或解除', async () => {
+  await call('POST', '/api/sessions/register', { token, body: { sessionId:'S1',host:'et',documentName:'a.xlsx',documentKey:'/tmp/a.xlsx' } });
+  await bindTrusted();
+  const read = await call('GET','/api/sessions/S1/binding',{token});
+  assert.equal(read.data.binding.projectId,'P');
+  for (const method of ['POST','DELETE']) {
+    const res = await call(method,'/api/sessions/S1/binding',{token,body:method === 'POST' ? {binding:{threadId:'forged'}} : undefined});
+    assert.equal(res.status,403);
+  }
+  assert.equal(store.sessions.get('S1').binding.threadId,'T1');
+  await bind.unbindDocument({threadId:'T1',sessionId:'S1',identity});
+  assert.equal(store.sessions.get('S1').binding,null);
 });
 
 await test('会话不存在返回 404', async () => {
@@ -136,8 +122,8 @@ console.log('工具调用链路');
 
 await test('完整链路：调用 → 取命令 → 回传 → 拿结果', async () => {
   await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
-  await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { projectName: 'P', projectId: '/p' } } });
-  const pending = call('POST', '/api/connector/tools/et/read_range', { token, body: { projectId: '/p', address: 'A1:B2' } });
+  await bindTrusted();
+  const pending = trustedCall('et.read_range', { address: 'A1:B2' });
   await new Promise((resolve) => setTimeout(resolve, 20));
   const next = await call('GET', '/api/sessions/S1/commands/next', { token });
   assert.equal(next.data.command.toolName, 'et.read_range');
@@ -150,8 +136,8 @@ await test('完整链路：调用 → 取命令 → 回传 → 拿结果', async
 
 await test('加载项回传失败时工具调用方收到错误', async () => {
   await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
-  await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { projectName: 'P', projectId: '/p' } } });
-  const pending = call('POST', '/api/connector/tools/et/read_range', { token, body: { projectId: '/p', address: 'A1' } });
+  await bindTrusted();
+  const pending = trustedCall('et.read_range', { address: 'A1' });
   await new Promise((resolve) => setTimeout(resolve, 20));
   const next = await call('GET', '/api/sessions/S1/commands/next', { token });
   await call('POST', `/api/commands/${next.data.command.commandId}/result`, { token, body: { ok: false, error: { code: 'RANGE_NOT_FOUND', message: '区域不存在' } } });
@@ -162,8 +148,8 @@ await test('加载项回传失败时工具调用方收到错误', async () => {
 
 await test('有在途命令时再取返回 busy', async () => {
   await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
-  await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { projectName: 'P', projectId: '/p' } } });
-  const pending = call('POST', '/api/connector/tools/et/read_range', { token, body: { projectId: '/p', address: 'A1' } });
+  await bindTrusted();
+  const pending = trustedCall('et.read_range', { address: 'A1' });
   await new Promise((resolve) => setTimeout(resolve, 20));
   await call('GET', '/api/sessions/S1/commands/next', { token });
   const second = await call('GET', '/api/sessions/S1/commands/next', { token });
@@ -178,22 +164,22 @@ await test('有在途命令时再取返回 busy', async () => {
 await test('没给绑定时工具调用被拒绝', async () => {
   await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
   const res = await call('POST', '/api/connector/tools/et/read_range', { token, body: { address: 'A1' } });
-  assert.equal(res.status, 409);
-  assert.equal(res.data.error.code, 'PROJECT_BINDING_REQUIRED');
+  assert.equal(res.status, 403);
+  assert.equal(res.data.error.code, 'TRUSTED_IDENTITY_REQUIRED');
 });
 
 await test('宿主不匹配时工具调用被拒绝', async () => {
   await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'wpp', documentName: 'a.docx', documentKey: '/tmp/a.docx' } });
-  await call('POST', '/api/sessions/S1/binding', { token, body: { binding: { projectName: 'P', projectId: '/p' } } });
+  await bindTrusted();
   const res = await call('POST', '/api/connector/tools/et/read_range', { token, body: { projectId: '/p', sessionId: 'S1', address: 'A1' } });
-  assert.equal(res.status, 409);
-  assert.equal(res.data.error.code, 'SESSION_HOST_MISMATCH');
+  assert.equal(res.status, 403);
+  assert.equal(res.data.error.code, 'TRUSTED_IDENTITY_REQUIRED');
 });
 
 await test('未知工具返回 404', async () => {
   const res = await call('POST', '/api/connector/tools/et/no_such_tool', { token, body: {} });
-  assert.equal(res.status, 404);
-  assert.equal(res.data.error.code, 'TOOL_NOT_FOUND');
+  assert.equal(res.status, 403);
+  assert.equal(res.data.error.code, 'TRUSTED_IDENTITY_REQUIRED');
 });
 
 console.log('辅助接口');

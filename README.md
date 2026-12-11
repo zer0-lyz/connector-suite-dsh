@@ -10,7 +10,7 @@
 
 - DSH 插件内置独立的 WPS 加载项；在 DSH 插件市场安装或通过插件界面添加本地 bundle 后，完全重启 DSH，再在连接器面板使用「一键配置」或调用 `connector_suite_wps_setup`。首次在 WPS 打开 **Connector Suite DSH** 时可能需要手动信任并重启 WPS；保持 DSH 运行。
 - WPS 专用配置仅注册新的独立 WPS 加载项，不修改 Office 或证书，不移除、重写原版 WPS 加载项。WPS 注册目录仍为系统既有位置。新旧加载项能否并存需确认原版入口仍指向其原后台；若旧条目曾被其他操作改址，本配置不会自动恢复它。
-- 新 WPS 功能区仅提供 DSH 连接状态；文档绑定在 DSH 连接器面板完成。加载项检查服务身份后才使用桥接协议，不接受本地存储的桥接地址覆盖。
+- 新 WPS 功能区仅提供 DSH 连接状态；文档绑定和解绑在目标 DSH 对话中通过工具完成，连接器面板只展示状态。加载项检查服务身份后才使用桥接协议，不接受本地存储的桥接地址覆盖。
 - 新插件绑定状态默认保存在 `~/.local/share/connector-suite-dsh/runtime/`，不会自动读取或改写旧版绑定；使用新插件需要重新绑定。只对用户明确授权且绑定本对话的文档进行操作。
 - 在对话中使用 `connector_suite_et_*` / `connector_suite_wpp_*`，避免同名无前缀工具被旧插件占用。先调用 `connector_suite_list_documents`，对用户指定文档调用 `connector_suite_bind_document`，操作前读取、写后回读。
 - 市场上架与干净机器首次配置、WPS Ribbon、窗口关闭/另存、独立文档实写和 Office 兼容均需实机验证；打包不等于已经上架或验收。
@@ -64,7 +64,7 @@ curl -H "x-connector-token: <上一步返回的 token>" \
      http://127.0.0.1:40260/api/sessions
 ```
 
-安全边界：只监听 `127.0.0.1`；跨站请求（`sec-fetch-site: cross-site`）直接拒绝；无标识或标识错误返回 401。
+安全边界：只监听 `127.0.0.1`；跨站请求（`sec-fetch-site: cross-site`）直接拒绝；无标识或标识错误返回 401。这些措施不能防范同一操作系统用户下的恶意进程；HTTP 请求体中的对话号也不能认证请求来自对应对话。
 
 ## 接口
 
@@ -77,19 +77,19 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 | `GET /api/connector/sessions` | 在线文档列表 |
 | `POST /api/connector/sessions/register` | 加载项注册文档 |
 | `POST /api/connector/sessions/reconcile` | 加载项上报"还开着哪些文档"，服务端按清单对齐并清掉已关闭的会话 |
-| `GET|POST|DELETE /api/connector/sessions/{id}/binding` | 读写/解除项目绑定 |
+| `GET /api/connector/sessions/{id}/binding` | 读取项目绑定；POST / DELETE 返回 403，不能通过 HTTP 修改绑定 |
 | `POST /api/connector/sessions/{id}/heartbeat` | 加载项心跳（带当前选区） |
 | `GET /api/connector/sessions/{id}/commands/next` | 加载项拉取待执行命令 |
 | `POST /api/connector/commands/{id}/result` | 加载项回传执行结果 |
-| `POST /api/connector/tools/{组}/{名}` | DSH 调用工具（134 条） |
+| `POST /api/connector/tools/{组}/{名}` | 返回 403；文档操作须使用当前 DSH 对话中的工具 |
 | `GET /api/connector/tools/schema` | 工具清单 |
-| `POST /api/connector/call` | 转发任意接口（仅限 `/api` 下） |
+| `POST /api/connector/call` | 仅转发允许的 `/api` 接口；不能绕过受限接口的 403 |
 | `GET /api/connector/clipboard` | 读系统剪贴板 |
 | `POST /api/connector/clipboard` | 写系统剪贴板 |
-| `POST /api/connector/deepseek/sessions` | 按对话列出文档 |
-| `POST /api/connector/deepseek/tool` | DSH 工具入口 |
+| `POST /api/connector/deepseek/sessions` | 返回 403；请使用当前对话的文档列表工具 |
+| `POST /api/connector/deepseek/tool` | 返回 403；请使用当前对话的文档工具 |
 
-接口路径、字段和错误码与原版后台程序一致，加载项不改代码即可切换。
+为避免未经认证的 HTTP 请求冒充对话，上述受限接口不再兼容原版的写入或调用行为；加载项依赖这些接口的部分 Office/WPS 功能可能失效，须经实机验证。旧绑定不应自动接管：请先离线备份并检查旧绑定数据，再按确认后的方式处理。
 
 ## 配置项
 
@@ -121,7 +121,9 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 
 ### 3. 侧边栏面板
 
-右侧栏「连接器」里能看到两个后台的连通状态、当前打开着的文档、哪些已绑到本对话，每个文档后面有「绑定 / 解绑」按钮。**每个文档各自绑、各自解，绑新的不影响已经绑好的。**
+右侧栏「连接器」显示后台连通状态、当前项目与对话，以及打开文档的绑定占用情况。面板中的对话号来自客户端，项目归属通过 DSH 目录解析；**目录匹配不构成对请求者身份的认证**，本对话或其他对话的占用标记只是基于声明的参考信息，不能作为操作授权依据。
+
+面板不执行绑定或解绑：请在目标 DSH 对话中先调用 `connector_suite_list_documents`，再使用 `connector_suite_bind_document` 或 `connector_suite_unbind_document` 并按需指定 `sessionId`。其他对话占用的文档应先在原对话中解绑；每个文档各自绑定和解绑，绑定新文档不会自动解除已有文档的绑定。
 
 ### 绑了多个文档之后
 

@@ -12,13 +12,13 @@ function fixture() {
   const add = (id, thread, host = 'et') => {
     const s = registerSession(store, { sessionId: id, host, documentKey: `/synthetic/${id}`, documentName: id });
     s.binding = { threadId: thread, projectId: 'shared', projectPath: '/shared', bindingId: id };
-    if (thread) saveAgentThread(store, s, 'deepseek', { threadId: thread });
+    if (thread) saveAgentThread(store, s, 'deepseek', { threadId: thread, projectId: 'shared' });
     return s;
   };
   return { store, add };
 }
 async function success(store, session, tool, input, thread) {
-  const pending = dispatchToAgentSession(store, tool, input, thread);
+  const pending = dispatchToAgentSession(store, tool, input, {threadId: thread, projectId: 'shared'});
   const next = takeNextCommand(store, session).command;
   assert.ok(next);
   completeCommand(store, store.commands.get(next.commandId), { ok: true, result: { input: next.input } });
@@ -35,7 +35,7 @@ test('explicit target cannot use project fallback, nested binding or spoofed ide
     { sessionId: 'other', threadId: 'T2', projectId: 'shared' },
     { sessionId: 'other', binding: { threadId: 'T2', projectPath: '/shared' }, bindingId: 'other' },
     { sessionId: 'other', conversationId: 'T2', documentKey: '/synthetic/other' },
-  ]) await denied(() => dispatchToAgentSession(store, 'et.write_range', input, 'T1'), 'DEEPSEEK_BOUND_SESSION_NOT_FOUND');
+  ]) await denied(() => dispatchToAgentSession(store, 'et.write_range', input, {threadId:'T1', projectId:'shared'}), 'DEEPSEEK_BOUND_SESSION_NOT_FOUND');
   assert.equal(store.commands.size, 0);
   // The legacy selector retains its original compatibility behavior.
   assert.equal(selectSession(store, { sessionId: 'other', threadId: 'T1', projectId: 'shared' }, 'et').sessionId, 'other');
@@ -62,14 +62,14 @@ test('missing trusted identity, unbound session, offline and wrong host fail clo
   stale.lastSeenAt = new Date(Date.now() - 60000).toISOString();
   add('word', 'T1', 'word');
   for (const id of [undefined, '', '   ', 42]) await denied(() => dispatchToAgentSession(store, 'et.read_range', { threadId: 'T1', sessionId: 'own' }, id), 'AGENT_THREAD_BINDING_REQUIRED');
-  for (const id of ['unbound', 'offline', 'word', 'unknown']) await denied(() => dispatchToAgentSession(store, 'et.read_range', { sessionId: id }, 'T1'), 'DEEPSEEK_BOUND_SESSION_NOT_FOUND');
+  for (const id of ['unbound', 'offline', 'word', 'unknown']) await denied(() => dispatchToAgentSession(store, 'et.read_range', { sessionId: id }, {threadId:'T1', projectId:'shared'}), 'DEEPSEEK_BOUND_SESSION_NOT_FOUND');
   assert.equal(store.commands.size, 0);
 });
 
 test('multiple matches demand session; selection works for four hosts', async () => {
   const { store, add } = fixture();
   const a = add('a', 'T1'); add('b', 'T1');
-  await denied(() => dispatchToAgentSession(store, 'et.read_range', {}, 'T1'), 'AMBIGUOUS_SESSION');
+  await denied(() => dispatchToAgentSession(store, 'et.read_range', {}, {threadId:'T1', projectId:'shared'}), 'AMBIGUOUS_SESSION');
   assert.equal((await success(store, a, 'et.read_range', { sessionId: 'a' }, 'T1')).sessionId, 'a');
   for (const host of ['wpp', 'word', 'excel']) {
     const s = add(host, 'T1', host);
@@ -77,10 +77,19 @@ test('multiple matches demand session; selection works for four hosts', async ()
   }
 });
 
+test('same thread in another project and legacy records do not authorize', async () => {
+  const { store, add } = fixture();
+  const s = add('s', 'T1');
+  await denied(() => dispatchToAgentSession(store, 'et.read_range', { sessionId: 's' }, {threadId:'T1', projectId:'other-project'}), 'DEEPSEEK_BOUND_SESSION_NOT_FOUND');
+  saveAgentThread(store, s, 'deepseek', { threadId:'T1', projectId:'' });
+  await denied(() => dispatchToAgentSession(store, 'et.read_range', { sessionId: 's' }, {threadId:'T1', projectId:'shared'}), 'DEEPSEEK_BOUND_SESSION_NOT_FOUND');
+  assert.equal(store.commands.size, 0);
+});
+
 test('binding in another provider or project alone does not authorize', async () => {
   const { store, add } = fixture();
   const s = add('s', '');
   s.binding = { threadId: 'T1', projectId: 'shared' };
   saveAgentThread(store, s, 'codex', { threadId: 'T1' });
-  await denied(() => dispatchToAgentSession(store, 'et.read_range', { sessionId: 's', projectId: 'shared' }, 'T1'), 'DEEPSEEK_BOUND_SESSION_NOT_FOUND');
+  await denied(() => dispatchToAgentSession(store, 'et.read_range', { sessionId: 's', projectId: 'shared' }, {threadId:'T1', projectId:'shared'}), 'DEEPSEEK_BOUND_SESSION_NOT_FOUND');
 });

@@ -13,6 +13,8 @@ process.env.WPS_CONNECTOR_BINDINGS_PATH = join(testRoot, 'bindings.json');
 process.env.WPS_CONNECTOR_AGENT_PROVIDER_STATE_PATH = join(testRoot, 'provider-state.json');
 process.env.CODEX_HOME = join(testRoot, 'codex');
 const { handleConnectorFetch, listenFixedPortHttps, _store } = await import('../routes.js');
+const { bindDocument, unbindDocument } = await import('../bindTools.js');
+const identity = {threadId:'T-1',projectId:'P',projectName:'P',projectPath:'/p'};
 const { handleAddinStatic, ASSETS_ROOT, resolveTarget } = await import('../addinStatic.js');
 
 const ORIGIN = 'http://127.0.0.1:61344';
@@ -229,7 +231,7 @@ await test('握手：authorization: Bearer 与 x-connector-token 等价', async 
 });
 
 // ── 4. 补齐接口 ─────────────────────────────────────────────────────────
-await test('接口：provider-binding 读写落盘、current-thread、context、DELETE 会话', async () => {
+await test('接口：HTTP provider-binding 写入被拒，可信绑定与会话查询正常', async () => {
   reset();
   const token = await handshakeToken();
   const { session } = (await register(token)).data;
@@ -240,19 +242,15 @@ await test('接口：provider-binding 读写落盘、current-thread、context、
   assert.equal(empty.data.binding, null);
 
   const saved = await call('POST', `/api/agent/${id}/provider-binding`, {
-    token,
-    body: { provider: 'deepseek', binding: { threadId: 'T-1', threadTitle: '评估对话' } },
+    token, body: { provider:'deepseek', binding:{threadId:'T-1'} },
   });
-  assert.equal(saved.status, 200);
-  assert.equal(saved.data.binding.threadId, 'T-1');
-  assert.equal(saved.data.binding.agentProvider, 'deepseek');
-
+  assert.equal(saved.status,403);
+  await bindDocument({threadId:'T-1',sessionId:id,identity,threadTitle:'评估对话'});
   const readBack = await call('GET', `/api/agent/${id}/provider-binding?provider=deepseek`, { token });
-  assert.equal(readBack.data.binding.threadTitle, '评估对话');
-
+  assert.equal(readBack.data.binding.threadTitle,'评估对话');
   const rebind = await call('POST', `/api/agent/${id}/rebind`, { token, body: { provider: 'deepseek' } });
-  assert.equal(rebind.status, 200);
-  assert.equal(rebind.data.cleared, true);
+  assert.equal(rebind.status,403);
+  await unbindDocument({threadId:'T-1',sessionId:id,identity});
   assert.equal((await call('GET', `/api/agent/${id}/provider-binding?provider=deepseek`, { token })).data.binding, null);
 
   const thread = await call('GET', `/api/sessions/${id}/binding/current-thread`, { token });
@@ -317,13 +315,13 @@ await test('接口：项目与对话目录返回 200 + 空列表', async () => {
   }
 });
 
-await test('接口：/api/tools/office/{名} 转发到会话，未知名 404 TOOL_NOT_FOUND', async () => {
+await test('接口：已知和未知 Office 工具 HTTP 请求均拒绝', async () => {
   reset();
   const token = await handshakeToken();
   const { session } = (await register(token)).data;
   const id = session.sessionId;
 
-  // 名字在 officeToolSchemas.js 里找得到 → 不是 404；因为没有加载项在轮询，会等到命令超时或会话离线
+  // 无可信对话身份的 HTTP 请求，无论工具是否存在，均在执行前拒绝。
   const known = await call('POST', '/api/tools/office/list_excel_word_data_sources', {
     token,
     body: { sessionId: id, address: 'A1:B2' },
@@ -332,8 +330,10 @@ await test('接口：/api/tools/office/{名} 转发到会话，未知名 404 TOO
   assert.notEqual(known.data?.error?.code, 'TOOL_NOT_FOUND');
 
   const unknown = await call('POST', '/api/tools/office/no_such_office_tool', { token, body: { sessionId: id } });
-  assert.equal(unknown.status, 404);
-  assert.equal(unknown.data.error.code, 'TOOL_NOT_FOUND');
+  assert.equal(unknown.status, 403);
+  assert.equal(unknown.data.error.code, 'TRUSTED_IDENTITY_REQUIRED');
+  assert.equal(known.status, 403);
+  assert.equal(known.data.error.code, 'TRUSTED_IDENTITY_REQUIRED');
 });
 
 // ── 5. 文档清单对齐（面板列表与实际打开的文件一致）─────────────────────
@@ -412,11 +412,7 @@ await test('reconcile：文档另存成新文件后旧会话消失、新会话�
   const token = await handshakeToken();
   // 先按旧路径注册并绑到对话 T-1
   const old = (await register(token, { clientId: 'wps-client-a', documentKey: '/tmp/235.xlsx', documentName: '工作簿(235).xlsx' })).data.session;
-  const bound = await call('POST', `/api/sessions/${old.sessionId}/binding`, {
-    token,
-    body: { binding: { threadId: 'T-1', threadTitle: '评估对话' } },
-  });
-  assert.equal(bound.status, 200);
+  await bindDocument({threadId:'T-1',sessionId:old.sessionId,identity,threadTitle:'评估对话'});
 
   // 另存成新路径：这是另一个文件，绑定不该自动继承（否则会误绑到别的文件上），
   // 但旧会话必须从列表里消失，不能继续显示成"已绑定"。

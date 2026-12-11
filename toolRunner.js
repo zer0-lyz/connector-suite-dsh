@@ -6,7 +6,7 @@ import {
 } from './sessionStore.js';
 import {
   bindingMatches, crossThreadSessionAccessAllowed, findBindingForSession,
-  hasBindingSelector, requestedBinding, savedAgentThread,
+  hasBindingSelector, requestedBinding, savedAgentThread, deepseekBindingStatus,
 } from './bindingStore.js';
 
 /** 状态码映射：和旧 bridge 一致。 */
@@ -225,7 +225,8 @@ const AGENT_ROUTING_KEYS = new Set([
   'documentName', 'documentIdentity', 'binding', 'host', 'agentProvider',
 ]);
 
-export async function dispatchToAgentSession(store, toolName, input = {}, trustedThreadId) {
+export async function dispatchToAgentSession(store, toolName, input = {}, identity) {
+  const trustedThreadId = identity?.threadId;
   if (typeof trustedThreadId !== 'string' || !trustedThreadId.trim()) {
     throw { code: 'AGENT_THREAD_BINDING_REQUIRED', message: '无法确认当前 DeepSeek 对话身份。' };
   }
@@ -238,7 +239,7 @@ export async function dispatchToAgentSession(store, toolName, input = {}, truste
   const candidates = [...store.sessions.values()].filter((session) =>
     session.status === 'online'
     && String(session.host || '').startsWith(expectedHost)
-    && savedAgentThread(store, session, 'deepseek')?.threadId === trustedThreadId);
+    && deepseekBindingStatus(store, session, identity) === 'this-thread');
   const matches = input.sessionId
     ? candidates.filter((session) => session.sessionId === input.sessionId)
     : candidates;

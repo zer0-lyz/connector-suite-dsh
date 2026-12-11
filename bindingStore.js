@@ -166,6 +166,18 @@ export function savedAgentThread(store, session, provider) {
   return saved;
 }
 
+// Legacy or stale records are occupancy, never implicit authorization.
+export function deepseekBindingStatus(store, session, identity) {
+  const key = agentStateKey(session, 'deepseek');
+  if (!key) return 'invalid-document';
+  const raw = store.agentProviderState.threads[key];
+  const legacyKey = `deepseek::${canonicalDocumentKey(documentKeyFor(session))}`;
+  if (!raw) return store.agentProviderState.threads[legacyKey] || findBindingForSession(store, session) ? 'legacy' : 'unbound';
+  const saved = savedAgentThread(store, session, 'deepseek');
+  if (!saved || !saved.projectId || !saved.threadId) return 'legacy';
+  return identity && saved.threadId === identity.threadId && saved.projectId === identity.projectId ? 'this-thread' : 'other-thread';
+}
+
 /** 写入某个文档在某个提供方下的对话绑定。 */
 export function saveAgentThread(store, session, provider, value = {}) {
   const normalized = normalizeAgentProvider(provider);
