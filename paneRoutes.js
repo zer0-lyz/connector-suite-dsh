@@ -5,8 +5,8 @@
 //
 // 面板列出打开着的文档、把文档绑定到当前对话、解除绑定。对话号由面板随请求提交，
 // 项目归属由 DSH 目录核对；安全边界（本机 + 同源）交给 DSH 自己的 requestRejection。
-import { listDocuments, bindDocument, unbindDocument } from './bindTools.js';
-import { resolveThreadIdentity } from './deepseekCatalog.js';
+import { listDocuments, bindDocument, unbindDocument, listAllBindings } from './bindTools.js';
+import { readDeepseekCatalog, resolveThreadIdentity } from './deepseekCatalog.js';
 import { inspectSetup, runSetup } from './setup.js';
 import { loadManifestText, checkWpsRegistrationTarget } from './setupTool.js';
 
@@ -24,6 +24,7 @@ const fail = (status, code, message, details = {}) => json(status, {
 export const PANE_ROUTES = [
   ['pane/status', ['GET']],
   ['pane/documents', ['POST']],
+  ['pane/bindings', ['POST']],
   ['pane/bind', ['POST']],
   ['pane/unbind', ['POST']],
   // 一键配置：检查只读、执行会写本机文件，所以分成两条。
@@ -169,6 +170,15 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
       const resolved = await resolveThreadIdentity(dshContext, threadId, request.signal);
       const result = await listDocuments({ threadId, identity: paneIdentity(resolved), claimedProjectId: resolved.projectId });
       return json(200, { ...result, identity: { ...resolved, source: 'pane-request+catalog', trusted: true } });
+    }
+
+    if (path === '/pane/bindings' && method === 'POST') {
+      const body = await readJson(request);
+      // 概览是只读的：对话号只用来判断"哪些绑定属于当前对话"，不构成任何授权。
+      const viewerThreadId = String(body?.threadId || '').trim();
+      const catalog = await readDeepseekCatalog(dshContext, request.signal);
+      const result = await listAllBindings({ viewerThreadId, catalog });
+      return json(200, result);
     }
 
     if (path === '/pane/bind' && method === 'POST') {

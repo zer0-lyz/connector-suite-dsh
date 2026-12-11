@@ -72,7 +72,46 @@ window.__ModuleLoader__.load({
       stepNote: { flex: 1, minWidth: 0, fontSize: 12, color: 'var(--dsw-alias-label-secondary,#666)', wordBreak: 'break-word' },
       manualList: { margin: '6px 0 0', paddingLeft: 18, fontSize: 12, color: 'var(--dsw-alias-label-secondary,#666)' },
       okBox: { border: '1px solid var(--dsw-alias-state-success-primary,#2e7d32)', borderRadius: 8, padding: 10, marginBottom: 10 },
+      // 绑定总览：按对话分组的样式。当前对话的绑定用浅色底和左侧色条突出。
+      bindGroup: { border: '1px solid var(--dsw-alias-border-l1,#f0f0f0)', borderRadius: 6, padding: '6px 8px', marginTop: 6, background: 'var(--dsw-alias-fill-l1,#fafafa)' },
+      bindGroupHead: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, padding: '2px 0 4px' },
+      badgeSoft: { fontSize: 11, padding: '1px 6px', borderRadius: 4, background: 'var(--dsw-alias-fill-l3,#e8f0fe)', color: 'var(--dsw-alias-state-info-primary,#2f6fed)', flexShrink: 0 },
     };
+
+    /**
+     * 把绑定记录按对话分组，供「绑定总览」显示。
+     * 当前对话排第一组；旧绑定（没有对话号）归到「待核实」一组排在最后。
+     * 分组名用「项目 / 对话标题」，目录里找不到的对话只显示对话号。
+     */
+    function groupBindings(bindings) {
+      const groups = new Map();
+      for (const b of bindings) {
+        const key = b.legacy ? '__legacy__' : String(b.threadId || '__unknown__');
+        let g = groups.get(key);
+        if (!g) {
+          g = { key, items: [], isCurrent: false, label: '' };
+          groups.set(key, g);
+        }
+        g.items.push(b);
+        if (b.isCurrentThread) g.isCurrent = true;
+      }
+      for (const [key, g] of groups) {
+        if (key === '__legacy__') g.label = '旧绑定（待核实）';
+        else if (key === '__unknown__') g.label = '未知对话';
+        else {
+          const first = g.items[0];
+          const project = first.projectName ? first.projectName + ' / ' : '';
+          g.label = project + (first.threadTitle || first.threadId);
+        }
+      }
+      return [...groups.values()].sort((a, b) => {
+        if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+        // 「旧绑定」「未知对话」始终排在正常对话之后。
+        const tail = (k) => (k === '__legacy__' || k === '__unknown__') ? 1 : 0;
+        if (tail(a.key) !== tail(b.key)) return tail(a.key) - tail(b.key);
+        return String(a.items[0]?.boundAt || '').localeCompare(String(b.items[0]?.boundAt || ''));
+      });
+    }
 
     const HOST_LABEL = { et: 'WPS 表格', wpp: 'WPS 文字', excel: 'Excel', word: 'Word' };
     function hostLabel(host) {
@@ -200,6 +239,7 @@ window.__ModuleLoader__.load({
       const [threadId, setThreadId] = useState(null);
       const [status, setStatus] = useState(null);
       const [documents, setDocuments] = useState([]);
+      const [bindings, setBindings] = useState([]);
       const [identity, setIdentity] = useState(null);
       const currentThread = useRef(null);
       currentThread.current = threadId;
@@ -246,13 +286,17 @@ window.__ModuleLoader__.load({
           setStatus(st);
           if (id) {
             const list = await callPane('/pane/documents', { threadId: id });
+            // 总览和当前对话的文档列表一起取：切换对话时两边要同时换过来。
+            const overview = await callPane('/pane/bindings', { threadId: id }).catch(() => null);
             if (currentThread.current === id) {
               setDocuments(Array.isArray(list.documents) ? list.documents : []);
               setIdentity(list.identity || null);
+              setBindings(Array.isArray(overview?.bindings) ? overview.bindings : []);
             }
           } else {
             setDocuments([]);
             setIdentity(null);
+            setBindings([]);
           }
           // 配置检查和上面两项互不依赖，单独失败不该让文档列表也显示不出来。
           try {
@@ -265,6 +309,7 @@ window.__ModuleLoader__.load({
           if (currentThread.current === id) {
             setDocuments([]);
             setIdentity(null);
+            setBindings([]);
             setError(String(err && err.message || err));
           }
           diag({ refreshError: String(err && err.message || err).slice(0, 400) });
@@ -414,7 +459,21 @@ window.__ModuleLoader__.load({
           h('button', { style: S.btn, onClick: () => unbind(), disabled: busy }, '全部解绑')),
 
         h('div', { style: S.hint },
-          '绑定后，在这个对话里直接说「读一下 A1 到 B10」就能操作文档。被其他对话占用的文档，请先在原对话解绑。')));
+          '绑定后，在这个对话里直接说「读一下 A1 到 B10」就能操作文档。被其他对话占用的文档，请先在原对话解绑。')),
+
+        // 绑定总览：每个对话名下绑定了哪些文档。上面的列表只有此刻打开着的文档，
+        // 这里是全部绑定记录（含已关闭的文档），按对话分组，当前对话排在最前。
+        threadId && h('div', { style: S.card },
+          h('div', { style: S.label }, '绑定总览'),
+          bindings.length === 0 && h('div', { style: S.hint }, '还没有任何对话绑定文档。'),
+          groupBindings(bindings).map((g) => h('div', { key: g.key, style: S.bindGroup },
+            h('div', { style: S.bindGroupHead },
+              h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: g.label }, g.label),
+              g.isCurrent && h('span', { style: S.tag }, '当前对话')),
+            g.items.map((b) => h('div', { key: b.key || (b.host + ':' + b.documentKey), style: S.row },
+              h('span', { style: S.tag }, b.hostLabel || hostLabel(b.host)),
+              h('span', { style: S.docName, title: b.documentKey || '' }, b.documentName || b.documentKey || '（未知文档）'),
+              h('span', { style: b.online ? S.badgeSoft : S.tag }, b.online ? '已打开' : '未打开')))))));
     }
 
     // apply() 把取当前对话身份的能力塞进来，面板组件自己拿不到 ctx。

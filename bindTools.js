@@ -110,6 +110,61 @@ export async function listDocuments({ threadId, identity, claimedProjectId }) {
   return { ok: true, threadId, documents, count: documents.length };
 }
 
+/**
+ * 绑定总览：把每个对话名下绑定过的文档列出来，用来看清"谁绑了什么"。
+ *
+ * 这里读的是绑定记录本身（不要求文档此刻在线），所以文档关掉后仍会列出来，
+ * 只是标成"未打开"。绑定记录只有项目编号和对话号，没有文件名，文件名从在线会话补；
+ * 补不到的（文档已关闭）只给文档标识。
+ *
+ * 对话号交给 DSH 目录换成对话标题；目录里查不到的对话（已删除、已归档）只显示对话号。
+ */
+export async function listAllBindings({ viewerThreadId, catalog }) {
+  await ensureLoaded();
+  const online = onlineSessions();
+  const threads = new Map((catalog?.threads || []).map((t) => [String(t.threadId), t]));
+  const entries = [];
+  for (const [key, saved] of Object.entries(store.agentProviderState.threads || {})) {
+    if (!saved || typeof saved !== 'object') continue;
+    // 只看 DSH 对话这一种绑定；v2 记录的键是 deepseek:v2::["host","documentKey"]
+    if (!key.startsWith('deepseek:v2::')) continue;
+    let documentKey = saved.documentKey || '';
+    try {
+      const parsed = JSON.parse(key.slice('deepseek:v2::'.length));
+      if (Array.isArray(parsed) && parsed[1]) documentKey = String(parsed[1]);
+    } catch (_) {}
+    const host = String(saved.host || '').toLowerCase();
+    const projectId = saved.projectId ? String(saved.projectId) : '';
+    const threadId = saved.threadId ? String(saved.threadId) : '';
+    // 没有项目编号的记录是新规则之前的旧绑定，归属无法确认，单独归到"待核实"。
+    const legacy = !projectId || !threadId;
+    const session = online.find((s) => trustedDocumentIdentity(s)?.documentKey === documentKey);
+    const thread = threads.get(threadId);
+    entries.push({
+      host,
+      hostLabel: hostLabel(saved.host),
+      documentName: session?.documentName || '',
+      documentKey,
+      online: Boolean(session),
+      sessionId: session?.sessionId || '',
+      projectId,
+      projectName: thread?.projectName || (catalog?.projects || []).find((p) => String(p.projectId) === projectId)?.projectName || '',
+      threadId,
+      threadTitle: thread?.threadTitle || '',
+      boundAt: saved.updatedAt || saved.createdAt || '',
+      // 旧记录即使对话号和当前对话相同，归属也无法确认，不能算作当前对话的绑定。
+      isCurrentThread: Boolean(viewerThreadId) && !legacy && threadId === String(viewerThreadId),
+      legacy,
+    });
+  }
+  entries.sort((a, b) => {
+    // 当前对话的绑定排最前，其余按绑定时间倒序。
+    if (a.isCurrentThread !== b.isCurrentThread) return a.isCurrentThread ? -1 : 1;
+    return String(b.boundAt).localeCompare(String(a.boundAt));
+  });
+  return { ok: true, bindings: entries, count: entries.length, viewerThreadId: viewerThreadId || '' };
+}
+
 // Serialize mutations across awaits so two conversations cannot both pass occupancy checks.
 let bindingMutation = Promise.resolve();
 function serializeBindingMutation(operation) {
