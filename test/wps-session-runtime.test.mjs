@@ -8,7 +8,7 @@ function runtime(host, docs) {
   const calls = [];
   const collection = { get Count() { if (docs.failCount) throw Error('count failed'); return docs.items.length; }, Item(i) { if (docs.failItem === i) throw Error('item failed'); return docs.items[i - 1]; } };
   const app = host === 'et' ? { Workbooks: collection, get ActiveWorkbook() { return docs.items[0] || null; } } : { Documents: collection, get ActiveDocument() { return docs.items[0] || null; } };
-  const context = vm.createContext({ location: { origin: 'http://mock' }, console: { error() {} }, setTimeout, clearTimeout, crypto: { randomUUID: (() => { let n = 0; return () => `uuid-${++n}`; })() } });
+  const context = vm.createContext({ location: { origin: 'http://localhost:40260' }, console: { error() {} }, setTimeout, clearTimeout, crypto: { randomUUID: (() => { let n = 0; return () => `uuid-${++n}`; })() } });
   vm.runInContext(source, context);
   context.window = {};
   context.Application = app;
@@ -75,6 +75,32 @@ for (const host of ['et', 'wpp']) {
     assert.deepEqual(r.calls.filter(c => c.path.endsWith('/heartbeat')).map(c => c.path).sort(), expected);
   });
 }
+test('bridge uses only the local page origin and rejects overrides and remote pages', () => {
+  const context = vm.createContext({ location: { origin: 'http://localhost:40260' }, window: { __wpsConnectorBridgeUrl: 'https://evil.test' }, localStorage: { getItem() { return 'https://evil.test'; } }, console, crypto: { randomUUID: () => 'id' } });
+  vm.runInContext(source, context);
+  assert.equal(vm.runInContext('resolveWpsConnectorBridgeUrl()', context), 'http://localhost:40260');
+  for (const origin of ['https://evil.test', 'http://localhost.evil.test', 'null', 'file://', 'http://127.0.0.2:40260']) {
+    context.location.origin = origin;
+    assert.throws(() => vm.runInContext('resolveWpsConnectorBridgeUrl()', context), /requires a localhost page origin/);
+  }
+});
+
+test('bridge identity is checked before handshake and every token-bearing request', async () => {
+  const calls = [];
+  let name = 'legacy-wps';
+  const context = vm.createContext({location:{origin:'http://localhost:3891'}, console, crypto:{randomUUID:()=> 'id'}, setTimeout, clearTimeout,
+    fetch: async (url, options) => { calls.push({url,options}); return {ok:true,status:200,json:async () => url.endsWith('/api/health') ? {name} : url.endsWith('/api/handshake') ? {token:'secret'} : {ok:true}}; }});
+  vm.runInContext(source, context);
+  await assert.rejects(vm.runInContext("wpsConnectorRequest('/api/sessions/register')", context), /identity mismatch/);
+  assert.deepEqual(calls.map(c => new URL(c.url).pathname), ['/api/health']);
+  calls.length = 0; name = 'connector-suite-dsh';
+  await vm.runInContext("wpsConnectorRequest('/api/sessions/register')", context);
+  assert.deepEqual(calls.map(c => new URL(c.url).pathname), ['/api/health','/api/handshake','/api/health','/api/sessions/register']);
+  calls.length = 0; name = 'legacy-wps';
+  await assert.rejects(vm.runInContext("wpsConnectorRequest('/api/sessions/register')", context), /identity mismatch/);
+  assert.deepEqual(calls.map(c => new URL(c.url).pathname), ['/api/health']);
+});
+
 test('ET polls only documents enumerated by its own runtime', async () => {
   const r = runtime('et', { items: [{ Name: 'one' }, { Name: 'two' }] });
   await r.exec('wpsConnectorRegister({background:true})'); await r.exec('wpsConnectorReconcile()');

@@ -334,7 +334,7 @@ const setupCall = (path, { method = 'POST', body = {}, setup } = {}) => handlePa
     headers: { 'content-type': 'application/json' },
     body: method === 'GET' ? undefined : JSON.stringify(body),
   }),
-  { state: {}, setup },
+  { state: readyState(), setup },
 );
 
 const fakeStatus = (over = {}) => ({
@@ -445,7 +445,7 @@ await test('执行接口：把配置地址原样传给后端', async () => {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
     }),
     {
-      state: {},
+      state: { fixedPort: 3888 },
       config: { officeBaseUrl: 'https://localhost:49999', wpsAddinUrl: 'http://127.0.0.1:3888' },
       setup: {
         loadManifestText: async () => '<Id>ABC</Id>',
@@ -460,7 +460,7 @@ await test('执行接口：把配置地址原样传给后端', async () => {
 });
 
 await test('执行接口：写状态里的 lastSetupAt / lastSetupOk', async () => {
-  const state = {};
+  const state = { fixedPort: 40260 };
   await handlePaneFetch(
     new Request('http://127.0.0.1/api/connector/pane/setup/run', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
@@ -566,7 +566,7 @@ await test('WPS 执行在桥接端口未就绪或报错时拒绝且不调用后�
 
 await test('WPS 端口就绪时允许实际执行', async () => {
   const calls = [];
-  const state = { fixedPort: 40260 };
+  const state = { fixedPort: 3888 };
   const res = await handlePaneFetch(new Request('http://127.0.0.1/api/connector/pane/wps-setup/run', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
   }), { state, config: { wpsAddinUrl: 'http://127.0.0.1:3888' }, setup: wpsOnlySetup({ calls, dryRun: false }) });

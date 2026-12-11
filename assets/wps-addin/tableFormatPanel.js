@@ -1,21 +1,12 @@
 (function installTableFormatPanel(root) {
   const STYLE_ID = "connector-table-format-panel-style";
 
-  // 面板在 WPS 侧（http）和 Office 侧（https）都会被加载，用当前页面的 origin 调接口才不会混内容，
-  // 也不必在代码里写死端口号。options.bridgeUrl 与 localStorage 覆盖值优先，排查问题时可临时改指向。
-  const PANEL_FALLBACK_ORIGIN = "http://127.0.0.1:40260";
-  function resolveBridgeUrl(explicit) {
-    let manual = String(explicit || "").trim();
-    if (!manual) {
-      // 沙箱 iframe 里读 localStorage 可能抛异常，读不到就当没有覆盖值。
-      try { manual = String(root.localStorage?.getItem("connectorSuiteBridgeUrl") || "").trim(); }
-      catch { manual = ""; }
-    }
-    if (manual) return manual.replace(/\/$/, "");
-    // file:// 之类的环境下 origin 是字符串 "null"，拿不到可用地址，只能退回兜底值。
+  function resolveBridgeUrl() {
     const origin = String(root.location?.origin || "");
-    const usable = /^https?:\/\//.test(origin) ? origin : PANEL_FALLBACK_ORIGIN;
-    return usable.replace(/\/$/, "");
+    if (!/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(origin)) {
+      throw new Error("WPS Connector requires a localhost page origin");
+    }
+    return origin;
   }
   const panelMarkup = `
     <section class="table-format-card" aria-label="表格格式模板">
@@ -177,7 +168,12 @@
       const toolName = `${state.host === "word" ? "word" : "wpp"}.${action}`;
       if (typeof options.callTool === "function") return options.callTool(toolName, input);
       const [namespace, name] = toolName.split(".");
-      const bridge = resolveBridgeUrl(options.bridgeUrl);
+      const bridge = resolveBridgeUrl();
+      const healthResponse = await root.fetch(`${bridge}/api/health`, { cache: "no-store" });
+      const health = await healthResponse.json();
+      if (!healthResponse.ok || health?.name !== "connector-suite-dsh") {
+        throw new Error("WPS Connector bridge identity mismatch");
+      }
       const response = await root.fetch(`${bridge}/api/tools/${namespace}/${name}`, {
         method: "POST",
         headers: { "content-type": "application/json" },

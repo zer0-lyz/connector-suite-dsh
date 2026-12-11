@@ -7,7 +7,7 @@
 // 读写和绑定都走插件自己的会话库，所以面板和对话看到的必然是同一份绑定。
 import { listDocuments, bindDocument, unbindDocument } from './bindTools.js';
 import { inspectSetup, runSetup } from './setup.js';
-import { loadManifestText } from './setupTool.js';
+import { loadManifestText, checkWpsRegistrationTarget } from './setupTool.js';
 
 const json = (status, body) => new Response(JSON.stringify(body), {
   status,
@@ -191,10 +191,10 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
     }
     if (path === '/pane/wps-setup/run' && method === 'POST') {
       const body = await readJson(request);
-      if (body?.dryRun !== true && (!state.fixedPort || state.fixedPortError)) {
-        return fail(409, 'WPS_BRIDGE_NOT_READY', '本插件 WPS 端口未就绪或被占用，拒绝注册以免误连其他后台。');
-      }
+      const target = checkWpsRegistrationTarget(state, config.wpsAddinUrl);
+      if (body?.dryRun !== true && !target.ok) return fail(409, target.code, target.message);
       const result = await run({ scope: 'wps', wpsAddinUrl: config.wpsAddinUrl, dryRun: body?.dryRun === true });
+      if (!target.ok) result.wpsTargetWarning = target;
       state.lastSetupAt = new Date().toISOString();
       state.lastSetupOk = result.ok;
       const status = await inspect({ scope: 'wps', wpsAddinUrl: config.wpsAddinUrl });
@@ -210,6 +210,8 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
     // 执行一键配置。dryRun 只预览不写，面板先跑一次预览给用户看再确认。
     if (path === '/pane/setup/run' && method === 'POST') {
       const body = await readJson(request);
+      const target = checkWpsRegistrationTarget(state, config.wpsAddinUrl);
+      if (body?.dryRun !== true && !target.ok) return fail(409, target.code, target.message);
       const manifestText = await loadManifest();
       if (!manifestText) {
         return fail(500, 'MANIFEST_MISSING', '插件目录里找不到 assets/office/manifest.xml，无法写入 Office 加载项清单');
@@ -220,6 +222,7 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
         manifestText,
         dryRun: body?.dryRun === true,
       });
+      if (!target.ok) result.wpsTargetWarning = target;
       state.lastSetupAt = new Date().toISOString();
       state.lastSetupOk = result.ok;
       // manual 里是需要用户自己做的动作（点信任、退出重开 WPS、证书要管理员权限），

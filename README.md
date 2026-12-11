@@ -9,7 +9,8 @@
 ## WPS 独立版：重要说明
 
 - DSH 插件内置独立的 WPS 加载项；在 DSH 插件市场安装或通过插件界面添加本地 bundle 后，完全重启 DSH，再在连接器面板使用「一键配置」或调用 `connector_suite_wps_setup`。首次在 WPS 打开 **Connector Suite DSH** 时可能需要手动信任并重启 WPS；保持 DSH 运行。
-- WPS 专用配置仅注册新的独立 WPS 加载项，不修改 Office 或证书，不移除、重写原版 WPS 加载项。WPS 注册目录仍为系统既有位置。新旧加载项可并存，分别连接各自后台。
+- WPS 专用配置仅注册新的独立 WPS 加载项，不修改 Office 或证书，不移除、重写原版 WPS 加载项。WPS 注册目录仍为系统既有位置。新旧加载项能否并存需确认原版入口仍指向其原后台；若旧条目曾被其他操作改址，本配置不会自动恢复它。
+- 新 WPS 功能区仅提供 DSH 连接状态；文档绑定在 DSH 连接器面板完成。加载项检查服务身份后才使用桥接协议，不接受本地存储的桥接地址覆盖。
 - 新插件绑定状态默认保存在 `~/.local/share/connector-suite-dsh/runtime/`，不会自动读取或改写旧版绑定；使用新插件需要重新绑定。只对用户明确授权且绑定本对话的文档进行操作。
 - 在对话中使用 `connector_suite_et_*` / `connector_suite_wpp_*`，避免同名无前缀工具被旧插件占用。先调用 `connector_suite_list_documents`，对用户指定文档调用 `connector_suite_bind_document`，操作前读取、写后回读。
 - 市场上架与干净机器首次配置、WPS Ribbon、窗口关闭/另存、独立文档实写和 Office 兼容均需实机验证；打包不等于已经上架或验收。

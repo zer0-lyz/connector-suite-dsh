@@ -1,24 +1,11 @@
-// WPS 加载项页面由插件自己提供，接口地址直接取当前页面的 origin：
-// http 页面调 http、https 页面调 https，既不会混内容，也不必在代码里记端口号。
-// 排查问题时仍可用 localStorage 或 window 上的覆盖值临时改指向。
-const WPS_CONNECTOR_FALLBACK_BRIDGE = "http://127.0.0.1:40260";
+// Only the registered local page may supply the bridge origin. Never trust
+// storage or window overrides, and fail closed for file/remote pages.
 function resolveWpsConnectorBridgeUrl() {
-  let manual = "";
-  try {
-    manual = String(
-      localStorage.getItem("wpsConnectorBridgeUrl")
-      || window.__wpsConnectorBridgeUrl
-      || ""
-    ).trim();
-  } catch {
-    // 某些 WPS 宿主环境下读 localStorage 会抛异常，读不到就当没有覆盖值。
-    manual = "";
-  }
-  if (manual) return manual.replace(/\/$/, "");
-  // file:// 之类的环境里 location.origin 是字符串 "null"，拿不到可用地址，只能退回兜底值。
   const origin = String(location.origin || "");
-  const usable = /^https?:\/\//.test(origin) ? origin : WPS_CONNECTOR_FALLBACK_BRIDGE;
-  return usable.replace(/\/$/, "");
+  if (!/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(origin)) {
+    throw new Error("WPS Connector requires a localhost page origin");
+  }
+  return origin;
 }
 const WPS_CONNECTOR_CLIENT_VERSION = "0.2.4";
 const WPS_CONNECTOR_CLIENT_BUILD = "2026.12.10-dsh.1";
@@ -858,20 +845,30 @@ function wpsConnectorActiveContext(app, host) {
 }
 // 插件版后台对 /api/* 强制校验访问标识（handshake 换 token）。
 // 握手本身不带 token，其余请求都要带；拿到过就复用，401 时重握一次再重试。
+async function wpsConnectorVerifyBridge() {
+  const response = await fetch(`${wpsConnectorBridgeUrl}/api/health`, { cache: "no-store" });
+  const health = await response.json();
+  if (!response.ok || health?.name !== "connector-suite-dsh") {
+    throw new Error("WPS Connector bridge identity mismatch");
+  }
+}
 let wpsConnectorToken = "";
 let wpsConnectorHandshakePromise = null;
 async function wpsConnectorHandshake() {
   if (wpsConnectorHandshakePromise) return wpsConnectorHandshakePromise;
   wpsConnectorHandshakePromise = (async () => {
     try {
+      await wpsConnectorVerifyBridge();
       const response = await fetch(`${wpsConnectorBridgeUrl}/api/handshake`, {
         headers: { "content-type": "application/json" },
       });
       const json = await response.json();
-      if (json && json.token) wpsConnectorToken = String(json.token);
+      if (!response.ok || !json?.token) throw new Error("WPS Connector handshake failed");
+      wpsConnectorToken = String(json.token);
       return wpsConnectorToken;
-    } catch {
-      return wpsConnectorToken;
+    } catch (error) {
+      wpsConnectorToken = "";
+      throw error;
     } finally {
       wpsConnectorHandshakePromise = null;
     }
@@ -883,6 +880,7 @@ async function wpsConnectorRequest(path, options = {}) {
   const timeout = setTimeout(() => controller?.abort(), WPS_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS);
   let response;
   const send = async (token) => {
+    await wpsConnectorVerifyBridge();
     const headers = { "content-type": "application/json", ...(options.headers || {}) };
     if (token) headers["x-connector-token"] = token;
     return fetch(`${wpsConnectorBridgeUrl}${path}`, {
@@ -5530,7 +5528,7 @@ function wpsConnectorControlId(control) {
 }
 function OnAction(control) {
   const id = wpsConnectorControlId(control);
-  const view = id === "btnShowConnectorPane" || id === "wpsConnectorPaneButton"
+  const view = id === "btnShowDshConnectorPane" || id === "btnShowConnectorPane" || id === "wpsConnectorPaneButton"
     ? "connector"
     : id === "btnShowAgentChat"
       ? "agent"
@@ -5554,7 +5552,7 @@ function GetImage(control) {
   const id = wpsConnectorControlId(control);
   if (id === "btnShowAgentChat") return "images/agent.svg";
   if (id === "btnShowTableSync") return "images/connector.svg";
-  if (id === "btnShowConnectorPane" || id === "wpsConnectorPaneButton") return "images/connector.svg";
+  if (id === "btnShowDshConnectorPane" || id === "btnShowConnectorPane" || id === "wpsConnectorPaneButton") return "images/connector.svg";
   return "images/connector.svg";
 }
 async function wpsConnectorExecute(command) {

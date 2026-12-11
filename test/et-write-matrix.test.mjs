@@ -50,7 +50,7 @@ function runtime() {
     },
   };
   const app = { Worksheets: { Count: 1, Item: () => sheet }, ActiveSheet: sheet, ActiveWorkbook: { Worksheets: { Count: 1, Item: () => sheet } } };
-  const context = vm.createContext({ location: { origin: 'http://mock' }, console: { error() {} }, setTimeout, clearTimeout, crypto: { randomUUID: () => 'uuid' } });
+  const context = vm.createContext({ location: { origin: 'http://127.0.0.1:40260' }, console: { error() {} }, setTimeout, clearTimeout, crypto: { randomUUID: () => 'uuid' } });
   vm.runInContext(source, context);
   context.Application = app;
   const run = (code) => JSON.parse(vm.runInContext(`(() => { try { return JSON.stringify(${code}); } catch (error) { return JSON.stringify({ __error: true, code: error.code, message: error.message, details: error.details }); } })()`, context));
