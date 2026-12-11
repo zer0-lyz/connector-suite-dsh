@@ -97,6 +97,8 @@ function wpsConnectorApp() {
 function wpsConnectorCall(value, ...args) { return typeof value === "function" ? value(...args) : value; }
 function wpsConnectorMember(object, name, ...args) {
   if (!object) return "";
+  // Do not turn a failed COM/property read into an empty name. Enumeration callers
+  // rely on exceptions to fail closed and preserve the last known live-session set.
   const value = object[name];
   return typeof value === "function" ? value.apply(object, args) : value;
 }
@@ -5727,8 +5729,27 @@ function wpsConnectorSchedulePoll(delay) {
   }, Math.max(250, Number(delay) || wpsConnectorCurrentPollDelay()));
 }
 async function wpsConnectorHeartbeat() {
-  if (wpsConnectorEnumerationFailed || !wpsConnectorSessionId) return;
-  const currentHost = wpsConnectorSessionInfo?.host || (wpsConnectorSessionId.match(/^wps-([^-]+)/)?.[1] || "");
+  if (wpsConnectorEnumerationFailed) return;
+  const openSessionIds = Array.from(wpsConnectorOpenSessionIds || []);
+  if (!openSessionIds.length) return;
+  const activeSessionId = wpsConnectorSessionId || "";
+  const currentHost = wpsConnectorSessionInfo?.host || (activeSessionId.match(/^wps-([^-]+)/)?.[1] || "");
+  // Reconcile establishes the authoritative open-document set. Keep every open
+  // background document alive too; command polling itself is not a heartbeat.
+  // This transport-only fan-out avoids COM calls (especially important for Writer).
+  for (const sessionId of openSessionIds) {
+    if (sessionId === activeSessionId) continue;
+    try {
+      await wpsConnectorRequest(`/api/sessions/${sessionId}/heartbeat`, {
+        method: "POST",
+        body: JSON.stringify({ clientVersion: WPS_CONNECTOR_CLIENT_VERSION, clientBuild: WPS_CONNECTOR_CLIENT_BUILD }),
+      });
+    } catch (error) {
+      if (error?.code !== "SESSION_NOT_FOUND") throw error;
+      // A later successful reconcile will re-register currently open documents.
+    }
+  }
+  if (!activeSessionId || !openSessionIds.includes(activeSessionId)) return;
   // WPS Writer typing is very sensitive to background Automation calls. Once the
   // Writer session is registered, keep heartbeat transport-only: do not re-read
   // document identity, selection, active context, or Tables unless the user clicks

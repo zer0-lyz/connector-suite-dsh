@@ -10,6 +10,7 @@ function runtime(host, docs) {
   const app = host === 'et' ? { Workbooks: collection, get ActiveWorkbook() { return docs.items[0] || null; } } : { Documents: collection, get ActiveDocument() { return docs.items[0] || null; } };
   const context = vm.createContext({ location: { origin: 'http://mock' }, console: { error() {} }, setTimeout, clearTimeout, crypto: { randomUUID: (() => { let n = 0; return () => `uuid-${++n}`; })() } });
   vm.runInContext(source, context);
+  context.window = {};
   context.Application = app;
   context.mockRequest = async (path, options = {}) => {
     const body = options.body ? JSON.parse(options.body) : null;
@@ -55,6 +56,23 @@ for (const host of ['et', 'wpp']) {
     assert.equal(r.calls.length, n);
     docs.failItem = 0; docs.failCount = true;
     await r.exec('wpsConnectorReconcile()'); assert.equal(r.calls.length, n);
+  });
+}
+for (const host of ['et', 'wpp']) {
+  test(`${host}: failed document identity reads fail closed`, async () => {
+    const broken = { get Name() { throw Error('identity failed'); } };
+    const r = runtime(host, { items: [broken] });
+    await r.exec('wpsConnectorReconcile()');
+    assert.equal(r.calls.length, 0);
+  });
+  test(`${host}: heartbeat covers all enumerated background documents`, async () => {
+    const r = runtime(host, { items: [{ Name: 'one' }, { Name: 'two' }] });
+    await r.exec('wpsConnectorRegister({background:true})');
+    await r.exec('wpsConnectorReconcile()');
+    const expected = r.calls.find(c => c.path.endsWith('/reconcile')).body.documents.map(d => `/api/sessions/${d.sessionId}/heartbeat`).sort();
+    r.calls.length = 0;
+    await r.exec('wpsConnectorHeartbeat()');
+    assert.deepEqual(r.calls.filter(c => c.path.endsWith('/heartbeat')).map(c => c.path).sort(), expected);
   });
 }
 test('ET polls only documents enumerated by its own runtime', async () => {

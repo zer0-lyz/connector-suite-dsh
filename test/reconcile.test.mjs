@@ -1,6 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createStore, reconcileSessions, registerSession } from '../sessionStore.js';
+import { createStore, reconcileSessions, registerSession, takeNextCommand } from '../sessionStore.js';
+
+test('empty command polling cannot revive a stale session', () => {
+  const store = createStore();
+  const session = registerSession(store, { sessionId: 'stale', host: 'et', documentKey: 'stale' });
+  session.status = 'offline';
+  session.lastSeenAt = '2020-01-01T00:00:00.000Z';
+  assert.equal(takeNextCommand(store, session).command, null);
+  assert.equal(session.status, 'offline');
+  assert.equal(session.lastSeenAt, '2020-01-01T00:00:00.000Z');
+  assert.equal(session.commandPollSeen, true);
+});
 
 function add(store, sessionId, host, clientId, documentKey = sessionId) {
   return registerSession(store, { sessionId, host, clientId, documentKey });

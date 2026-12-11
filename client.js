@@ -262,6 +262,23 @@ window.__ModuleLoader__.load({
       }, [threadId]);
 
       useEffect(() => { refresh(threadId); }, [threadId, refresh]);
+      // Session inventory changes when documents are closed or saved under a new
+      // name. Refresh the panel periodically, but never stack slow pane requests.
+      useEffect(() => {
+        let active = true;
+        let inFlight = false;
+        const timer = setInterval(async () => {
+          if (!active || inFlight || !threadId) return;
+          inFlight = true;
+          try {
+            const list = await callPane('/pane/documents', { threadId });
+            if (active) setDocuments(Array.isArray(list.documents) ? list.documents : []);
+          } catch (err) {
+            if (active) diag({ documentsRefreshError: String(err && err.message || err).slice(0, 400) });
+          } finally { inFlight = false; }
+        }, 8000);
+        return () => { active = false; clearInterval(timer); };
+      }, [threadId, refresh]);
 
       const bind = async (sessionId) => {
         if (!threadId) { toast2('当前没有打开的对话，无法绑定', 'danger'); return; }

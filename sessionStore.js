@@ -446,10 +446,10 @@ function findBindingByDocumentKey(store, session) {
 
 /** 加载项来取下一条命令。 */
 export function takeNextCommand(store, session) {
-  session.status = 'online';
+  // Command polling is transport activity, not proof that the document is still open.
+  // Only registerSession / heartbeatSession may refresh online status and lastSeenAt.
   session.commandPollSeen = true;
   session.lastCommandPollAt = nowIso();
-  session.lastSeenAt = nowIso();
   if (sessionInFlightCommand(store, session, { ignoreGrace: true })) {
     return { command: null, busy: true };
   }
