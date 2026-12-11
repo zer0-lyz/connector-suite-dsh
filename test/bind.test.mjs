@@ -135,6 +135,35 @@ await test('旧绑定诊断只读且不暴露其他对话信息', async () => {
   assert.equal(untrusted.documents[0].bindingDiagnostic, undefined);
 });
 
+await test('面板明确选择接管时，旧绑定可以用当前对话重新绑定', async () => {
+  const session = addSession('S2', 'et', '工作簿(238).xlsx');
+  const key = bindingStore.agentStateKey(session, 'deepseek');
+  store.agentProviderState.threads[key] = { sessionId: 'S2', host: 'et', documentKey: '/tmp/S2', threadId: 'secret-thread', threadTitle: 'secret-title' };
+  const legacyKey = `deepseek::${sessionStore.canonicalDocumentKey(sessionStore.documentKeyFor(session))}`;
+  store.agentProviderState.threads[legacyKey] = { threadId: 'secret-thread' };
+  // 不点接管仍然拒绝。
+  await assert.rejects(() => bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S2' }), e => e.code === 'DOCUMENT_BINDING_OCCUPIED');
+  const result = await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S2', takeOver: true });
+  assert.equal(result.ok, true);
+  const saved = bindingStore.savedAgentThread(store, session, 'deepseek');
+  assert.equal(saved.threadId, T1);
+  assert.equal(saved.projectId, 'P');
+  assert.equal(bindingStore.deepseekBindingStatus(store, session, identity(T1)), 'this-thread');
+  // 旧键一并清掉，不留隐患。
+  assert.equal(store.agentProviderState.threads[legacyKey], undefined);
+  assert.doesNotMatch(JSON.stringify(saved), /secret-thread|secret-title/);
+});
+
+await test('解绑时一并清掉旧规则留下的记录', async () => {
+  const session = addSession('S3', 'et', '旧表.xlsx');
+  const legacyKey = `deepseek::${sessionStore.canonicalDocumentKey(sessionStore.documentKeyFor(session))}`;
+  store.agentProviderState.threads[legacyKey] = { threadId: 'secret-thread' };
+  assert.equal(bindingStore.deepseekBindingStatus(store, session, identity(T1)), 'legacy');
+  await bind.unbindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S3', releaseOccupied: true });
+  assert.equal(store.agentProviderState.threads[legacyKey], undefined);
+  assert.equal(bindingStore.deepseekBindingStatus(store, session, identity(T1)), 'unbound');
+});
+
 await test('旧项目绑定也诊断，正常状态不出现旧绑定提示', async () => {
   const session = addSession('S1', 'et', '预算表.xlsx');
   store.bindings.bindings.push({ documentKey: session.documentKey, threadId: 'hidden-owner' });

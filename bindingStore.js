@@ -197,6 +197,15 @@ export function deleteAgentThread(store, session, provider) {
   delete store.agentProviderState.threads[agentStateKey(session, provider)];
 }
 
+// 旧规则下的 DSH 记录按文档路径存，键是 deepseek::<文档键>。它没有项目编号，认不出属于哪个对话；
+// 用当前对话重新绑定或解绑时一起清掉，否则面板会一直显示「旧绑定」。
+export function clearLegacyDeepseekRecord(store, session) {
+  const key = `deepseek::${canonicalDocumentKey(documentKeyFor(session))}`;
+  const had = Boolean(store.agentProviderState.threads[key]);
+  delete store.agentProviderState.threads[key];
+  return had;
+}
+
 // ── 持久化 ──────────────────────────────────────────────────────────────
 export async function loadBindings(store) {
   try {

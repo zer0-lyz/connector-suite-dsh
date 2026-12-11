@@ -644,16 +644,29 @@ await test('没点「改绑」时，面板不能接管其他对话的绑定', as
   assert.equal((await res.json()).error.code, 'DOCUMENT_BINDING_OCCUPIED');
 });
 
-await test('旧绑定即使点了改绑也不能接管', async () => {
-  addSession('S1', 'et', '旧表.xlsx');
+await test('旧绑定：不点「重新绑定」不能接管，点了才能用当前对话重新绑定', async () => {
+  addSession('S1', 'et', '工作簿(238).xlsx');
   const session = store.sessions.get('S1');
-  const { agentStateKey } = await import('../bindingStore.js');
+  const { agentStateKey, deepseekBindingStatus, savedAgentThread } = await import('../bindingStore.js');
   store.agentProviderState.threads[agentStateKey(session, 'deepseek')] = {
     threadId: T1, host: session.host, sessionId: 'S1', documentKey: session.documentKey, updatedAt: '2026-12-11T03:06:30.000Z',
   };
+  // 列表里它是旧绑定，原来的对话号不外露。
+  const list = await (await call('/api/connector/pane/documents', { body: { threadId: T2 } })).json();
+  const doc = list.documents.find((d) => d.sessionId === 'S1');
+  assert.equal(doc.claimedOwnership, 'legacy');
+  assert.equal(doc.ownerThreadLabel, '');
+  assert.doesNotMatch(JSON.stringify(list), new RegExp(T1));
+  // 不带接管标志：仍然拒绝。
+  const refused = await call('/api/connector/pane/bind', { body: { threadId: T2, sessionId: 'S1' } });
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json()).error.code, 'DOCUMENT_BINDING_OCCUPIED');
+  // 面板明确点了「重新绑定」：用当前对话覆盖。
   const res = await call('/api/connector/pane/bind', { body: { threadId: T2, sessionId: 'S1', takeOver: true } });
-  assert.equal(res.status, 409);
-  assert.equal((await res.json()).error.code, 'DOCUMENT_BINDING_OCCUPIED');
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).ok, true);
+  assert.equal(savedAgentThread(store, session, 'deepseek').threadId, T2);
+  assert.equal(deepseekBindingStatus(store, session, { threadId: T2, projectId: 'project-1' }), 'this-thread');
 });
 
 console.log(`\n${failures.length ? '有失败' : '全部通过'}（${passed} 项）`);

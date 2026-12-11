@@ -308,6 +308,7 @@ window.__ModuleLoader__.load({
 
       const bind = async (sessionId, options) => {
         if (!threadId) { toast2('当前没有打开的对话，无法绑定', 'danger'); return; }
+        toast2('正在绑定…', 'info');
         setBusy(true);
         try {
           const result = await callPane('/pane/bind', { threadId, sessionId, takeOver: Boolean(options && options.takeOver) });
@@ -322,6 +323,7 @@ window.__ModuleLoader__.load({
       // 解绑：给了 sessionId 只解这一个文档，不给就全解。
       const unbind = async (sessionId, options) => {
         if (!threadId) return;
+        toast2('正在解绑…', 'info');
         setBusy(true);
         try {
           await callPane('/pane/unbind', sessionId ? { threadId, sessionId, releaseOccupied: Boolean(options && options.releaseOccupied) } : { threadId });
@@ -411,12 +413,19 @@ window.__ModuleLoader__.load({
               ? h('span', { style: S.badgeWarn, title: d.ownerThreadLabel ? '绑定在对话：' + d.ownerThreadLabel : '' },
                   '绑定在：' + (d.ownerThreadLabel || '其他对话'))
               : h('span', { style: S.tag },
-                  d.claimedOwnership === 'legacy' ? '旧绑定，需核实'
+                  d.claimedOwnership === 'legacy' ? '旧绑定'
                     : d.claimedOwnership === 'invalid-document' ? '文档身份无效'
                       : d.claimedOwnership === 'unbound' ? '未绑定' : '状态未知');
             let action = null;
             if (d.claimedOwnership === 'unbound') {
               action = h('button', { style: S.btnPrimary, onClick: () => bind(d.sessionId), disabled: busy || !threadId }, '绑定');
+            } else if (d.claimedOwnership === 'legacy') {
+              // 旧规则下留下的记录，认不出原来属于哪个对话。让用户明确点一下，用当前对话重新绑定。
+              action = h('button', {
+                style: S.btn, disabled: busy || !threadId,
+                title: '这条绑定是旧规则下留下的，无法确认原来属于哪个对话。点击后用当前对话重新绑定这个文档',
+                onClick: () => bind(d.sessionId, { takeOver: true }),
+              }, '重新绑定');
             } else if (d.claimedOwnership === 'other-thread') {
               action = h('span', { style: { display: 'flex', gap: 6, width: '100%', justifyContent: 'flex-end' } },
                 h('button', {

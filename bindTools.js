@@ -13,7 +13,7 @@ import { pruneOfflineSessions } from './sessionStore.js';
 import {
   upsertBinding, removeBinding, persistAgentProviderState,
   saveAgentThread, deleteAgentThread, savedAgentThread, findBindingForSession,
-  agentStateKey, trustedDocumentIdentity,
+  agentStateKey, trustedDocumentIdentity, clearLegacyDeepseekRecord,
 } from './bindingStore.js';
 import { bridgeIdForHost } from './legacyBridge.js';
 import { resolveThreadIdentity } from './deepseekCatalog.js';
@@ -226,7 +226,7 @@ async function bindDocumentInternal({ threadId, sessionId, threadTitle, identity
   const wanted = { ...identity, threadTitle: String(threadTitle || identity.threadTitle || '') };
   const occupancy = deepseekBindingStatus(store, session, identity);
   // 面板上明确选择接管时，允许把绑在别的对话上的文档改绑到当前对话；旧绑定归属无法确认，仍然不能接管。
-  if (occupancy !== 'unbound' && occupancy !== 'this-thread' && !(takeOver && occupancy === 'other-thread')) throw { code: 'DOCUMENT_BINDING_OCCUPIED', status: 409, message: '文档存在其他对话或旧版绑定，不能自动接管。其他对话的绑定请在原对话解绑；旧版或异常绑定需由用户检查并备份插件绑定状态后手动处理。', details: { occupancy } };
+  if (occupancy !== 'unbound' && occupancy !== 'this-thread' && !(takeOver && (occupancy === 'other-thread' || occupancy === 'legacy'))) throw { code: 'DOCUMENT_BINDING_OCCUPIED', status: 409, message: '文档存在其他对话或旧版绑定，不能自动接管。其他对话的绑定请在原对话解绑；旧版或异常绑定需由用户检查并备份插件绑定状态后手动处理。', details: { occupancy } };
 
   // 这个文档已经绑在别的对话上时，不能直接顶掉：绑定的含义是"只有那个对话能操作它"，
   // 允许覆盖就等于让本对话能悄悄接管别人的文档。要换对话，先在原对话里解绑。
@@ -250,6 +250,7 @@ async function bindDocumentInternal({ threadId, sessionId, threadTitle, identity
   // 只写一条的后果是：面板显示已绑，但文档工具报"没有绑定当前对话的文档"。
   const binding = await upsertBinding(store, session, wanted);
   saveAgentThread(store, session, 'deepseek', wanted);
+  clearLegacyDeepseekRecord(store, session);
   await persistAgentProviderState(store);
 
   // 每个文档各自绑、各自解，绑第二个不影响第一个。
@@ -298,6 +299,7 @@ async function unbindDocumentInternal({ threadId, sessionId, identity, releaseOc
     if (!session) throw { code: 'SESSION_NOT_ONLINE', status: 404, message: '这个文档已经不在线了，请刷新面板后重试。' };
     await removeBinding(store, session);
     deleteAgentThread(store, session, 'deepseek');
+    clearLegacyDeepseekRecord(store, session);
     await persistAgentProviderState(store);
     return {
       ok: true,
@@ -327,6 +329,7 @@ async function unbindDocumentInternal({ threadId, sessionId, identity, releaseOc
     try {
       await removeBinding(store, session);
       deleteAgentThread(store, session, 'deepseek');
+      clearLegacyDeepseekRecord(store, session);
       await persistAgentProviderState(store);
       cleared.push({ sessionId: target.sessionId, documentName: target.documentName || '' });
     } catch {
