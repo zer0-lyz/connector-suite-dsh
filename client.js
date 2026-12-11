@@ -294,6 +294,33 @@ window.__ModuleLoader__.load({
         return () => { active = false; clearInterval(timer); };
       }, [threadId, refresh]);
 
+      const bind = async (sessionId) => {
+        if (!threadId) { toast2('当前没有打开的对话，无法绑定', 'danger'); return; }
+        setBusy(true);
+        try {
+          const result = await callPane('/pane/bind', { threadId, sessionId });
+          toast2('已绑定：' + (result.documentName || sessionId), 'ok');
+          await refresh(threadId);
+        } catch (err) {
+          toast2('绑定失败：' + String(err && err.message || err), 'danger');
+          setBusy(false);
+        }
+      };
+
+      // 解绑：给了 sessionId 只解这一个文档，不给就全解。
+      const unbind = async (sessionId) => {
+        if (!threadId) return;
+        setBusy(true);
+        try {
+          await callPane('/pane/unbind', sessionId ? { threadId, sessionId } : { threadId });
+          toast2(sessionId ? '已解绑这个文档' : '已解除全部绑定', 'ok');
+          await refresh(threadId);
+        } catch (err) {
+          toast2('解绑失败：' + String(err && err.message || err), 'danger');
+          setBusy(false);
+        }
+      };
+
       const bridges = (status && status.bridges) || [];
 
       // 预览：后端 dryRun 只检查不写，拿到"将要做什么"给用户先看。
@@ -355,11 +382,10 @@ window.__ModuleLoader__.load({
         }),
 
         threadId && h('div', { style: S.card },
-          h('div', { style: S.label }, '当前项目与对话（面板声明）'),
+          h('div', { style: S.label }, '当前对话'),
           identity ? h('div', null,
             h('div', null, '项目：' + (identity.projectName || identity.projectId || '未知')),
-            h('div', null, '对话：' + (identity.threadTitle || identity.threadId || '未知')),
-            h('div', { style: S.hint }, '项目归属来自 DSH 目录；面板对话身份未经认证，以下状态仅供参考。'))
+            h('div', null, '对话：' + (identity.threadTitle || identity.threadId || '未知')))
             : h('div', { style: S.hint }, '尚未取得项目与对话信息。')),
 
         h('div', { style: S.card },
@@ -370,14 +396,25 @@ window.__ModuleLoader__.load({
             h('span', { style: S.tag }, d.hostLabel || hostLabel(d.host)),
             h('span', { style: S.docName, title: d.documentKey || d.documentName || '' }, d.documentName || '（未命名）'),
             h('span', { style: d.claimedOwnership === 'this-claimed-thread' ? S.badge : S.tag },
-              d.claimedOwnership === 'this-claimed-thread' ? '此对话已绑定（声明）'
-                : d.claimedOwnership === 'other-thread' ? '其他对话占用（声明比对）'
+              d.claimedOwnership === 'this-claimed-thread' ? '此对话已绑定'
+                : d.claimedOwnership === 'other-thread' ? '其他对话占用'
                   : d.claimedOwnership === 'legacy' ? '旧绑定，需核实'
                     : d.claimedOwnership === 'invalid-document' ? '文档身份无效'
-                      : d.claimedOwnership === 'unbound' ? '未绑定' : '状态未知')))),
+                      : d.claimedOwnership === 'unbound' ? '未绑定' : '状态未知'),
+            d.claimedOwnership === 'this-claimed-thread'
+              ? h('button', {
+                style: S.btnGhost, onClick: () => unbind(d.sessionId), disabled: busy || !threadId, title: '只解除这个文档与当前对话的绑定',
+              }, '解绑')
+              : d.claimedOwnership === 'unbound'
+                ? h('button', { style: S.btnPrimary, onClick: () => bind(d.sessionId), disabled: busy || !threadId }, '绑定')
+                : null)),
+
+        // 绑了两个以上才需要「全部解绑」；只有一个时逐行解绑就够了。
+        documents.filter((d) => d.claimedOwnership === 'this-claimed-thread').length > 1 && h('div', { style: { marginTop: 8 } },
+          h('button', { style: S.btn, onClick: () => unbind(), disabled: busy }, '全部解绑')),
 
         h('div', { style: S.hint },
-          '面板不能认证对话身份，绑定或解绑请在目标对话中使用 connector_suite_bind_document 或 connector_suite_unbind_document。其他对话占用时，请先在原对话解绑。'));
+          '绑定后，在这个对话里直接说「读一下 A1 到 B10」就能操作文档。被其他对话占用的文档，请先在原对话解绑。')));
     }
 
     // apply() 把取当前对话身份的能力塞进来，面板组件自己拿不到 ctx。

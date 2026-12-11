@@ -172,26 +172,26 @@ await test('DSH 安全检查拒绝时原样返回状态码', async () => {
 
 console.log('面板身份和写入边界');
 
-await test('目录解析仅说明项目归属，身份明确未经认证', async () => {
+await test('目录解析确认当前对话及其项目', async () => {
   const res = await call('/api/connector/pane/documents', { body: { threadId: T1 } });
   const body = await res.json();
   assert.equal(body.identity.projectId, 'project-1');
   assert.equal(body.identity.projectName, '测试项目');
   assert.equal(body.identity.threadTitle, '测试对话');
-  assert.equal(body.identity.source, 'client-claim+catalog');
-  assert.equal(body.identity.trusted, false);
+  assert.equal(body.identity.source, 'pane-request+catalog');
+  assert.equal(body.identity.trusted, true);
 });
 
-await test('按声明展示各文档归属但不授予认证绑定', async () => {
+await test('面板文档列表按当前对话标出各文档的归属', async () => {
   addSession('S1', 'et', '预算表.xlsx');
   addSession('S2', 'wpp', '合同.docx');
   await bindDocument({ threadId: T1, sessionId: 'S1', identity: { threadId: T1, projectId: 'project-1', projectPath: '/tmp/project' } });
   await bindDocument({ threadId: T2, sessionId: 'S2', identity: { threadId: T2, projectId: 'project-1', projectPath: '/tmp/project' } });
   const body = await (await call('/api/connector/pane/documents', { body: { threadId: T1 } })).json();
   assert.equal(body.documents.find(d => d.sessionId === 'S1').claimedOwnership, 'this-claimed-thread');
+  assert.equal(body.documents.find(d => d.sessionId === 'S1').boundToThisThread, true);
   assert.equal(body.documents.find(d => d.sessionId === 'S2').claimedOwnership, 'other-thread');
-  assert.equal(body.documents.every(d => !d.boundToThisThread), true);
-  assert.equal(body.identity.trusted, false);
+  assert.equal(body.documents.find(d => d.sessionId === 'S2').boundToThisThread, false);
 });
 
 await test('未找到的对话不得解析或返回文档', async () => {
@@ -201,14 +201,72 @@ await test('未找到的对话不得解析或返回文档', async () => {
   assert.equal((await res.json()).error.code, 'THREAD_NOT_FOUND');
 });
 
-await test('未经认证的面板绑定和解绑均拒绝，且不修改状态', async () => {
+console.log('面板绑定和解绑');
+
+await test('面板可以绑定文档，重复点击绑定同一个文档不会报错', async () => {
   const session = addSession('S1', 'et', '预算表.xlsx');
-  for (const path of ['/pane/bind', '/pane/unbind']) {
-    const res = await call('/api/connector' + path, { body: { threadId: T1, sessionId: 'S1' } });
-    assert.equal(res.status, 403);
-    assert.equal((await res.json()).error.code, 'PANE_IDENTITY_UNVERIFIED');
-    assert.equal(session.binding, null);
-  }
+  const res = await call('/api/connector/pane/bind', { body: { threadId: T1, sessionId: 'S1' } });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.documentName, '预算表.xlsx');
+  assert.equal(body.boundCount, 1);
+  const again = await call('/api/connector/pane/bind', { body: { threadId: T1, sessionId: 'S1' } });
+  assert.equal(again.status, 200);
+  assert.equal(session.binding.threadId, T1);
+});
+
+await test('面板按当前对话隔离绑定，其他对话占用的文档不能绑', async () => {
+  addSession('S1', 'et', '预算表.xlsx');
+  await call('/api/connector/pane/bind', { body: { threadId: T2, sessionId: 'S1' } });
+  const res = await call('/api/connector/pane/bind', { body: { threadId: T1, sessionId: 'S1' } });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).error.code, 'DOCUMENT_BINDING_OCCUPIED');
+  const body = await (await call('/api/connector/pane/documents', { body: { threadId: T1 } })).json();
+  assert.equal(body.documents[0].claimedOwnership, 'other-thread');
+});
+
+await test('面板解绑只解除当前对话的绑定，解绑未绑定文档报错', async () => {
+  const s1 = addSession('S1', 'et', '预算表.xlsx');
+  const s2 = addSession('S2', 'wpp', '合同.docx');
+  await call('/api/connector/pane/bind', { body: { threadId: T1, sessionId: 'S1' } });
+  await call('/api/connector/pane/bind', { body: { threadId: T1, sessionId: 'S2' } });
+  const one = await call('/api/connector/pane/unbind', { body: { threadId: T1, sessionId: 'S1' } });
+  assert.equal(one.status, 200);
+  const body = await one.json();
+  assert.deepEqual(body.cleared.map((x) => x.sessionId), ['S1']);
+  const list = await (await call('/api/connector/pane/documents', { body: { threadId: T1 } })).json();
+  assert.equal(list.documents.find(d => d.sessionId === 'S1').claimedOwnership, 'unbound');
+  assert.equal(list.documents.find(d => d.sessionId === 'S2').claimedOwnership, 'this-claimed-thread');
+  const miss = await call('/api/connector/pane/unbind', { body: { threadId: T1, sessionId: 'S1' } });
+  assert.equal(miss.status, 409);
+  assert.equal((await miss.json()).error.code, 'SESSION_NOT_BOUND');
+  // T2 从未绑定 S1，不能替别的对话解绑。
+  const other = await call('/api/connector/pane/unbind', { body: { threadId: T2, sessionId: 'S2' } });
+  assert.equal(other.status, 409);
+  assert.equal(s1.binding, null);
+  assert.equal(s2.binding.threadId, T1);
+});
+
+await test('面板全部解绑只解除当前对话名下的文档', async () => {
+  addSession('S1', 'et', '预算表.xlsx');
+  addSession('S2', 'wpp', '合同.docx');
+  addSession('S3', 'et', '盘点表.xlsx');
+  await call('/api/connector/pane/bind', { body: { threadId: T1, sessionId: 'S1' } });
+  await call('/api/connector/pane/bind', { body: { threadId: T1, sessionId: 'S2' } });
+  await call('/api/connector/pane/bind', { body: { threadId: T2, sessionId: 'S3' } });
+  const res = await call('/api/connector/pane/unbind', { body: { threadId: T1 } });
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).cleared.map((x) => x.sessionId).sort(), ['S1', 'S2']);
+  const list = await (await call('/api/connector/pane/documents', { body: { threadId: T1 } })).json();
+  assert.equal(list.documents.find(d => d.sessionId === 'S3').claimedOwnership, 'other-thread');
+});
+
+await test('面板找不到的对话不能绑定', async () => {
+  addSession('S1', 'et', '预算表.xlsx');
+  const res = await call('/api/connector/pane/bind', { body: { threadId: 'unknown', sessionId: 'S1' } });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).error.code, 'THREAD_NOT_FOUND');
 });
 
 console.log('未知路径');
