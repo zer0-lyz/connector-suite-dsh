@@ -72,46 +72,11 @@ window.__ModuleLoader__.load({
       stepNote: { flex: 1, minWidth: 0, fontSize: 12, color: 'var(--dsw-alias-label-secondary,#666)', wordBreak: 'break-word' },
       manualList: { margin: '6px 0 0', paddingLeft: 18, fontSize: 12, color: 'var(--dsw-alias-label-secondary,#666)' },
       okBox: { border: '1px solid var(--dsw-alias-state-success-primary,#2e7d32)', borderRadius: 8, padding: 10, marginBottom: 10 },
-      // 绑定总览：按对话分组的样式。当前对话的绑定用浅色底和左侧色条突出。
-      bindGroup: { border: '1px solid var(--dsw-alias-border-l1,#f0f0f0)', borderRadius: 6, padding: '6px 8px', marginTop: 6, background: 'var(--dsw-alias-fill-l1,#fafafa)' },
-      bindGroupHead: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, padding: '2px 0 4px' },
+      // 「当前对话绑定总览」里文档行的备注（已打开 / 未打开）。
       badgeSoft: { fontSize: 11, padding: '1px 6px', borderRadius: 4, background: 'var(--dsw-alias-fill-l3,#e8f0fe)', color: 'var(--dsw-alias-state-info-primary,#2f6fed)', flexShrink: 0 },
+      // 被其他对话绑定时用的提示色，和绿色的「已打开」区分开。
+      badgeWarn: { fontSize: 11, padding: '1px 6px', borderRadius: 4, background: 'var(--dsw-alias-fill-l2,#fdf1e3)', color: 'var(--dsw-alias-state-warning-primary,#b26a00)', flexShrink: 0 },
     };
-
-    /**
-     * 把绑定记录按对话分组，供「绑定总览」显示。
-     * 当前对话排第一组；旧绑定（没有对话号）归到「待核实」一组排在最后。
-     * 分组名用「项目 / 对话标题」，目录里找不到的对话只显示对话号。
-     */
-    function groupBindings(bindings) {
-      const groups = new Map();
-      for (const b of bindings) {
-        const key = b.legacy ? '__legacy__' : String(b.threadId || '__unknown__');
-        let g = groups.get(key);
-        if (!g) {
-          g = { key, items: [], isCurrent: false, label: '' };
-          groups.set(key, g);
-        }
-        g.items.push(b);
-        if (b.isCurrentThread) g.isCurrent = true;
-      }
-      for (const [key, g] of groups) {
-        if (key === '__legacy__') g.label = '旧绑定（待核实）';
-        else if (key === '__unknown__') g.label = '未知对话';
-        else {
-          const first = g.items[0];
-          const project = first.projectName ? first.projectName + ' / ' : '';
-          g.label = project + (first.threadTitle || first.threadId);
-        }
-      }
-      return [...groups.values()].sort((a, b) => {
-        if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
-        // 「旧绑定」「未知对话」始终排在正常对话之后。
-        const tail = (k) => (k === '__legacy__' || k === '__unknown__') ? 1 : 0;
-        if (tail(a.key) !== tail(b.key)) return tail(a.key) - tail(b.key);
-        return String(a.items[0]?.boundAt || '').localeCompare(String(b.items[0]?.boundAt || ''));
-      });
-    }
 
     const HOST_LABEL = { et: 'WPS 表格', wpp: 'WPS 文字', excel: 'Excel', word: 'Word' };
     function hostLabel(host) {
@@ -339,11 +304,11 @@ window.__ModuleLoader__.load({
         return () => { active = false; clearInterval(timer); };
       }, [threadId, refresh]);
 
-      const bind = async (sessionId) => {
+      const bind = async (sessionId, options) => {
         if (!threadId) { toast2('当前没有打开的对话，无法绑定', 'danger'); return; }
         setBusy(true);
         try {
-          const result = await callPane('/pane/bind', { threadId, sessionId });
+          const result = await callPane('/pane/bind', { threadId, sessionId, takeOver: Boolean(options && options.takeOver) });
           toast2('已绑定：' + (result.documentName || sessionId), 'ok');
           await refresh(threadId);
         } catch (err) {
@@ -353,11 +318,11 @@ window.__ModuleLoader__.load({
       };
 
       // 解绑：给了 sessionId 只解这一个文档，不给就全解。
-      const unbind = async (sessionId) => {
+      const unbind = async (sessionId, options) => {
         if (!threadId) return;
         setBusy(true);
         try {
-          await callPane('/pane/unbind', sessionId ? { threadId, sessionId } : { threadId });
+          await callPane('/pane/unbind', sessionId ? { threadId, sessionId, releaseOccupied: Boolean(options && options.releaseOccupied) } : { threadId });
           toast2(sessionId ? '已解绑这个文档' : '已解除全部绑定', 'ok');
           await refresh(threadId);
         } catch (err) {
@@ -366,6 +331,8 @@ window.__ModuleLoader__.load({
         }
       };
 
+      // 「打开着的文档」只列还没绑到当前对话的；绑到当前对话的挪到下面的「当前对话绑定总览」。
+      const openDocuments = documents.filter((d) => d.claimedOwnership !== 'this-claimed-thread');
       const bridges = (status && status.bridges) || [];
 
       // 预览：后端 dryRun 只检查不写，拿到"将要做什么"给用户先看。
@@ -435,45 +402,56 @@ window.__ModuleLoader__.load({
 
         h('div', { style: S.card },
           h('div', { style: S.label }, '打开着的文档'),
-          documents.length === 0 && h('div', { style: S.hint },
-            threadId ? '没有检测到打开的 WPS 或 Office 文档。请先打开一个表格或文档，再点刷新。' : '打开对话后才会列出文档。'),
-          documents.map((d) => h('div', { key: d.sessionId, style: S.row },
-            h('span', { style: S.tag }, d.hostLabel || hostLabel(d.host)),
-            h('span', { style: S.docName, title: d.documentKey || d.documentName || '' }, d.documentName || '（未命名）'),
-            h('span', { style: d.claimedOwnership === 'this-claimed-thread' ? S.badge : S.tag },
-              d.claimedOwnership === 'this-claimed-thread' ? '此对话已绑定'
-                : d.claimedOwnership === 'other-thread' ? '其他对话占用'
-                  : d.claimedOwnership === 'legacy' ? '旧绑定，需核实'
+          openDocuments.length === 0 && h('div', { style: S.hint },
+            threadId ? '此刻没有打开着的未绑定文档。已绑定到当前对话的文档在下方「当前对话绑定总览」里。' : '打开对话后才会列出文档。'),
+          openDocuments.map((d) => {
+            const statusTag = d.claimedOwnership === 'other-thread'
+              ? h('span', { style: S.badgeWarn, title: d.ownerThreadLabel ? '绑定在对话：' + d.ownerThreadLabel : '' },
+                  '绑定在：' + (d.ownerThreadLabel || '其他对话'))
+              : h('span', { style: S.tag },
+                  d.claimedOwnership === 'legacy' ? '旧绑定，需核实'
                     : d.claimedOwnership === 'invalid-document' ? '文档身份无效'
-                      : d.claimedOwnership === 'unbound' ? '未绑定' : '状态未知'),
-            d.claimedOwnership === 'this-claimed-thread'
-              ? h('button', {
-                style: S.btnGhost, onClick: () => unbind(d.sessionId), disabled: busy || !threadId, title: '只解除这个文档与当前对话的绑定',
-              }, '解绑')
-              : d.claimedOwnership === 'unbound'
-                ? h('button', { style: S.btnPrimary, onClick: () => bind(d.sessionId), disabled: busy || !threadId }, '绑定')
-                : null)),
-
-        // 绑了两个以上才需要「全部解绑」；只有一个时逐行解绑就够了。
-        documents.filter((d) => d.claimedOwnership === 'this-claimed-thread').length > 1 && h('div', { style: { marginTop: 8 } },
-          h('button', { style: S.btn, onClick: () => unbind(), disabled: busy }, '全部解绑')),
+                      : d.claimedOwnership === 'unbound' ? '未绑定' : '状态未知');
+            let action = null;
+            if (d.claimedOwnership === 'unbound') {
+              action = h('button', { style: S.btnPrimary, onClick: () => bind(d.sessionId), disabled: busy || !threadId }, '绑定');
+            } else if (d.claimedOwnership === 'other-thread') {
+              action = h('span', { style: { display: 'flex', gap: 6, flexShrink: 0 } },
+                h('button', {
+                  style: S.btnGhost, disabled: busy || !threadId, title: '解除那个对话对这个文档的绑定，文档变为未绑定',
+                  onClick: () => unbind(d.sessionId, { releaseOccupied: true }),
+                }, '解绑'),
+                h('button', {
+                  style: S.btn, disabled: busy || !threadId, title: '解除原对话的绑定，并把这个文档绑定到当前对话',
+                  onClick: () => bind(d.sessionId, { takeOver: true }),
+                }, '改绑到这里'));
+            }
+            return h('div', { key: d.sessionId, style: S.row },
+              h('span', { style: S.tag }, d.hostLabel || hostLabel(d.host)),
+              h('span', { style: S.docName, title: d.documentKey || d.documentName || '' }, d.documentName || '（未命名）'),
+              statusTag,
+              action);
+          })),
 
         h('div', { style: S.hint },
-          '绑定后，在这个对话里直接说「读一下 A1 到 B10」就能操作文档。被其他对话占用的文档，请先在原对话解绑。')),
+          '绑定后，在这个对话里直接说「读一下 A1 到 B10」就能操作文档。'),
 
-        // 绑定总览：每个对话名下绑定了哪些文档。上面的列表只有此刻打开着的文档，
-        // 这里是全部绑定记录（含已关闭的文档），按对话分组，当前对话排在最前。
+        // 当前对话的绑定总览：当前对话绑定过的全部文档，含已经关闭的。
         threadId && h('div', { style: S.card },
-          h('div', { style: S.label }, '绑定总览'),
-          bindings.length === 0 && h('div', { style: S.hint }, '还没有任何对话绑定文档。'),
-          groupBindings(bindings).map((g) => h('div', { key: g.key, style: S.bindGroup },
-            h('div', { style: S.bindGroupHead },
-              h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: g.label }, g.label),
-              g.isCurrent && h('span', { style: S.tag }, '当前对话')),
-            g.items.map((b) => h('div', { key: b.key || (b.host + ':' + b.documentKey), style: S.row },
-              h('span', { style: S.tag }, b.hostLabel || hostLabel(b.host)),
-              h('span', { style: S.docName, title: b.documentKey || '' }, b.documentName || b.documentKey || '（未知文档）'),
-              h('span', { style: b.online ? S.badgeSoft : S.tag }, b.online ? '已打开' : '未打开')))))));
+          h('div', { style: S.label }, '当前对话绑定总览'),
+          bindings.length === 0 && h('div', { style: S.hint }, '当前对话还没有绑定任何文档。'),
+          bindings.map((b) => h('div', { key: b.host + ':' + b.documentKey, style: S.row },
+            h('span', { style: S.tag }, b.hostLabel || hostLabel(b.host)),
+            h('span', { style: S.docName, title: b.documentKey || '' }, b.documentName || b.documentKey || '（未知文档）'),
+            h('span', { style: b.online ? S.badge : S.tag }, b.online ? '已打开' : '未打开'),
+            b.sessionId
+              ? h('button', { style: S.btnGhost, onClick: () => unbind(b.sessionId), disabled: busy || !threadId, title: '解除这个文档与当前对话的绑定' }, '解绑')
+              : null)),
+
+        // 绑了两个以上才需要「全部解绑」；只有一个时逐行解绑就够了。
+        bindings.filter((b) => b.sessionId).length > 1
+          ? h('div', { style: { marginTop: 8 } }, h('button', { style: S.btn, onClick: () => unbind(), disabled: busy }, '全部解绑'))
+          : null));
     }
 
     // apply() 把取当前对话身份的能力塞进来，面板组件自己拿不到 ctx。

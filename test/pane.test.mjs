@@ -531,30 +531,23 @@ await test('WPS 端口就绪时允许实际执行', async () => {
   assert.equal(state.lastSetupOk, true);
 });
 
-console.log('绑定总览');
+console.log('当前对话绑定总览');
 
-await test('总览列出各对话名下的绑定，当前对话排最前', async () => {
+await test('总览只列出当前对话名下的绑定，其他对话的不出现', async () => {
   addSession('S1', 'et', '预算表.xlsx');
   addSession('S2', 'wpp', '合同.docx');
   await call('/api/connector/pane/bind', { body: { threadId: T1, sessionId: 'S1' } });
   await call('/api/connector/pane/bind', { body: { threadId: T2, sessionId: 'S2' } });
-  const res = await call('/api/connector/pane/bindings', { body: { threadId: T2 } });
+  const res = await call('/api/connector/pane/bindings', { body: { threadId: T1 } });
   const body = await res.json();
   assert.equal(res.status, 200);
   assert.equal(body.ok, true);
-  assert.equal(body.count, 2);
-  // 当前对话 T2 的绑定排第一，并标明是当前对话。
-  assert.equal(body.bindings[0].threadId, T2);
-  assert.equal(body.bindings[0].isCurrentThread, true);
-  assert.equal(body.bindings[1].threadId, T1);
-  assert.equal(body.bindings[1].isCurrentThread, false);
-  // 文件名从在线会话补上；对话标题来自 DSH 目录（测试目录里只有 T1 有标题）。
-  assert.equal(body.bindings[0].documentName, '合同.docx');
-  assert.equal(body.bindings[0].threadTitle, T2);
-  assert.equal(body.bindings[1].documentName, '预算表.xlsx');
-  assert.equal(body.bindings[1].threadTitle, '测试对话');
-  assert.equal(body.bindings[1].projectName, '测试项目');
-  assert.equal(body.bindings.every((b) => b.online === true && b.legacy === false), true);
+  assert.equal(body.count, 1);
+  assert.equal(body.bindings[0].sessionId, 'S1');
+  assert.equal(body.bindings[0].documentName, '预算表.xlsx');
+  assert.equal(body.bindings[0].threadTitle, '测试对话');
+  assert.equal(body.bindings[0].projectName, '测试项目');
+  assert.equal(body.bindings[0].online, true);
 });
 
 await test('文档关闭后总览仍列出该绑定，但标为未打开', async () => {
@@ -564,11 +557,12 @@ await test('文档关闭后总览仍列出该绑定，但标为未打开', async
   const body = await (await call('/api/connector/pane/bindings', { body: { threadId: T1 } })).json();
   assert.equal(body.count, 1);
   assert.equal(body.bindings[0].online, false);
+  assert.equal(body.bindings[0].sessionId, '');
   assert.equal(body.bindings[0].documentName, '');
   assert.equal(body.bindings[0].documentKey, '/tmp/S1');
 });
 
-await test('没有项目编号的旧记录归为待核实，不算在当前对话名下', async () => {
+await test('没有项目编号的旧记录不算在当前对话名下', async () => {
   addSession('S1', 'et', '旧表.xlsx');
   const session = store.sessions.get('S1');
   const { agentStateKey } = await import('../bindingStore.js');
@@ -577,9 +571,7 @@ await test('没有项目编号的旧记录归为待核实，不算在当前对�
     threadId: T1, host: session.host, sessionId: 'S1', documentKey: session.documentKey, updatedAt: '2026-12-11T03:06:30.000Z',
   };
   const body = await (await call('/api/connector/pane/bindings', { body: { threadId: T1 } })).json();
-  assert.equal(body.count, 1);
-  assert.equal(body.bindings[0].legacy, true);
-  assert.equal(body.bindings[0].isCurrentThread, false);
+  assert.equal(body.count, 0);
 });
 
 await test('总览只认 DSH 对话绑定，其他提供方的记录不出现', async () => {
@@ -591,13 +583,77 @@ await test('总览只认 DSH 对话绑定，其他提供方的记录不出现', 
   assert.equal(body.count, 0);
 });
 
-await test('总览不需要对话号，缺失时返回全部绑定且不标当前对话', async () => {
+await test('总览没给对话号时返回 400', async () => {
+  const res = await call('/api/connector/pane/bindings', { body: {} });
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error.code, 'NO_THREAD');
+});
+
+console.log('其他对话占用的文档');
+
+await test('文档列表给出占用它的对话标题', async () => {
   addSession('S1', 'et', '预算表.xlsx');
   await call('/api/connector/pane/bind', { body: { threadId: T1, sessionId: 'S1' } });
-  const body = await (await call('/api/connector/pane/bindings', { body: {} })).json();
-  assert.equal(body.count, 1);
-  assert.equal(body.bindings[0].isCurrentThread, false);
-  assert.equal(body.viewerThreadId, '');
+  const body = await (await call('/api/connector/pane/documents', { body: { threadId: T2 } })).json();
+  const doc = body.documents.find((d) => d.sessionId === 'S1');
+  assert.equal(doc.claimedOwnership, 'other-thread');
+  // 测试目录里 T1 的标题是「测试对话」。
+  assert.equal(doc.ownerThreadLabel, '测试对话');
+});
+
+await test('面板可以解除其他对话占用的绑定', async () => {
+  addSession('S1', 'et', '预算表.xlsx');
+  await call('/api/connector/pane/bind', { body: { threadId: T1, sessionId: 'S1' } });
+  const res = await call('/api/connector/pane/unbind', { body: { threadId: T2, sessionId: 'S1', releaseOccupied: true } });
+  const body = await res.json();
+  assert.equal(res.status, 200);
+  assert.equal(body.released, true);
+  // 解除后两边都查不到这条绑定。
+  const forT1 = await (await call('/api/connector/pane/bindings', { body: { threadId: T1 } })).json();
+  assert.equal(forT1.count, 0);
+  const docs = await (await call('/api/connector/pane/documents', { body: { threadId: T2 } })).json();
+  assert.equal(docs.documents.find((d) => d.sessionId === 'S1').claimedOwnership, 'unbound');
+});
+
+await test('没点「解除占用」时，面板不能解掉其他对话的绑定', async () => {
+  addSession('S1', 'et', '预算表.xlsx');
+  await call('/api/connector/pane/bind', { body: { threadId: T1, sessionId: 'S1' } });
+  const res = await call('/api/connector/pane/unbind', { body: { threadId: T2, sessionId: 'S1' } });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).error.code, 'SESSION_NOT_BOUND');
+  const forT1 = await (await call('/api/connector/pane/bindings', { body: { threadId: T1 } })).json();
+  assert.equal(forT1.count, 1);
+});
+
+await test('面板可以把其他对话占用的文档改绑到当前对话', async () => {
+  addSession('S1', 'et', '预算表.xlsx');
+  await call('/api/connector/pane/bind', { body: { threadId: T1, sessionId: 'S1' } });
+  const res = await call('/api/connector/pane/bind', { body: { threadId: T2, sessionId: 'S1', takeOver: true } });
+  assert.equal(res.status, 200);
+  const forT2 = await (await call('/api/connector/pane/bindings', { body: { threadId: T2 } })).json();
+  assert.equal(forT2.count, 1);
+  const forT1 = await (await call('/api/connector/pane/bindings', { body: { threadId: T1 } })).json();
+  assert.equal(forT1.count, 0);
+});
+
+await test('没点「改绑」时，面板不能接管其他对话的绑定', async () => {
+  addSession('S1', 'et', '预算表.xlsx');
+  await call('/api/connector/pane/bind', { body: { threadId: T1, sessionId: 'S1' } });
+  const res = await call('/api/connector/pane/bind', { body: { threadId: T2, sessionId: 'S1' } });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).error.code, 'DOCUMENT_BINDING_OCCUPIED');
+});
+
+await test('旧绑定即使点了改绑也不能接管', async () => {
+  addSession('S1', 'et', '旧表.xlsx');
+  const session = store.sessions.get('S1');
+  const { agentStateKey } = await import('../bindingStore.js');
+  store.agentProviderState.threads[agentStateKey(session, 'deepseek')] = {
+    threadId: T1, host: session.host, sessionId: 'S1', documentKey: session.documentKey, updatedAt: '2026-12-11T03:06:30.000Z',
+  };
+  const res = await call('/api/connector/pane/bind', { body: { threadId: T2, sessionId: 'S1', takeOver: true } });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).error.code, 'DOCUMENT_BINDING_OCCUPIED');
 });
 
 console.log(`\n${failures.length ? '有失败' : '全部通过'}（${passed} 项）`);

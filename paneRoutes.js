@@ -5,7 +5,7 @@
 //
 // 面板列出打开着的文档、把文档绑定到当前对话、解除绑定。对话号由面板随请求提交，
 // 项目归属由 DSH 目录核对；安全边界（本机 + 同源）交给 DSH 自己的 requestRejection。
-import { listDocuments, bindDocument, unbindDocument, listAllBindings } from './bindTools.js';
+import { listDocuments, bindDocument, unbindDocument, listThreadBindings } from './bindTools.js';
 import { readDeepseekCatalog, resolveThreadIdentity } from './deepseekCatalog.js';
 import { inspectSetup, runSetup } from './setup.js';
 import { loadManifestText, checkWpsRegistrationTarget } from './setupTool.js';
@@ -168,16 +168,18 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
       const threadId = requireThreadId(await readJson(request));
       // 目录仅核对声明的对话与项目关系，不证明请求来自该对话。
       const resolved = await resolveThreadIdentity(dshContext, threadId, request.signal);
-      const result = await listDocuments({ threadId, identity: paneIdentity(resolved), claimedProjectId: resolved.projectId });
+      // 对话标题从 DSH 目录补，用来显示"被哪个对话绑定"；目录读不到时只显示对话号。
+      const catalog = await readDeepseekCatalog(dshContext, request.signal).catch(() => null);
+      const result = await listDocuments({ threadId, identity: paneIdentity(resolved), claimedProjectId: resolved.projectId, catalog });
       return json(200, { ...result, identity: { ...resolved, source: 'pane-request+catalog', trusted: true } });
     }
 
     if (path === '/pane/bindings' && method === 'POST') {
-      const body = await readJson(request);
-      // 概览是只读的：对话号只用来判断"哪些绑定属于当前对话"，不构成任何授权。
-      const viewerThreadId = String(body?.threadId || '').trim();
-      const catalog = await readDeepseekCatalog(dshContext, request.signal);
-      const result = await listAllBindings({ viewerThreadId, catalog });
+      const threadId = requireThreadId(await readJson(request));
+      const resolved = await resolveThreadIdentity(dshContext, threadId, request.signal);
+      // 对话标题从 DSH 目录补；目录读不到时照样返回绑定，只是对话名显示为对话号。
+      const catalog = await readDeepseekCatalog(dshContext, request.signal).catch(() => null);
+      const result = await listThreadBindings({ threadId, identity: paneIdentity(resolved), catalog });
       return json(200, result);
     }
 
@@ -190,6 +192,8 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
         sessionId: body?.sessionId ? String(body.sessionId) : undefined,
         threadTitle: resolved.threadTitle,
         identity: paneIdentity(resolved),
+        // 面板上点了"改绑到当前对话"才允许接管别的对话的绑定。
+        takeOver: body?.takeOver === true,
       });
       state.lastBindAt = result.boundAt;
       state.lastBindDocument = result.documentName;
@@ -205,6 +209,8 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
         threadId,
         sessionId: body?.sessionId ? String(body.sessionId) : undefined,
         identity: paneIdentity(resolved),
+        // 面板上点了"解除占用"才允许删掉别的对话的绑定。
+        releaseOccupied: body?.releaseOccupied === true,
       }));
     }
 

@@ -82,12 +82,13 @@ async function listBoundDocuments(identity) {
 }
 
 /** 列出当前在线、且可绑定的文档，并标出哪些已绑定到本对话。 */
-export async function listDocuments({ threadId, identity, claimedProjectId }) {
+export async function listDocuments({ threadId, identity, claimedProjectId, catalog = null }) {
   const [online, bound] = await Promise.all([
     listOnlineDocuments(),
     listBoundDocuments(identity),
   ]);
   const boundIds = new Set(bound.map((item) => item.sessionId));
+  const threadTitles = new Map((catalog?.threads || []).map((t) => [String(t.threadId), t.threadTitle]));
   const documents = online.map((document) => withLabel({
     ...document,
     boundToThisThread: boundIds.has(document.sessionId),
@@ -106,63 +107,77 @@ export async function listDocuments({ threadId, identity, claimedProjectId }) {
       if (!claimedProjectId || !threadId) return 'unknown';
       return saved.threadId === String(threadId) && saved.projectId === String(claimedProjectId) ? 'this-claimed-thread' : 'other-thread';
     })(),
+    // 被别的对话绑走时，把那个对话的标题一并给出，面板据此显示"被哪个对话绑定"。
+    ownerThreadLabel: (() => {
+      const session = store.sessions.get(document.sessionId);
+      const saved = savedAgentThread(store, session, 'deepseek');
+      if (!saved?.projectId || !saved.threadId) return '';
+      return threadTitles.get(String(saved.threadId)) || String(saved.threadId);
+    })(),
   }));
   return { ok: true, threadId, documents, count: documents.length };
 }
 
 /**
- * 绑定总览：把每个对话名下绑定过的文档列出来，用来看清"谁绑了什么"。
+ * 把绑定记录整理成面板要显示的一条文档。
  *
- * 这里读的是绑定记录本身（不要求文档此刻在线），所以文档关掉后仍会列出来，
- * 只是标成"未打开"。绑定记录只有项目编号和对话号，没有文件名，文件名从在线会话补；
- * 补不到的（文档已关闭）只给文档标识。
- *
- * 对话号交给 DSH 目录换成对话标题；目录里查不到的对话（已删除、已归档）只显示对话号。
+ * 绑定记录本身只有文档标识（主机 + 路径/网址），没有文件名，文件名从在线会话补；
+ * 文档已经关掉时补不到，面板就只显示文档标识。
  */
-export async function listAllBindings({ viewerThreadId, catalog }) {
+function bindingEntry(store, key, saved, online, catalog) {
+  let documentKey = saved.documentKey || '';
+  try {
+    const parsed = JSON.parse(String(key).slice('deepseek:v2::'.length));
+    if (Array.isArray(parsed) && parsed[1]) documentKey = String(parsed[1]);
+  } catch (_) {}
+  const host = String(saved.host || '').toLowerCase();
+  const session = online.find((s) => trustedDocumentIdentity(s)?.documentKey === documentKey) || null;
+  const threads = new Map((catalog?.threads || []).map((t) => [String(t.threadId), t]));
+  const projects = new Map((catalog?.projects || []).map((p) => [String(p.projectId), p]));
+  const projectId = saved.projectId ? String(saved.projectId) : '';
+  const threadId = saved.threadId ? String(saved.threadId) : '';
+  // 没有项目编号的记录是新规则之前的旧绑定，归属无法确认。
+  const legacy = !projectId || !threadId;
+  const thread = threads.get(threadId) || null;
+  return {
+    host,
+    hostLabel: hostLabel(saved.host),
+    documentName: session?.documentName || '',
+    documentKey,
+    online: Boolean(session),
+    sessionId: session?.sessionId || '',
+    projectId,
+    projectName: thread?.projectName || projects.get(projectId)?.projectName || '',
+    threadId,
+    threadTitle: thread?.threadTitle || '',
+    // 目录里查不到的对话（已删除、已归档）只显示对话号。
+    threadLabel: thread?.threadTitle || threadId,
+    boundAt: saved.updatedAt || saved.createdAt || '',
+    legacy,
+  };
+}
+
+/**
+ * 当前对话的绑定总览：当前对话名下绑定过的全部文档，含已经关闭的。
+ *
+ * 读的是绑定记录本身，不要求文档此刻在线，所以文档关掉后仍会列出来，只是标成「未打开」。
+ */
+export async function listThreadBindings({ threadId, identity, catalog }) {
   await ensureLoaded();
   const online = onlineSessions();
-  const threads = new Map((catalog?.threads || []).map((t) => [String(t.threadId), t]));
+  const wanted = String(threadId || '');
   const entries = [];
   for (const [key, saved] of Object.entries(store.agentProviderState.threads || {})) {
     if (!saved || typeof saved !== 'object') continue;
     // 只看 DSH 对话这一种绑定；v2 记录的键是 deepseek:v2::["host","documentKey"]
     if (!key.startsWith('deepseek:v2::')) continue;
-    let documentKey = saved.documentKey || '';
-    try {
-      const parsed = JSON.parse(key.slice('deepseek:v2::'.length));
-      if (Array.isArray(parsed) && parsed[1]) documentKey = String(parsed[1]);
-    } catch (_) {}
-    const host = String(saved.host || '').toLowerCase();
-    const projectId = saved.projectId ? String(saved.projectId) : '';
-    const threadId = saved.threadId ? String(saved.threadId) : '';
-    // 没有项目编号的记录是新规则之前的旧绑定，归属无法确认，单独归到"待核实"。
-    const legacy = !projectId || !threadId;
-    const session = online.find((s) => trustedDocumentIdentity(s)?.documentKey === documentKey);
-    const thread = threads.get(threadId);
-    entries.push({
-      host,
-      hostLabel: hostLabel(saved.host),
-      documentName: session?.documentName || '',
-      documentKey,
-      online: Boolean(session),
-      sessionId: session?.sessionId || '',
-      projectId,
-      projectName: thread?.projectName || (catalog?.projects || []).find((p) => String(p.projectId) === projectId)?.projectName || '',
-      threadId,
-      threadTitle: thread?.threadTitle || '',
-      boundAt: saved.updatedAt || saved.createdAt || '',
-      // 旧记录即使对话号和当前对话相同，归属也无法确认，不能算作当前对话的绑定。
-      isCurrentThread: Boolean(viewerThreadId) && !legacy && threadId === String(viewerThreadId),
-      legacy,
-    });
+    if (String(saved.threadId || '') !== wanted || !saved.projectId) continue;
+    const entry = bindingEntry(store, key, saved, online, catalog);
+    if (identity?.projectId && String(saved.projectId) !== String(identity.projectId)) continue;
+    entries.push(entry);
   }
-  entries.sort((a, b) => {
-    // 当前对话的绑定排最前，其余按绑定时间倒序。
-    if (a.isCurrentThread !== b.isCurrentThread) return a.isCurrentThread ? -1 : 1;
-    return String(b.boundAt).localeCompare(String(a.boundAt));
-  });
-  return { ok: true, bindings: entries, count: entries.length, viewerThreadId: viewerThreadId || '' };
+  entries.sort((a, b) => String(b.boundAt).localeCompare(String(a.boundAt)));
+  return { ok: true, threadId: wanted, bindings: entries, count: entries.length };
 }
 
 // Serialize mutations across awaits so two conversations cannot both pass occupancy checks.
@@ -175,7 +190,7 @@ function serializeBindingMutation(operation) {
 
 /** 把指定文档绑定到当前对话。sessionId 省略时要求当前只开着一个文档。 */
 export function bindDocument(args) { return serializeBindingMutation(() => bindDocumentInternal(args)); }
-async function bindDocumentInternal({ threadId, sessionId, threadTitle, identity }) {
+async function bindDocumentInternal({ threadId, sessionId, threadTitle, identity, takeOver = false }) {
   if (!identity?.threadId || !identity?.projectId || identity.threadId !== threadId) throw { code: 'TRUSTED_IDENTITY_REQUIRED', status: 403, message: '请在当前 DSH 对话中使用绑定工具。' };
   const online = await listOnlineDocuments();
 
@@ -210,12 +225,13 @@ async function bindDocumentInternal({ threadId, sessionId, threadTitle, identity
   const session = store.sessions.get(target.sessionId);
   const wanted = { ...identity, threadTitle: String(threadTitle || identity.threadTitle || '') };
   const occupancy = deepseekBindingStatus(store, session, identity);
-  if (occupancy !== 'unbound' && occupancy !== 'this-thread') throw { code: 'DOCUMENT_BINDING_OCCUPIED', status: 409, message: '文档存在其他对话或旧版绑定，不能自动接管。其他对话的绑定请在原对话解绑；旧版或异常绑定需由用户检查并备份插件绑定状态后手动处理。', details: { occupancy } };
+  // 面板上明确选择接管时，允许把绑在别的对话上的文档改绑到当前对话；旧绑定归属无法确认，仍然不能接管。
+  if (occupancy !== 'unbound' && occupancy !== 'this-thread' && !(takeOver && occupancy === 'other-thread')) throw { code: 'DOCUMENT_BINDING_OCCUPIED', status: 409, message: '文档存在其他对话或旧版绑定，不能自动接管。其他对话的绑定请在原对话解绑；旧版或异常绑定需由用户检查并备份插件绑定状态后手动处理。', details: { occupancy } };
 
   // 这个文档已经绑在别的对话上时，不能直接顶掉：绑定的含义是"只有那个对话能操作它"，
   // 允许覆盖就等于让本对话能悄悄接管别人的文档。要换对话，先在原对话里解绑。
   const owner = savedAgentThread(store, session, 'deepseek')?.threadId || '';
-  if (owner && owner !== wanted.threadId) {
+  if (owner && owner !== wanted.threadId && !takeOver) {
     throw {
       code: 'DOCUMENT_BOUND_TO_OTHER_THREAD',
       status: 409,
@@ -267,7 +283,7 @@ async function bindDocumentInternal({ threadId, sessionId, threadTitle, identity
  * 给了 sessionId 只解这一个文档；不给就把这个对话绑着的文档全解掉。
  */
 export function unbindDocument(args) { return serializeBindingMutation(() => unbindDocumentInternal(args)); }
-async function unbindDocumentInternal({ threadId, sessionId, identity }) {
+async function unbindDocumentInternal({ threadId, sessionId, identity, releaseOccupied = false }) {
   if (!identity?.threadId || !identity?.projectId || identity.threadId !== threadId) throw { code: 'TRUSTED_IDENTITY_REQUIRED', status: 403, message: '请在当前 DSH 对话中使用解绑工具。' };
   const bound = await listBoundDocuments(identity);
 
@@ -276,6 +292,25 @@ async function unbindDocumentInternal({ threadId, sessionId, identity }) {
 
   // 点的是"解绑这个文档"，但它本来就没绑到本对话——不能当成成功，
   // 否则用户会以为解掉了，实际什么都没发生。
+  if (wanted && !targets.length && releaseOccupied) {
+    // 面板上解除"其他对话占用"：按文档身份找到那条绑定并删掉，不要求它属于当前对话。
+    const session = store.sessions.get(wanted);
+    if (!session) throw { code: 'SESSION_NOT_ONLINE', status: 404, message: '这个文档已经不在线了，请刷新面板后重试。' };
+    await removeBinding(store, session);
+    deleteAgentThread(store, session, 'deepseek');
+    await persistAgentProviderState(store);
+    return {
+      ok: true,
+      threadId,
+      sessionId: wanted,
+      released: true,
+      cleared: [{ sessionId: wanted, documentName: session.documentName || '' }],
+      count: 1,
+      boundCount: bound.length,
+      needsSessionId: bound.length > 1,
+      hint: '',
+    };
+  }
   if (wanted && !targets.length) {
     throw {
       code: 'SESSION_NOT_BOUND',
