@@ -48,20 +48,22 @@ window.__ModuleLoader__.load({
 
     // ---------- 样式 ----------
     const S = {
-      root: { padding: '12px 14px', fontSize: 13, lineHeight: 1.6, color: 'var(--dsw-alias-label-primary,#222)', overflow: 'auto', height: '100%', boxSizing: 'border-box' },
+      // 侧栏可以拖得很窄：根节点不设最小宽度，内容才会在卡片内换行，而不是把面板撑宽。
+      root: { padding: '12px 14px', fontSize: 13, lineHeight: 1.6, color: 'var(--dsw-alias-label-primary,#222)', overflow: 'auto', height: '100%', boxSizing: 'border-box', minWidth: 0, overflowWrap: 'anywhere' },
       head: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 },
       title: { fontSize: 14, fontWeight: 600 },
-      card: { border: '1px solid var(--dsw-alias-border-l1,#e5e5e5)', borderRadius: 8, padding: 10, marginBottom: 10 },
+      card: { border: '1px solid var(--dsw-alias-border-l1,#e5e5e5)', borderRadius: 8, padding: 10, marginBottom: 10, minWidth: 0, overflow: 'hidden' },
       label: { fontSize: 12, color: 'var(--dsw-alias-label-secondary,#666)', marginBottom: 4 },
       hint: { fontSize: 12, color: 'var(--dsw-alias-label-secondary,#888)' },
-      row: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 0', borderBottom: '1px solid var(--dsw-alias-border-l1,#f0f0f0)' },
+      // 每条文档占两行：第一行是类型、文件名和状态，第二行是操作按钮。侧栏窄时按钮换到下一行，不会溢出。
+      row: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, padding: '8px 0', borderBottom: '1px solid var(--dsw-alias-border-l1,#f0f0f0)' },
       docName: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
       badge: { fontSize: 11, padding: '1px 6px', borderRadius: 4, background: 'var(--dsw-alias-state-success-primary,#2e7d32)', color: '#fff', flexShrink: 0 },
       tag: { fontSize: 11, padding: '1px 6px', borderRadius: 4, background: 'var(--dsw-alias-fill-l2,#f2f2f2)', color: 'var(--dsw-alias-label-secondary,#666)', flexShrink: 0 },
-      btn: { fontSize: 12, padding: '4px 10px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-l1,#ddd)', background: 'transparent', color: 'inherit', cursor: 'pointer', flexShrink: 0 },
-      btnPrimary: { fontSize: 12, padding: '4px 10px', borderRadius: 6, border: 'none', background: 'var(--dsw-alias-state-info-primary,#2f6fed)', color: '#fff', cursor: 'pointer', flexShrink: 0 },
+      btn: { fontSize: 12, padding: '4px 8px', borderRadius: 6, whiteSpace: 'nowrap', border: '1px solid var(--dsw-alias-border-l1,#ddd)', background: 'transparent', color: 'inherit', cursor: 'pointer', flexShrink: 0 },
+      btnPrimary: { fontSize: 12, padding: '4px 8px', borderRadius: 6, whiteSpace: 'nowrap', border: 'none', background: 'var(--dsw-alias-state-info-primary,#2f6fed)', color: '#fff', cursor: 'pointer', flexShrink: 0 },
       // 解绑按钮：和「绑定」并排放在同一行，颜色用中性灰，避免和主操作抢视线。
-      btnGhost: { fontSize: 12, padding: '4px 10px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-l1,#ddd)', background: 'transparent', color: 'var(--dsw-alias-label-secondary,#666)', cursor: 'pointer', flexShrink: 0 },
+      btnGhost: { fontSize: 12, padding: '4px 8px', borderRadius: 6, whiteSpace: 'nowrap', border: '1px solid var(--dsw-alias-border-l1,#ddd)', background: 'transparent', color: 'var(--dsw-alias-label-secondary,#666)', cursor: 'pointer', flexShrink: 0 },
       errorBox: { border: '1px solid var(--dsw-alias-state-error-primary,#c0392b)', borderRadius: 8, padding: 10, marginBottom: 10 },
       warnBox: { border: '1px solid var(--dsw-alias-border-l1,#e5e5e5)', borderRadius: 8, padding: 10, marginBottom: 10, background: 'var(--dsw-alias-fill-l1,#fafafa)' },
       pre: { whiteSpace: 'pre-wrap', fontSize: 11, lineHeight: 1.5, margin: 0, wordBreak: 'break-all' },
@@ -416,7 +418,7 @@ window.__ModuleLoader__.load({
             if (d.claimedOwnership === 'unbound') {
               action = h('button', { style: S.btnPrimary, onClick: () => bind(d.sessionId), disabled: busy || !threadId }, '绑定');
             } else if (d.claimedOwnership === 'other-thread') {
-              action = h('span', { style: { display: 'flex', gap: 6, flexShrink: 0 } },
+              action = h('span', { style: { display: 'flex', gap: 6, width: '100%', justifyContent: 'flex-end' } },
                 h('button', {
                   style: S.btnGhost, disabled: busy || !threadId, title: '解除那个对话对这个文档的绑定，文档变为未绑定',
                   onClick: () => unbind(d.sessionId, { releaseOccupied: true }),
