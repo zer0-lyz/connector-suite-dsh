@@ -19,6 +19,8 @@ WPS 工具只用本插件独立名称 `connector_suite_et_*` 和 `connector_suit
 
 ## 标准顺序（4 步）
 
+**用户已经在右侧「连接器」面板里点过「绑定」的文档不用再绑**，直接从第 3 步开始。拿不准时先做第 1 步，看文档的 `boundToThisThread`。
+
 ### 第 1 步：列出打开着的文档
 
 调 `connector_suite_list_documents`，不传参数。

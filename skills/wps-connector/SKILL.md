@@ -22,6 +22,7 @@ description: |
 
 ## 标准顺序
 
+0. **用户已经在面板里点过「绑定」的文档不用再绑**，直接从第 3 步开始。拿不准时先调一次 `connector_suite_list_documents`，看 `boundToThisThread`。
 1. 调 `connector_suite_list_documents`，找出 `host` 是 `wps` 的文档。
 2. 没绑到本对话就调 `connector_suite_bind_document`（带 `sessionId`）。
 3. 用 `connector_suite_et_*` / `connector_suite_wpp_*` 工具读写；绑了多个文档时每个调用都带 `sessionId`。
