@@ -326,7 +326,9 @@ window.__ModuleLoader__.load({
         toast2('正在解绑…', 'info');
         setBusy(true);
         try {
-          await callPane('/pane/unbind', sessionId ? { threadId, sessionId, releaseOccupied: Boolean(options && options.releaseOccupied) } : { threadId });
+          await callPane('/pane/unbind', sessionId
+            ? { threadId, sessionId, releaseOccupied: Boolean(options && options.releaseOccupied) }
+            : (options && options.documentKey ? { threadId, documentKey: options.documentKey } : { threadId }));
           toast2(sessionId ? '已解绑这个文档' : '已解除全部绑定', 'ok');
           await refresh(threadId);
         } catch (err) {
@@ -455,9 +457,10 @@ window.__ModuleLoader__.load({
             h('span', { style: S.tag }, b.hostLabel || hostLabel(b.host)),
             h('span', { style: S.docName, title: b.documentKey || '' }, b.documentName || b.documentKey || '（未知文档）'),
             h('span', { style: b.online ? S.badge : S.tag }, b.online ? '已打开' : '未打开'),
+            // 打开着的文档按会话解绑；已经关闭的文档没有会话，按文档身份删掉当前对话的绑定记录。
             b.sessionId
               ? h('button', { style: S.btnGhost, onClick: () => unbind(b.sessionId), disabled: busy || !threadId, title: '解除这个文档与当前对话的绑定' }, '解绑')
-              : null)),
+              : h('button', { style: S.btnGhost, onClick: () => unbind(null, { documentKey: b.documentKey }), disabled: busy || !threadId, title: '文档没有打开，点击后删除当前对话对这个文档的绑定记录' }, '解绑'))),
 
         // 绑了两个以上才需要「全部解绑」；只有一个时逐行解绑就够了。
         bindings.filter((b) => b.sessionId).length > 1

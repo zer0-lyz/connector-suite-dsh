@@ -208,6 +208,8 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
       return json(200, await unbindDocument({
         threadId,
         sessionId: body?.sessionId ? String(body.sessionId) : undefined,
+        // 总览里解绑已经关闭的文档：没有会话号，按文档身份删当前对话的记录。
+        documentKey: !body?.sessionId && body?.documentKey ? String(body.documentKey) : undefined,
         identity: paneIdentity(resolved),
         // 面板上点了"解除占用"才允许删掉别的对话的绑定。
         releaseOccupied: body?.releaseOccupied === true,

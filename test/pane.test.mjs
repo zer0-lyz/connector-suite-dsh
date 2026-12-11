@@ -562,6 +562,32 @@ await test('文档关闭后总览仍列出该绑定，但标为未打开', async
   assert.equal(body.bindings[0].documentKey, '/tmp/S1');
 });
 
+await test('总览里可以解绑已经关闭的文档', async () => {
+  // 另一个对话先绑一个别的文档，确认不会被误删。
+  addSession('S0', 'et', '别人的.xlsx');
+  await call('/api/connector/pane/bind', { body: { threadId: T2, sessionId: 'S0' } });
+  addSession('S1', 'et', '预算表.xlsx');
+  await call('/api/connector/pane/bind', { body: { threadId: T1, sessionId: 'S1' } });
+  store.sessions.get('S1').status = 'offline';
+  // 没给会话号、只给文档身份：删掉当前对话对这个文档的绑定记录。
+  const res = await call('/api/connector/pane/unbind', { body: { threadId: T1, documentKey: '/tmp/S1' } });
+  assert.equal(res.status, 200);
+  const result = await res.json();
+  assert.equal(result.ok, true);
+  assert.equal(result.count, 1);
+  assert.equal(result.cleared[0].online, false);
+  const after = await (await call('/api/connector/pane/bindings', { body: { threadId: T1 } })).json();
+  assert.equal(after.count, 0);
+  const others = await (await call('/api/connector/pane/bindings', { body: { threadId: T2 } })).json();
+  assert.equal(others.count, 1);
+  assert.equal(others.bindings[0].documentKey, '/tmp/S0');
+  // 文档身份对不上、或属于别的对话时，不能删。
+  const missing = await call('/api/connector/pane/unbind', { body: { threadId: T1, documentKey: '/tmp/S0' } });
+  assert.equal(missing.status, 409);
+  assert.equal((await missing.json()).error.code, 'SESSION_NOT_BOUND');
+  assert.equal(others.count, 1);
+});
+
 await test('没有项目编号的旧记录不算在当前对话名下', async () => {
   addSession('S1', 'et', '旧表.xlsx');
   const session = store.sessions.get('S1');

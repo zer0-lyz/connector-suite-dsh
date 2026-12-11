@@ -154,6 +154,8 @@ function bindingEntry(store, key, saved, online, catalog) {
     threadLabel: thread?.threadTitle || threadId,
     boundAt: saved.updatedAt || saved.createdAt || '',
     legacy,
+    // 绑定记录的键。文档关闭后没有在线会话，面板只能按这个键让服务端删掉记录。
+    recordKey: String(key),
   };
 }
 
@@ -279,14 +281,40 @@ async function bindDocumentInternal({ threadId, sessionId, threadTitle, identity
   };
 }
 
+/** 按记录键删掉一条 DSH 绑定记录。只认 deepseek:v2:: 开头的键，别的键不动。 */
+function deleteBindingRecord(store, recordKey) {
+  const key = String(recordKey || '');
+  if (!key.startsWith('deepseek:v2::')) return false;
+  const had = Boolean(store.agentProviderState.threads[key]);
+  delete store.agentProviderState.threads[key];
+  return had;
+}
+
 /**
  * 解除当前对话的文档绑定。
  * 给了 sessionId 只解这一个文档；不给就把这个对话绑着的文档全解掉。
  */
 export function unbindDocument(args) { return serializeBindingMutation(() => unbindDocumentInternal(args)); }
-async function unbindDocumentInternal({ threadId, sessionId, identity, releaseOccupied = false }) {
+async function unbindDocumentInternal({ threadId, sessionId, documentKey, identity, releaseOccupied = false }) {
   if (!identity?.threadId || !identity?.projectId || identity.threadId !== threadId) throw { code: 'TRUSTED_IDENTITY_REQUIRED', status: 403, message: '请在当前 DSH 对话中使用解绑工具。' };
   const bound = await listBoundDocuments(identity);
+
+  // 面板「当前对话绑定总览」里解绑已经关闭的文档：没有在线会话，只能按文档身份删记录。
+  // 只删当前对话自己的记录；别的对话的记录即使文档身份对得上也不动。
+  if (documentKey && !sessionId) {
+    const wantedKey = String(documentKey);
+    const mine = await listThreadBindings({ threadId, identity });
+    const entry = mine.bindings.find((b) => b.documentKey === wantedKey);
+    if (!entry) throw { code: 'SESSION_NOT_BOUND', status: 409, message: '这个文档没有绑定到当前对话，不需要解绑。', details: { documentKey: wantedKey, boundCount: mine.count } };
+    const removed = deleteBindingRecord(store, entry.recordKey);
+    await persistAgentProviderState(store);
+    const left = await listBoundDocuments(identity);
+    return {
+      ok: true, threadId, sessionId: null, documentKey: wantedKey,
+      cleared: [{ documentKey: wantedKey, documentName: entry.documentName || '', online: false }],
+      count: removed ? 1 : 0, boundCount: left.length, needsSessionId: left.length > 1, hint: '',
+    };
+  }
 
   const wanted = sessionId ? String(sessionId) : '';
   const targets = wanted ? bound.filter((session) => session.sessionId === wanted) : bound;
