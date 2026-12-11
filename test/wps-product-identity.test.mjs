@@ -18,6 +18,6 @@ test('DSH WPS identity and cache markers are distinct and consistent', async () 
   for (const html of [pane, runtime]) {
     const versions = [...html.matchAll(/<script src="[^"?]+\?v=([^"]+)"/g)].map(m => m[1]);
     assert.ok(versions.length >= 2);
-    assert.ok(versions.every(version => version === '20261211-dsh.2'));
+    assert.ok(versions.every(version => version === '20261211-dsh.3'));
   }
 });

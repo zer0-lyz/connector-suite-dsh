@@ -19,8 +19,8 @@
   <section><dl><dt>当前文档</dt><dd id="document">等待文档注册</dd><dt>文档会话</dt><dd id="session">未注册</dd></dl></section>
   <button id="refresh" type="button">刷新连接状态</button>
   <p>请在 DSH 对话中绑定当前打开的文档。</p>
-  <script src="./connectorSuiteUi.js?v=20261211-dsh.2"></script>
-  <script src="./main.js?v=20261211-dsh.2"></script>
+  <script src="./connectorSuiteUi.js?v=20261211-dsh.3"></script>
+  <script src="./main.js?v=20261211-dsh.3"></script>
   <script>
     (function () {
       const status = document.getElementById('status');
@@ -35,13 +35,20 @@
           const data = await response.json();
           if (!response.ok || !data.token) throw new Error('握手失败');
           const params = new URLSearchParams(location.search);
-          const id = params.get('session') || window.wpsConnectorSessionInfo?.sessionId || '';
-          const query = id ? '?sessionId=' + encodeURIComponent(id) : '?onlyOnline=true';
+          let id = params.get('session') || window.wpsConnectorSessionInfo?.sessionId || '';
+          // The task pane URL is built in the Ribbon script, whose view of the
+          // document can be unnamed (no Name or FullName) even though the
+          // document is registered by the background runtime page. Resolve the
+          // session by the document key the server already holds instead of
+          // reporting "unregistered" for an open document.
+          let query = '?sessionId=' + encodeURIComponent(id);
+          if (!id && params.get('doc')) query = '?documentKey=' + encodeURIComponent(params.get('doc')) + (params.get('host') ? '&host=' + encodeURIComponent(params.get('host')) : '');
+          if (!id && !params.get('doc')) query = '?onlyOnline=true';
           await wpsConnectorVerifyBridge();
           const result = await fetch(origin + '/api/sessions' + query, {cache:'no-store',headers:{'x-connector-token':data.token}});
           const json = await result.json();
           if (!result.ok || !json.ok) throw new Error('无法读取会话');
-          const item = (json.sessions || []).find(s => s.sessionId === id);
+          const item = id ? (json.sessions || []).find(s => s.sessionId === id) : (json.sessions || [])[0];
           status.textContent = 'DSH 服务已连接';
           doc.textContent = item?.documentName || '等待文档注册';
           session.textContent = item?.sessionId || '未注册';
