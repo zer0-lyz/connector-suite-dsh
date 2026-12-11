@@ -58,6 +58,20 @@ const DSH_ROUTES = [
   ...PANE_ROUTES,
 ];
 
+// 宿主准入：requestRejection 返回 401/403 表示宿主拒绝该请求，undefined 表示放行。
+// 必须以 connection 为 this 调用；拿不到时返回 null，由调用方按 fail-closed 处理。
+export function resolveHostAdmission(ctx) {
+  const connection = ctx?.connection;
+  if (!connection || typeof connection.requestRejection !== 'function') return null;
+  return (request) => connection.requestRejection(request);
+}
+
+export function hostAuthUnavailableResponse() {
+  return new Response(JSON.stringify({ ok: false, error: { code: 'HOST_AUTH_UNAVAILABLE', message: 'host security check unavailable' } }), {
+    status: 503, headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+}
+
 export function apply(ctx, config = {}) {
   const fixedPort = Number(config.fixedPort ?? 40260);
 
@@ -93,9 +107,11 @@ export function apply(ctx, config = {}) {
           methods,
           requestBody: needsStream ? 'streaming' : 'buffered',
           fetch: async (request) => {
+            // 每个请求都重新取宿主准入检查；拿不到就拒绝，不能退化成"全部放行"。
+            const admit = resolveHostAdmission(ctx);
+            if (!admit) return hostAuthUnavailableResponse();
             const origin = typeof request.url === 'string' ? new URL(request.url).origin : null;
             state.dshOrigin = origin;
-            const admit = (r) => ctx.connection.requestRejection?.(r);
             try {
               // 面板接口自己处理，不走加载项那套标识检查。
               return isPane

@@ -34,4 +34,38 @@ test('HTTP claims and forwarding cannot issue commands or change binding', async
   }
   assert.equal(_store.commands.size,0);
 });
+test('normalized aliases and forwarding reject untrusted identity even with valid token', async () => {
+  const { token } = await (await handleConnectorFetch(new Request('http://127.0.0.1/api/handshake'), { origin })).json();
+  const entries = [
+    ['/api/connector/tools/et/write_range', { sessionId:'victim', threadId:'victim', address:'A1', values:[[42]] }],
+    ['/api/connector/deepseek/tool', { threadId:'victim', tool:'et.write_range', input:{ sessionId:'victim', address:'A1' } }],
+    ['/api/connector/sessions/victim/binding', { threadId:'victim', projectId:'p' }],
+    ['/api/connector/agent/victim/rebind', { provider:'deepseek', threadId:'victim' }],
+  ];
+  const before = JSON.stringify({ bindings:_store.bindings, state:_store.agentProviderState, commands:[..._store.commands] });
+  for (const [path, body] of entries) {
+    for (const [outer, payload] of [[path, body], ['/api/connector/call', {method:'POST', path, body}]]) {
+      const response = await request(outer, payload, token);
+      assert.equal(response.status, 403, `${outer} -> ${path}`);
+      assert.equal((await response.json()).error.code, 'TRUSTED_IDENTITY_REQUIRED');
+    }
+  }
+  assert.equal(JSON.stringify({ bindings:_store.bindings, state:_store.agentProviderState, commands:[..._store.commands] }), before);
+});
+
+test('forwarding rejects recursive calls, non-api paths and unsupported methods', async () => {
+  const { token } = await (await handleConnectorFetch(new Request('http://127.0.0.1/api/handshake'), { origin })).json();
+  for (const body of [
+    {method:'POST', path:'/api/call'},
+    {method:'POST', path:'/api/connector/call'},
+    {method:'POST', path:'/outside'},
+    {method:'PATCH', path:'/api/sessions/victim/binding'},
+  ]) {
+    const response = await request('/api/call', body, token);
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal((await response.json()).error.code, 'INVALID_ARGUMENT');
+  }
+  assert.equal(_store.commands.size, 0);
+});
+
 test.after(async () => { await rm(root,{recursive:true,force:true}); });
