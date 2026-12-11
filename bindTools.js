@@ -92,6 +92,13 @@ export async function listDocuments({ threadId, identity, claimedProjectId }) {
     ...document,
     boundToThisThread: boundIds.has(document.sessionId),
     ownership: deepseekBindingStatus(store, store.sessions.get(document.sessionId), identity),
+    ...(identity?.threadId && identity?.projectId && identity.threadId === threadId
+      && deepseekBindingStatus(store, store.sessions.get(document.sessionId), identity) === 'legacy'
+      ? { bindingDiagnostic: {
+        code: 'LEGACY_BINDING_BLOCKED',
+        reason: '检测到旧版、缺失必要信息或已失效的绑定记录；无法验证其归属，因此不能自动接管。',
+        hint: '请先停止相关加载项及连接器，备份插件绑定状态；由有权限的用户检查记录及所属对话。旧版或失效记录可能无法通过普通解绑工具解除；请联系管理员核实，勿直接删除、迁移或覆盖绑定文件。处理后重新打开文档并列出，再尝试绑定。',
+      } } : {}),
     claimedOwnership: (() => {
       const session = store.sessions.get(document.sessionId);
       const saved = savedAgentThread(store, session, 'deepseek');

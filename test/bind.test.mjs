@@ -10,7 +10,10 @@ import { join } from 'node:path';
 // 必须在 import 任何会话/绑定模块之前设好：绑定文件路径在模块顶层就求值了。
 const runtimeRoot = await mkdtemp(join(tmpdir(), 'cs-bind-'));
 process.env.WPS_CONNECTOR_RUNTIME_ROOT = runtimeRoot;
+process.env.WPS_CONNECTOR_BINDINGS_PATH = join(runtimeRoot, 'bindings.json');
+process.env.WPS_CONNECTOR_AGENT_PROVIDER_STATE_PATH = join(runtimeRoot, 'agents.json');
 
+const bindingStore = await import('../bindingStore.js');
 const bind = await import('../bindTools.js');
 const legacy = await import('../legacyBridge.js');
 const routes = await import('../routes.js');
@@ -109,6 +112,45 @@ await test('别的对话绑定的文档不算本对话的', async () => {
   await bind.bindDocument({ identity: identity(T2), threadId: T2, sessionId: 'S1' });
   const res = await bind.listDocuments({ identity: identity(T1), threadId: T1 });
   assert.equal(res.documents[0].boundToThisThread, false);
+});
+
+await test('旧绑定诊断只读且不暴露其他对话信息', async () => {
+  const session = addSession('S1', 'et', '预算表.xlsx');
+  const key = bindingStore.agentStateKey(session, 'deepseek');
+  for (const raw of [
+    { sessionId: 'old-session', host: 'et', documentKey: '/tmp/S1', threadId: 'secret-thread', projectId: 'secret-project', threadTitle: 'secret-title' },
+    { sessionId: 'S1', host: 'et', documentKey: '/tmp/S1', threadId: 'secret-thread', threadTitle: 'secret-title' },
+  ]) {
+    store.agentProviderState.threads[key] = raw;
+    const before = JSON.stringify({ bindings: store.bindings, threads: store.agentProviderState, binding: session.binding });
+    const result = await bind.listDocuments({ identity: identity(T1), threadId: T1 });
+    assert.equal(result.documents[0].ownership, 'legacy');
+    assert.equal(result.documents[0].bindingDiagnostic.code, 'LEGACY_BINDING_BLOCKED');
+    assert.match(result.documents[0].bindingDiagnostic.hint, /备份/);
+    assert.doesNotMatch(JSON.stringify(result), /secret-thread|secret-project|secret-title|old-session/);
+    await assert.rejects(() => bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' }), e => e.code === 'DOCUMENT_BINDING_OCCUPIED' && e.details.occupancy === 'legacy');
+    assert.equal(JSON.stringify({ bindings: store.bindings, threads: store.agentProviderState, binding: session.binding }), before);
+  }
+  const untrusted = await bind.listDocuments({ threadId: T1 });
+  assert.equal(untrusted.documents[0].bindingDiagnostic, undefined);
+});
+
+await test('旧项目绑定也诊断，正常状态不出现旧绑定提示', async () => {
+  const session = addSession('S1', 'et', '预算表.xlsx');
+  store.bindings.bindings.push({ documentKey: session.documentKey, threadId: 'hidden-owner' });
+  let result = await bind.listDocuments({ identity: identity(T1), threadId: T1 });
+  assert.equal(result.documents[0].bindingDiagnostic.code, 'LEGACY_BINDING_BLOCKED');
+  assert.doesNotMatch(JSON.stringify(result), /hidden-owner/);
+  store.bindings.bindings = [];
+  const legacyKey = `deepseek::${sessionStore.canonicalDocumentKey(sessionStore.documentKeyFor(session))}`;
+  store.agentProviderState.threads[legacyKey] = { threadId: 'hidden-legacy-owner' };
+  result = await bind.listDocuments({ identity: identity(T1), threadId: T1 });
+  assert.equal(result.documents[0].bindingDiagnostic.code, 'LEGACY_BINDING_BLOCKED');
+  assert.doesNotMatch(JSON.stringify(result), /hidden-legacy-owner/);
+  delete store.agentProviderState.threads[legacyKey];
+  result = await bind.listDocuments({ identity: identity(T1), threadId: T1 });
+  assert.equal(result.documents[0].ownership, 'unbound');
+  assert.equal(result.documents[0].bindingDiagnostic, undefined);
 });
 
 console.log('绑定');
