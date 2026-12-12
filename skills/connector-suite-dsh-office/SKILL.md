@@ -1,5 +1,5 @@
 ---
-name: office-connector
+name: connector-suite-dsh-office
 description: |
   只操作微软 Excel 和 Word（不碰 WPS）。当用户明确说 Excel、Word、Office，或者打开的文档 host 是 office 时用。
   触发条件：用户说"Excel 里""Word 文档""这个 xlsx""这个 docx"，或 `connector_suite_list_documents` 返回的 `host` 是 `office`。
@@ -14,7 +14,7 @@ description: |
 |---|---|---|
 | 表格工具族 | `connector_suite_excel_*` | `connector_suite_et_*` |
 | 文字工具族 | `connector_suite_word_*` | `connector_suite_wpp_*` |
-| 后台地址 | 127.0.0.1:40115 | 127.0.0.1:40215 |
+| 后台地址 | 127.0.0.1:40261（默认） | 127.0.0.1:40260（默认） |
 
 **两套工具参数不一样、名字不一样，不能互换。**
 
@@ -23,7 +23,7 @@ description: |
 ## 标准顺序
 
 1. 调 `connector_suite_list_documents`，找出 `host` 是 `office` 的文档。
-2. 没绑到本对话就调 `connector_suite_bind_document`（带 `sessionId`）。
+2. 尚未绑定时，仅在用户明确授权绑定该文档后调用 `connector_suite_bind_document`（带 `sessionId`）；否则不要绑定或读写。
 3. 用 `connector_suite_excel_*` / `connector_suite_word_*` 工具读写；绑了多个文档时每个调用都带 `sessionId`。
 4. 写完回读核对。
 

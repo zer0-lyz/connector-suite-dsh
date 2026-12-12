@@ -128,7 +128,9 @@ window.__ModuleLoader__.load({
     // 三项检查：证书、Office 加载项清单、WPS 加载项注册。
     // 每一项的状态文案都是给人看的，不直接把后端的状态码甩出来。
     const SETUP_ITEMS = [
-      { key: 'wps', label: 'DSH WPS 加载项', okText: '已注册' },
+      { key: 'certificate', label: '本机证书' },
+      { key: 'office', label: 'DSH Office 加载项' },
+      { key: 'wps', label: 'DSH WPS 加载项' },
     ];
 
     function setupItemText(key, item, setup) {
@@ -166,11 +168,13 @@ window.__ModuleLoader__.load({
           h('span', { style: { width: 78, flexShrink: 0, fontSize: 12 } }, it.label),
           h('span', { style: { ...S.hint, flex: 1, minWidth: 0 } }, it.text))),
 
+        setup?.officeTarget && !setup.officeTarget.ready && h('div', { style: S.hint }, setup.officeTarget.message || 'Office HTTPS 服务尚未就绪，请重启后检查。'),
+        setup?.wpsTarget && !setup.wpsTarget.ok && h('div', { style: S.hint }, setup.wpsTarget.message),
         error && h('div', { style: { ...S.hint, color: 'var(--dsw-alias-state-error-primary,#c0392b)', marginTop: 6 } }, error),
 
         // 已全部到位：只留一个重新检查的入口，不摆按钮让人以为还有事要做。
         setup && setup.ready && !runResult && h('div', { style: { marginTop: 8 } },
-          h('span', { style: S.badge }, '配置已就绪')),
+          h('span', { style: S.badge }, '配置检查通过，宿主连接尚需验证')),
 
         setup && !setup.ready && !runResult && h('div', { style: { display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' } },
           h('button', { style: S.btn, onClick: onPreview, disabled: busy || running }, running ? '处理中…' : '先看看要改什么'),
@@ -197,7 +201,7 @@ window.__ModuleLoader__.load({
             h('ul', { style: S.manualList },
               runResult.manual.map((m, i) => h('li', { key: 'm' + i, style: { marginBottom: 4 } }, m)))),
           runResult.summary && runResult.summary.ready
-            ? h('div', { style: { marginTop: 8 } }, h('span', { style: S.badge }, '配置已就绪'))
+            ? h('div', { style: { marginTop: 8 } }, h('span', { style: S.badge }, '配置检查通过，宿主连接尚需验证'))
             : h('div', { style: { ...S.hint, marginTop: 8 } }, '配置还没全部到位，按上面的提示处理后再点刷新。')));
     }
 
@@ -267,7 +271,7 @@ window.__ModuleLoader__.load({
           }
           // 配置检查和上面两项互不依赖，单独失败不该让文档列表也显示不出来。
           try {
-            setSetup(await callPane('/pane/wps-setup/check'));
+            setSetup(await callPane('/pane/setup/check'));
           } catch (err) {
             setSetup(null);
             setSetupError(String(err && err.message || err));
@@ -346,7 +350,7 @@ window.__ModuleLoader__.load({
         setSetupBusy(true);
         setSetupError('');
         try {
-          const result = await callPane('/pane/wps-setup/run', { dryRun: true });
+          const result = await callPane('/pane/setup/run', { dryRun: true });
           setPreview(result);
         } catch (err) {
           setSetupError('预览失败：' + String(err && err.message || err));
@@ -359,7 +363,7 @@ window.__ModuleLoader__.load({
         setSetupBusy(true);
         setSetupError('');
         try {
-          const result = await callPane('/pane/wps-setup/run', {});
+          const result = await callPane('/pane/setup/run', {});
           setRunResult(result);
           setPreview(null);
           if (result.summary) setSetup(result.summary);

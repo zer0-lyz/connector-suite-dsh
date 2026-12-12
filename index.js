@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { homedir } from 'node:os';
+import { resolvePaths } from './setup.js';
 import {
   handleConnectorFetch, ROUTE_PREFIX, listenFixedPort, listenFixedPortHttps, ensureLoaded, loadTools,
 } from './routes.js';
@@ -8,11 +8,12 @@ import { registerSetupTools } from './setupTool.js';
 import { registerBindTools } from './bindTools.js';
 import { registerDocumentTools } from './documentTools.js';
 import { handlePaneFetch, PANE_ROUTES } from './paneRoutes.js';
+import { registerBundledSkills } from './skillRegistration.js';
 
 export const name = 'connector-suite-dsh';
 // Declare every Host service accessed by this plugin; Cordis rejects undeclared access.
-// All three services must be mounted before the plugin can activate.
-export const inject = ['connection', 'workspaceRegistry', 'sessionController'];
+// These services must be mounted before the plugin can activate.
+export const inject = ['connection', 'workspaceRegistry', 'sessionController', 'skills'];
 
 // 不要导出 Config。cordis 的 resolveConfig 写的是 `if (!runtime.Config) return config;
 // const result = runtime.Config["~standard"].validate(config)`，导出空对象会被当成有 schema，
@@ -31,8 +32,8 @@ const state = {
   lastSetupOk: null,
 };
 
-// 一键配置把证书生成在这个目录，和原版 bridge 用同一对，Office 侧已经信任过它。
-const CERT_DIR = process.env.OFFICE_CONNECTOR_CERT_DIR || join(homedir(), '.local/share/office-connector/certs');
+// 独立证书目录，不触碰原版 Office Connector 的证书。
+const CERT_DIR = resolvePaths().certDir;
 const HTTPS_PORT = 40261;
 
 // DSH 端口上只登记静态路径。带会话号或命令号的接口（如 /api/sessions/{id}/heartbeat）
@@ -74,6 +75,8 @@ export function hostAuthUnavailableResponse() {
 
 export function apply(ctx, config = {}) {
   const fixedPort = Number(config.fixedPort ?? 40260);
+
+  ctx.effect(() => registerBundledSkills(ctx), 'connector-suite: bundled skills');
 
   // 固定端口只供加载项协议使用，不暴露面板操作。
   const paneHandler = async () => {
@@ -146,6 +149,7 @@ export function apply(ctx, config = {}) {
       if (disposed) return fn();
       close = fn;
       state.fixedPort = fixedPort;
+      state.fixedPortError = null;
       ctx.logger?.info?.(`connector-suite: 固定端口 ${fixedPort} 已就绪`);
     }).catch((error) => {
       state.fixedPortError = String(error?.message || error);
@@ -169,6 +173,7 @@ export function apply(ctx, config = {}) {
       close = fn;
       state.httpsPort = HTTPS_PORT;
       state.httpsPortError = null;
+      state.httpsRestartRequired = false;
       ctx.logger?.info?.(`connector-suite: https 端口 ${HTTPS_PORT} 已就绪`);
     }).catch((error) => {
       state.httpsPortError = String(error?.message || error);

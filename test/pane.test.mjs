@@ -311,6 +311,16 @@ await test('检查接口：三项都到位时 ready 为 true', async () => {
   assert.equal(body.wps.ok, true);
 });
 
+await test('检查接口：清单存在但 HTTPS 未启动时不能报告就绪', async () => {
+  const res = await handlePaneFetch(new Request('http://127.0.0.1/api/connector/pane/setup/check'), {
+    state: { fixedPort: 40260, httpsPortError: 'ENOENT: no such file' },
+    setup: { inspectSetup: async () => fakeStatus(), loadManifestText: async () => '<Id>ABC</Id>' },
+  });
+  const body = await res.json();
+  assert.equal(body.ready, false);
+  assert.equal(body.officeTarget.needsRestart, true);
+});
+
 await test('检查接口：证书存在但系统不认时 needsTrust 为 true', async () => {
   const res = await setupCall('/api/connector/pane/setup/check', {
     method: 'GET',
@@ -400,8 +410,8 @@ await test('执行接口：把配置地址原样传给后端', async () => {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
     }),
     {
-      state: { fixedPort: 3888 },
-      config: { officeBaseUrl: 'https://localhost:49999', wpsAddinUrl: 'http://127.0.0.1:3888' },
+      state: { fixedPort: 3888, httpsPort: 40261 },
+      config: { officeBaseUrl: 'https://localhost:40261', wpsAddinUrl: 'http://127.0.0.1:3888' },
       setup: {
         loadManifestText: async () => '<Id>ABC</Id>',
         inspectSetup: async () => fakeStatus(),
@@ -409,13 +419,13 @@ await test('执行接口：把配置地址原样传给后端', async () => {
       },
     },
   );
-  assert.equal(seen.officeBaseUrl, 'https://localhost:49999');
+  assert.equal(seen.officeBaseUrl, 'https://localhost:40261');
   assert.equal(seen.wpsAddinUrl, 'http://127.0.0.1:3888');
   assert.equal(seen.dryRun, false);
 });
 
 await test('执行接口：写状态里的 lastSetupAt / lastSetupOk', async () => {
-  const state = { fixedPort: 40260 };
+  const state = { fixedPort: 40260, httpsPort: 40261 };
   await handlePaneFetch(
     new Request('http://127.0.0.1/api/connector/pane/setup/run', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),

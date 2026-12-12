@@ -1,9 +1,9 @@
 ---
-name: connector-suite
+name: connector-suite-dsh
 description: |
   读写用户已经打开的 WPS 表格/文字、Excel/Word 文档。
   触发条件：用户说"读一下这个表格/文档""改一下 A1 到 B10""把这个文档排版""在文档里插入一段文字/表格""格式化这个表""保存文档"，或者提到 WPS、Office、Excel、Word、表格、文档并且本机装了连接器插件。
-  必须按本技能的标准顺序做：先列文档 → 没绑就绑 → 再读写 → 写完回读核对。不要跳过绑定直接调读写工具，不要去翻文件系统找文档。
+  必须按本技能的标准顺序做：先列文档 → 仅在用户明确授权时绑定 → 再读写 → 写完回读核对。不要跳过绑定直接调读写工具，不要去翻文件系统找文档。
 ---
 
 # 连接器：读写打开着的 WPS / Office 文档
@@ -33,7 +33,7 @@ WPS 工具只用本插件独立名称 `connector_suite_et_*` 和 `connector_suit
 
 ### 第 2 步：绑定
 
-目标文档的 `boundToThisThread` 是 `false` 时，调 `connector_suite_bind_document`，传 `sessionId` 和 `threadTitle`（用对话标题，没有就省略）。
+目标文档的 `boundToThisThread` 是 `false` 时，仅在用户明确授权绑定该文档后调用 `connector_suite_bind_document`，传 `sessionId` 和 `threadTitle`（用对话标题，没有就省略）。否则不要绑定或读写。
 
 绑定是**每个文档各自绑的**，绑新的不会顶掉已经绑好的。要换绑别的文档，直接绑那个就行，不用先解绑。
 

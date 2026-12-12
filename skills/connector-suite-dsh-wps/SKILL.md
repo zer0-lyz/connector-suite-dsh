@@ -1,5 +1,5 @@
 ---
-name: wps-connector
+name: connector-suite-dsh-wps
 description: |
   只操作 WPS 表格和 WPS 文字（不碰 Excel / Word）。当用户明确说 WPS、或者打开的文档 host 是 wps 时用。
   触发条件：用户说"WPS 表格""WPS 文字""WPS 里这个表""WPS 文档排版"，或 `connector_suite_list_documents` 返回的 `host` 是 `wps`。
@@ -24,7 +24,7 @@ description: |
 
 0. **用户已经在面板里点过「绑定」的文档不用再绑**，直接从第 3 步开始。拿不准时先调一次 `connector_suite_list_documents`，看 `boundToThisThread`。
 1. 调 `connector_suite_list_documents`，找出 `host` 是 `wps` 的文档。
-2. 没绑到本对话就调 `connector_suite_bind_document`（带 `sessionId`）。
+2. 尚未绑定时，仅在用户明确授权绑定该文档后调用 `connector_suite_bind_document`（带 `sessionId`）；否则不要绑定或读写。
 3. 用 `connector_suite_et_*` / `connector_suite_wpp_*` 工具读写；绑了多个文档时每个调用都带 `sessionId`。
 4. 写完回读核对。
 

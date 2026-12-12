@@ -1,16 +1,16 @@
 // 一键配置：把原来安装器里的三步（证书、Office 加载项清单、WPS 加载项注册）搬进插件。
 // 设计原则：
 //   1. 幂等。重复执行不产生副作用，已是目标状态就报告"无需改动"。
-//   2. 每一步都先备份，失败不影响原状。
-//   3. 只做本机用户目录内的写入，不碰系统级位置。需要管理员权限的动作不代劳，改为回报给用户。
-//   4. 所有地址都从参数传入，不写死，方便以后把页面和接口搬进插件时改端口。
+//   2. 校验目标并备份需要覆盖的内容；跨步骤或跨进程失败可能留下部分结果，必须如实报告。
+//   3. 只写本机用户目录并尝试登录钥匙串信任；如需额外授权则提示用户。
+//   4. Office 目标固定绑定本插件的本机 HTTPS 地址，WPS 目标须由调用入口验证。
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { join, basename } from 'node:path';
-import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile, copyFile, readdir, rename, mkdtemp, unlink } from 'node:fs/promises';
+import { join, basename, dirname, resolve, isAbsolute } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { mkdir, readFile, writeFile, copyFile, readdir, rename, mkdtemp, unlink, chmod, rm, lstat } from 'node:fs/promises';
 
 const run = promisify(execFile);
 
@@ -31,10 +31,28 @@ const LEGACY_OFFICE_BASE_URLS = [
  * 按主目录算出所有目标位置。
  * 主目录可以覆盖（测试时指向临时目录），这样真实写入逻辑也能离线验证。
  */
-export function resolvePaths(home = homedir()) {
+export function resolvePaths(home) {
+  const explicitHome = home !== undefined;
+  home ||= homedir();
+  const override = !explicitHome && process.env.CONNECTOR_SUITE_DSH_CERT_DIR;
+  if (override && !isAbsolute(override)) throw new Error('CONNECTOR_SUITE_DSH_CERT_DIR 必须为绝对路径');
+  const certDir = override ? resolve(override) : join(home, '.local/share/connector-suite-dsh/certs');
+  const legacy = resolve(home, '.local/share/office-connector');
+  let ancestor = certDir;
+  while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) ancestor = dirname(ancestor);
+  const canonical = resolve(realpathSync(ancestor), certDir.slice(ancestor.length).replace(/^\/+/, ''));
+  let legacyAncestor = legacy;
+  while (!existsSync(legacyAncestor) && dirname(legacyAncestor) !== legacyAncestor) legacyAncestor = dirname(legacyAncestor);
+  const canonicalLegacy = resolve(realpathSync(legacyAncestor), legacy.slice(legacyAncestor.length).replace(/^\/+/, ''));
+  if (canonical === canonicalLegacy || canonical.startsWith(`${canonicalLegacy}/`)) throw new Error('拒绝使用旧版 Office Connector 证书目录');
+  const dedicatedPath = join(home, '.local/share/connector-suite-dsh');
+  let dedicatedAncestor = dedicatedPath;
+  while (!existsSync(dedicatedAncestor) && dirname(dedicatedAncestor) !== dedicatedAncestor) dedicatedAncestor = dirname(dedicatedAncestor);
+  const dedicatedRoot = resolve(realpathSync(dedicatedAncestor), dedicatedPath.slice(dedicatedAncestor.length).replace(/^\/+/, ''));
+  if (canonical !== join(dedicatedRoot, 'certs')) throw new Error('证书目录必须为本插件专属 certs 目录，不得指向其他路径');
   return {
     home,
-    certDir: join(home, '.local/share/office-connector/certs'),
+    certDir,
     certBackupRoot: join(home, 'Library/Application Support/Connector Suite/backups/office-certs'),
     officeWef: [
       join(home, 'Library/Containers/com.microsoft.Excel/Data/Documents/wef'),
@@ -45,7 +63,8 @@ export function resolvePaths(home = homedir()) {
   };
 }
 
-const paths = resolvePaths();
+const OFFICE_ID = 'd3b27f09-502e-4677-a0e9-906c2b135de5';
+const OFFICE_FILE = 'connector-suite-dsh.xml';
 
 const stamp = () => new Date().toISOString().replace(/[:.]/g, '-');
 const shortStamp = () => new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12);
@@ -74,8 +93,8 @@ async function backupFile(path, backupDir) {
 const CERT_FILES = ['localhost-key.pem', 'localhost.pem', 'office-connector-rootCA-key.pem', 'office-connector-rootCA.pem'];
 
 /** 检查证书是否齐全、私钥与证书是否配对、证书链是否有效、是否快过期。 */
-async function inspectCert() {
-  const dir = paths.certDir;
+async function inspectCert(home, certDir) {
+  const dir = certDir || resolvePaths(home).certDir;
   const key = join(dir, 'localhost-key.pem');
   const cert = join(dir, 'localhost.pem');
   const caKey = join(dir, 'office-connector-rootCA-key.pem');
@@ -111,30 +130,41 @@ async function inspectCert() {
   return { state: trusted.ok ? 'ready' : 'untrusted', reason: trusted.ok ? null : '系统尚未信任该证书' };
 }
 
-/** 生成根证书和 localhost 证书。已有且有效时跳过。 */
-async function ensureCertMaterial() {
-  const dir = paths.certDir;
-  await mkdir(dir, { recursive: true });
-  const key = join(dir, 'localhost-key.pem');
-  const cert = join(dir, 'localhost.pem');
-  const caKey = join(dir, 'office-connector-rootCA-key.pem');
-  const caCert = join(dir, 'office-connector-rootCA.pem');
-  const csr = join(dir, 'localhost.csr');
-  const conf = join(dir, 'localhost-openssl.cnf');
-  const ext = join(dir, 'localhost-v3.ext');
+const OWNED_CERT_ENTRIES = new Set([...CERT_FILES, 'localhost.csr', 'localhost-openssl.cnf', 'localhost-v3.ext', 'office-connector-rootCA.srl']);
 
-  const before = await inspectCert();
-  if (before.state === 'ready' || before.state === 'untrusted') return { generated: false, state: before.state };
-
-  // 现有材料不完整或不匹配：整体挪到备份目录，避免新旧混用
-  if (before.state === 'invalid') {
-    const backupDir = join(paths.certBackupRoot, `${stamp()}-invalid`);
-    await mkdir(backupDir, { recursive: true });
-    for (const f of [...CERT_FILES, 'localhost.csr', 'office-connector-rootCA.srl']) {
-      const p = join(dir, f);
-      if (existsSync(p)) await rename(p, join(backupDir, f));
+/** 检查目标证书目录是否为非符号链接目录，且仅含本插件自有普通文件。 */
+async function verifyOwnedCertDir(dir) {
+  let st;
+  try { st = await lstat(dir); } catch (e) { if (e?.code === 'ENOENT') return { exists: false, ok: true }; throw e; }
+  if (st.isSymbolicLink() || !st.isDirectory()) return { exists: true, ok: false, reason: '证书目录为符号链接或非目录，拒绝替换' };
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!OWNED_CERT_ENTRIES.has(entry.name) || entry.isSymbolicLink() || !entry.isFile()) {
+      return { exists: true, ok: false, reason: '证书目录包含非本插件文件，拒绝替换目录' };
     }
   }
+  return { exists: true, ok: true };
+}
+
+/** 生成根证书和 localhost 证书。已有且有效时跳过。 */
+async function ensureCertMaterial(home) {
+  const paths = resolvePaths(home);
+  const dir = paths.certDir;
+  const before = await inspectCert(home);
+  if (before.state === 'ready' || before.state === 'untrusted') return { generated: false, state: before.state };
+  const preCheck = await verifyOwnedCertDir(dir);
+  if (!preCheck.ok) return { generated: false, state: 'error', reason: preCheck.reason };
+  await mkdir(dirname(dir), { recursive: true, mode: 0o700 });
+  const stage = await mkdtemp(join(dirname(dir), '.connector-suite-cert-'));
+  await chmod(stage, 0o700);
+  try {
+  const key = join(stage, 'localhost-key.pem');
+  const cert = join(stage, 'localhost.pem');
+  const caKey = join(stage, 'office-connector-rootCA-key.pem');
+  const caCert = join(stage, 'office-connector-rootCA.pem');
+  const csr = join(stage, 'localhost.csr');
+  const conf = join(stage, 'localhost-openssl.cnf');
+  const ext = join(stage, 'localhost-v3.ext');
 
   await writeFile(conf, `[req]\ndefault_bits = 2048\nprompt = no\ndefault_md = sha256\ndistinguished_name = dn\n\n[dn]\nCN = localhost\n`);
   await writeFile(ext, `[v3_req]\nsubjectAltName = @alt_names\nkeyUsage = digitalSignature, keyEncipherment\nextendedKeyUsage = serverAuth\nbasicConstraints = CA:FALSE\n\n[alt_names]\nDNS.1 = localhost\nIP.1 = 127.0.0.1\nIP.2 = ::1\n`);
@@ -150,18 +180,39 @@ async function ensureCertMaterial() {
     if (!r.ok) return { generated: false, state: 'error', reason: `${cmd} 失败：${r.stderr.trim().slice(0, 200)}` };
   }
 
-  await tryRun('chmod', ['600', caKey, key]);
-  await tryRun('chmod', ['644', caCert, cert]);
+  await chmod(caKey, 0o600); await chmod(key, 0o600);
+  await chmod(caCert, 0o644); await chmod(cert, 0o644);
 
-  const after = await inspectCert();
+  const after = await inspectCert(home, stage);
   if (after.state === 'invalid' || after.state === 'missing') return { generated: true, state: 'error', reason: `生成后校验未通过：${after.reason || '材料缺失'}` };
-  return { generated: true, state: after.state };
+  // 再次核验目标目录状态，缩短 TOCTOU 窗口并在移入隔离备份目录后二次校验。
+  const reCheck = await verifyOwnedCertDir(dir);
+  if (!reCheck.ok) return { generated: false, state: 'error', reason: reCheck.reason };
+  let backupDir = null;
+  if (reCheck.exists) {
+    await mkdir(paths.certBackupRoot, { recursive: true, mode: 0o700 });
+    const backupHolder = await mkdtemp(join(paths.certBackupRoot, 'previous-'));
+    await chmod(backupHolder, 0o700);
+    backupDir = join(backupHolder, 'certs');
+    await rename(dir, backupDir);
+    const postMoveCheck = await verifyOwnedCertDir(backupDir);
+    if (!postMoveCheck.ok) {
+      await rename(backupDir, dir);
+      await rm(backupHolder, { recursive: true, force: true });
+      return { generated: false, state: 'error', reason: postMoveCheck.reason };
+    }
+  }
+  try { await rename(stage, dir); }
+  catch (error) { if (backupDir && !existsSync(dir)) await rename(backupDir, dir); throw error; }
+  return { generated: true, state: after.state, backupDir };
+  } finally { await rm(stage, { recursive: true, force: true }); }
 }
 
 /** 尝试在登录钥匙串里信任根证书。不代劳需要管理员密码的动作。 */
-async function trustCert() {
+async function trustCert(home) {
+  const paths = resolvePaths(home);
   const caCert = join(paths.certDir, 'office-connector-rootCA.pem');
-  const loginKeychain = join(homedir(), 'Library/Keychains/login.keychain-db');
+  const loginKeychain = join(paths.home, 'Library/Keychains/login.keychain-db');
   const r = await tryRun('security', ['add-trusted-cert', '-d', '-r', 'trustRoot', '-k', loginKeychain, caCert]);
   const verify = await tryRun('security', ['verify-cert', '-c', join(paths.certDir, 'localhost.pem'), '-p', 'ssl', '-s', 'localhost']);
   if (verify.ok) return { ok: true, method: 'login-keychain' };
@@ -198,43 +249,70 @@ function applyManifestBase(text, toBase) {
   return text.replace(new RegExp(pattern, 'g'), toBase);
 }
 
-export async function installOfficeManifest({ manifestText, officeBaseUrl, home }) {
+export async function installOfficeManifest({ manifestText, officeBaseUrl = DEFAULT_OFFICE_BASE_URL, home, dryRun = false }) {
   const p = resolvePaths(home);
-  const addinId = ADDIN_ID_RE.exec(manifestText)?.[1]?.trim();
-  if (!addinId) return { ok: false, reason: '清单文件里找不到 <Id>' };
-  const text = applyManifestBase(manifestText, officeBaseUrl);
+  let u; try { u = new URL(officeBaseUrl); } catch { u = null; }
+  if (!u || u.protocol !== 'https:' || u.hostname !== 'localhost' || Number(u.port || 443) !== 40261 || u.username || u.password || u.pathname !== '/' || u.search || u.hash) return { ok: false, reason: 'Office 地址必须为 https://localhost:40261' };
+  const matches = [...String(manifestText || '').matchAll(/<Id>\s*([^<]+)\s*<\/Id>/gi)];
+  if (matches.length !== 1 || !/^[0-9a-f-]{36}$/i.test(matches[0][1].trim())) return { ok: false, reason: '清单 Id 无效或不唯一' };
+  const text = applyManifestBase(manifestText.replace(matches[0][0], `<Id>${OFFICE_ID}</Id>`), officeBaseUrl);
   const results = [];
-
+  // Preflight all locations before modifying any of them. Never move or overwrite foreign manifests.
   for (const dir of p.officeWef) {
-    await mkdir(dir, { recursive: true });
-    const target = join(dir, 'office-connector.xml');
-    const backupDir = join(dir, 'office-connector-backup', stamp());
-
-    // 同 Id 的其它清单先挪走，避免 Office 报重复加载项
-    const moved = [];
-    for (const file of await readdir(dir)) {
-      if (!file.toLowerCase().endsWith('.xml')) continue;
-      const candidate = join(dir, file);
-      if (candidate === target) continue;
-      const candidateText = await readFile(candidate, 'utf8');
-      if (ADDIN_ID_RE.exec(candidateText)?.[1]?.trim() !== addinId) continue;
-      await mkdir(backupDir, { recursive: true });
-      await rename(candidate, join(backupDir, basename(candidate)));
-      moved.push(file);
+    const target = join(dir, OFFICE_FILE);
+    const files = existsSync(dir) ? await readdir(dir) : [];
+    for (const file of files.filter((f) => f.toLowerCase().endsWith('.xml'))) {
+      const existing = await readFile(join(dir, file), 'utf8');
+      const id = ADDIN_ID_RE.exec(existing)?.[1]?.trim();
+      if (file !== OFFICE_FILE && id?.toLowerCase() === OFFICE_ID) return { ok: false, reason: `独立加载项 Id 已被其他清单占用：${file}` };
+      if (file === OFFICE_FILE && id?.toLowerCase() !== OFFICE_ID) return { ok: false, reason: `目标清单不属于本插件：${file}` };
     }
-
-    const unchanged = existsSync(target) && (await readFile(target, 'utf8')) === text;
-    if (unchanged && moved.length === 0) {
-      results.push({ dir, changed: false, note: '已是目标状态' });
-      continue;
-    }
-    if (!unchanged) {
-      await backupFile(target, join(dir, 'office-connector-backup', stamp()));
-      await writeFile(target, text);
-    }
-    results.push({ dir, changed: true, movedDuplicates: moved });
+    const before = await readOptional(target);
+    results.push({ dir, target, before, changed: before !== text });
   }
-  return { ok: true, addinId, results };
+  const written = [];
+  const applied = [];
+  async function rollbackOfficeManifests() {
+    const rolledBack = [];
+    const rollbackErrors = [];
+    for (const prev of applied.reverse()) {
+      try {
+        if (prev.before !== null) await atomicWpsWrite(prev.dir, prev.target, prev.before);
+        else await unlink(prev.target);
+        rolledBack.push(prev.target);
+      } catch (err) {
+        rollbackErrors.push({ target: prev.target, reason: err.message });
+      }
+    }
+    return { rolledBack, rollbackErrors };
+  }
+  if (!dryRun) for (const item of results) {
+    if (!item.changed) continue;
+    try {
+      await mkdir(item.dir, { recursive: true });
+      try {
+        if ((await lstat(item.target)).isSymbolicLink()) {
+          const rb = await rollbackOfficeManifests();
+          return { ok: false, reason: `拒绝覆盖符号链接清单：${item.target}`, written: rb.rollbackErrors.length ? written : [], ...rb };
+        }
+      } catch (e) { if (e?.code !== 'ENOENT') throw e; }
+      if (await readOptional(item.target) !== item.before) {
+        const rb = await rollbackOfficeManifests();
+        return { ok: false, reason: 'Office 清单在配置期间已变化', written: rb.rollbackErrors.length ? written : [], ...rb };
+      }
+      if (item.before !== null) {
+        const backup = await mkdtemp(join(item.dir, 'connector-suite-dsh-backup-'));
+        await writeFile(join(backup, OFFICE_FILE), item.before, { flag: 'wx' });
+      }
+      await atomicWpsWrite(item.dir, item.target, text);
+      applied.push(item);
+      written.push(item.target);
+    } catch (error) {
+      const rb = await rollbackOfficeManifests();
+      return { ok: false, reason: `Office 清单写入失败：${error.message}`, written: rb.rollbackErrors.length ? written : [], ...rb };
+    }
+  }
+  return { ok: true, addinId: OFFICE_ID, written, results: results.map(({before, target, ...r}) => r) };
 }
 
 // ───────────────────────── 第 3 步：WPS 加载项注册 ─────────────────────────
@@ -278,7 +356,7 @@ async function atomicWpsWrite(dir, path, text) {
 }
 
 // 写入前先完整解析和备份；无法判断所有权或格式损坏时保留原文并停止。
-export async function installWpsAddin({ wpsAddinUrl, home, testHooks }) {
+export async function installWpsAddin({ wpsAddinUrl, home, testHooks, dryRun = false }) {
   const p = resolvePaths(home);
   const dir = p.wpsJsaddons;
   const base = normalizeWpsUrl(wpsAddinUrl);
@@ -337,6 +415,7 @@ export async function installWpsAddin({ wpsAddinUrl, home, testHooks }) {
   const publishChanged = publishAfter !== publishBefore;
   const authChanged = authAfter !== authBefore;
   if (!publishChanged && !authChanged) return { ok: true, dir, backupDir: null, publishChanged, authChanged };
+  if (dryRun) return { ok: true, dir, backupDir: null, publishChanged, authChanged, dryRun: true };
   await mkdir(dir, { recursive: true });
   await mkdir(p.wpsBackupRoot, { recursive: true });
   const backupDir = await mkdtemp(join(p.wpsBackupRoot, `${shortStamp()}-`));
@@ -385,18 +464,26 @@ export async function installWpsAddin({ wpsAddinUrl, home, testHooks }) {
  * @param opts.manifestText   Office 加载项清单内容
  * @param opts.dryRun         只检查不写入
  */
-export async function runSetup(opts = {}) {
+async function runSetupUnlocked(opts = {}) {
+  if (process.platform !== 'darwin') return { ok: false, code: 'UNSUPPORTED_PLATFORM', reason: '本配置仅支持 macOS' };
   const officeBaseUrl = opts.officeBaseUrl || DEFAULT_OFFICE_BASE_URL;
   const wpsAddinUrl = opts.wpsAddinUrl || DEFAULT_WPS_ADDIN_URL;
   const dryRun = opts.dryRun === true;
+  if (opts.scope !== 'wps') {
+    let u; try { u = new URL(officeBaseUrl); } catch { u = null; }
+    if (!u || u.protocol !== 'https:' || u.hostname !== 'localhost' || Number(u.port || 443) !== 40261 || u.username || u.password || u.pathname !== '/' || u.search || u.hash)
+      return { ok: false, code: 'OFFICE_REGISTRATION_TARGET_MISMATCH', reason: 'Office 地址必须为 https://localhost:40261' };
+  }
   const steps = [];
   const manual = [];
+  const paths = resolvePaths(opts.home);
 
   // WPS-only 必须在任何证书或 Office 检查前返回。
   if (opts.scope === 'wps') {
     const p = resolvePaths(opts.home);
     if (dryRun) {
-      steps.push({ step: 'WPS 加载项', changed: false, note: `将写入 ${p.wpsJsaddons}，地址 ${wpsAddinUrl}` });
+      const r = await installWpsAddin({ home: opts.home, wpsAddinUrl, dryRun: true });
+      steps.push({ step: 'WPS 加载项', changed: false, ok: r.ok, note: r.ok ? `预检通过：${p.wpsJsaddons}` : r.reason });
     } else {
       const r = await installWpsAddin({ wpsAddinUrl, home: opts.home });
       steps.push({ step: 'WPS 加载项', changed: Boolean(r.publishChanged || r.authChanged), ok: r.ok, note: r.ok ? `publish.xml ${r.publishChanged ? '已更新' : '无需改动'}，authaddin.json ${r.authChanged ? '已更新' : '无需改动'}` : r.reason });
@@ -405,8 +492,15 @@ export async function runSetup(opts = {}) {
     return { ok: !steps.some((s) => s.ok === false), scope: 'wps', dryRun, wpsAddinUrl, steps, manual };
   }
 
+  // Validate both shared-host targets before any certificate or registration writes.
+  const officePreflight = await installOfficeManifest({ manifestText: opts.manifestText, officeBaseUrl, home: opts.home, dryRun: true });
+  const wpsPreflight = await installWpsAddin({ wpsAddinUrl, home: opts.home, dryRun: true });
+  if (!officePreflight.ok || !wpsPreflight.ok) return { ok: false, dryRun, steps: [
+    { step: 'Office 预检', ok: officePreflight.ok, note: officePreflight.reason || '通过' },
+    { step: 'WPS 预检', ok: wpsPreflight.ok, note: wpsPreflight.reason || '通过' },
+  ], manual };
   // 1. 证书
-  const certBefore = await inspectCert();
+  const certBefore = await inspectCert(opts.home);
   if (dryRun) {
     steps.push({ step: '证书', changed: false, state: certBefore.state, note: certBefore.reason || '检查完成' });
     if (certBefore.state === 'untrusted' || certBefore.state === 'missing' || certBefore.state === 'invalid') {
@@ -415,22 +509,24 @@ export async function runSetup(opts = {}) {
   } else if (certBefore.state === 'ready') {
     steps.push({ step: '证书', changed: false, state: 'ready', note: '已就绪且已被系统信任' });
   } else {
-    const material = await ensureCertMaterial();
+    const material = await ensureCertMaterial(opts.home);
     if (material.state === 'error') {
       steps.push({ step: '证书', changed: false, ok: false, state: 'error', note: material.reason });
       manual.push(`证书生成失败：${material.reason}`);
     } else if (material.state === 'ready') {
       steps.push({ step: '证书', changed: material.generated, state: 'ready', note: material.generated ? '已生成并已被信任' : '已就绪' });
     } else {
-      const trust = await trustCert();
+      const trust = await trustCert(opts.home);
       if (trust.ok) {
         steps.push({ step: '证书', changed: true, state: 'ready', note: '已在登录钥匙串中信任' });
       } else {
         steps.push({ step: '证书', changed: material.generated, ok: false, state: 'untrusted', note: trust.reason });
-        manual.push('证书需要管理员权限才能信任：在终端执行 sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/.local/share/office-connector/certs/office-connector-rootCA.pem');
+        manual.push(`请检查并手动信任独立根证书：${join(paths.certDir, 'office-connector-rootCA.pem')}`);
       }
     }
   }
+
+  if (!dryRun && steps.some((s) => s.ok === false)) return { ok: false, dryRun, officeBaseUrl, wpsAddinUrl, steps, manual };
 
   // 2. Office 清单
   if (!opts.manifestText) {
@@ -438,22 +534,33 @@ export async function runSetup(opts = {}) {
   } else if (dryRun) {
     steps.push({ step: 'Office 加载项', changed: false, note: `将写入 ${paths.officeWef.length} 个目录，地址 ${officeBaseUrl}` });
   } else {
-    const r = await installOfficeManifest({ manifestText: opts.manifestText, officeBaseUrl });
-    steps.push({ step: 'Office 加载项', changed: r.ok ? r.results.some((x) => x.changed) : false, ok: r.ok, note: r.ok ? `清单 ${r.addinId} 已就位` : r.reason, detail: r.results });
+    const r = await installOfficeManifest({ manifestText: opts.manifestText, officeBaseUrl, home: opts.home });
+    steps.push({ step: 'Office 加载项', changed: r.ok ? r.results.some((x) => x.changed) : Boolean(r.written?.length), ok: r.ok, note: r.ok ? `清单 ${r.addinId} 已就位` : `${r.reason}${r.written?.length ? `；已写入 ${r.written.length} 处，未自动回滚` : ''}`, detail: r.ok ? r.results : { written: r.written || [] } });
     if (r.ok) manual.push('打开 Excel 或 Word，在"插入 → 加载项"里找到 Office Connector 并点信任');
   }
+
+  if (!dryRun && steps.some((s) => s.ok === false)) return { ok: false, dryRun, officeBaseUrl, wpsAddinUrl, steps, manual };
 
   // 3. WPS 注册
   if (dryRun) {
     steps.push({ step: 'WPS 加载项', changed: false, note: `将写入 ${paths.wpsJsaddons}，地址 ${wpsAddinUrl}` });
   } else {
-    const r = await installWpsAddin({ wpsAddinUrl });
+    const r = await installWpsAddin({ wpsAddinUrl, home: opts.home });
     steps.push({ step: 'WPS 加载项', changed: r.publishChanged || r.authChanged, ok: r.ok, note: r.ok ? `publish.xml ${r.publishChanged ? '已更新' : '无需改动'}，authaddin.json ${r.authChanged ? '已更新' : '无需改动'}` : r.reason });
     if (r.ok) manual.push('完全退出 WPS 再重新打开，在"工具 → 开发工具 → 加载项"里启用');
   }
 
+  if (!dryRun) manual.push('证书生成或更新后，请重启插件或 DSH 以重新启动 HTTPS 监听；完成后再次检查状态。');
   const failed = steps.filter((s) => s.ok === false);
   return { ok: failed.length === 0, dryRun, officeBaseUrl, wpsAddinUrl, steps, manual };
+}
+
+// In-process serialization protects tool and panel entry points in this process.
+let setupTail = Promise.resolve();
+export function runSetup(opts = {}) {
+  const result = setupTail.then(() => runSetupUnlocked(opts));
+  setupTail = result.catch(() => {});
+  return result;
 }
 
 /** 只检查当前状态，不做任何写入。给状态工具用。 */
@@ -466,15 +573,24 @@ export async function inspectSetup(opts = {}) {
     try {
       const data = JSON.parse(await readFile(wpsAuth, 'utf8'));
       const base = (opts.wpsAddinUrl || DEFAULT_WPS_ADDIN_URL).replace(/\/$/, '');
-      wpsRegistered = ['et', 'wps'].every((s) => Object.values(data?.[s] || {}).some((item) => item?.name === WPS_DEFS[s].name && item.path === base));
+      const xml = await readOptional(wpsPublish);
+      const valid = xml && await validWpsXml(xml);
+      wpsRegistered = Boolean(valid && ['et', 'wps'].every((section) => {
+        const def = WPS_DEFS[section];
+        const key = wpsItemKey(def.name, base);
+        const item = data?.[section]?.[key];
+        const entries = [...xml.matchAll(/<jspluginonline\b[^>]*\/>/g)].filter(([entry]) => entry.includes(`name="${def.name}"`) && entry.includes(`url="${xmlEscape(base)}/"`) && entry.includes(`type="${section}"`) && entry.includes('enable="enable"'));
+        return entries.length === 1 && item?.name === def.name && item.path === base && item.enable === true && String(data[section].namelist || '').split(';').includes(key);
+      }));
     } catch { wpsRegistered = false; }
   }
   const wps = { publishExists: existsSync(wpsPublish), authExists: existsSync(wpsAuth), registered: wpsRegistered };
   if (opts.scope === 'wps') return { scope: 'wps', wps };
-  const cert = await inspectCert();
-  const office = p.officeWef.map((dir) => ({
+  const cert = await inspectCert(opts.home);
+  const expectedManifest = opts.manifestText ? applyManifestBase(opts.manifestText.replace(ADDIN_ID_RE, `<Id>${OFFICE_ID}</Id>`), opts.officeBaseUrl || DEFAULT_OFFICE_BASE_URL) : null;
+  const office = await Promise.all(p.officeWef.map(async (dir) => ({
     dir,
-    installed: existsSync(join(dir, 'office-connector.xml')),
-  }));
+    installed: expectedManifest !== null && (await readOptional(join(dir, OFFICE_FILE))) === expectedManifest,
+  })));
   return { certificate: cert, office, wps };
 }

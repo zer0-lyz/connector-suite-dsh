@@ -2,11 +2,11 @@
 // 真实写入会改用户的 Office/WPS 配置，所以测试全部在临时主目录里做，不碰真实位置。
 // 运行：node test/setup.test.mjs
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile, rm, readdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm, readdir, symlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { rewriteManifestBase, wpsItemKey, installOfficeManifest, installWpsAddin, inspectSetup, resolvePaths } from '../setup.js';
+import { join, dirname } from 'node:path';
+import { rewriteManifestBase, wpsItemKey, installOfficeManifest, installWpsAddin, inspectSetup, resolvePaths, runSetup } from '../setup.js';
 
 let passed = 0;
 async function test(name, fn) {
@@ -26,6 +26,12 @@ const manifestText = `<?xml version="1.0"?>
   <IconUrl DefaultValue="https://localhost:40116/addin/assets/icon-32.png" />
   <SourceLocation DefaultValue="https://localhost:40116/addin/taskpane.html" />
 </OfficeApp>`;
+
+await test('缺少预期清单时不得将缺失文件误报为已安装', async () => {
+  const status = await inspectSetup({ home });
+  assert.ok(status.office.length > 0);
+  assert.ok(status.office.every((entry) => entry.installed === false));
+});
 
 console.log('清单地址改写');
 
@@ -48,47 +54,46 @@ await test('地址里的点号不会被当成通配符', async () => {
 console.log('Office 清单写入');
 
 await test('首次写入两个目录，内容为改写后的地址', async () => {
-  const r = await installOfficeManifest({ manifestText, officeBaseUrl: 'https://localhost:40260', home });
+  const r = await installOfficeManifest({ manifestText, officeBaseUrl: 'https://localhost:40261', home });
   assert.equal(r.ok, true);
-  assert.equal(r.addinId, ID);
+  assert.equal(r.addinId, 'd3b27f09-502e-4677-a0e9-906c2b135de5');
   assert.equal(r.results.length, 2);
   for (const dir of p.officeWef) {
-    const text = await readFile(join(dir, 'office-connector.xml'), 'utf8');
-    assert.ok(text.includes('40260/addin/taskpane.html'));
+    const text = await readFile(join(dir, 'connector-suite-dsh.xml'), 'utf8');
+    assert.ok(text.includes('40261/addin/taskpane.html'));
     assert.equal(text.includes('40116'), false);
   }
 });
 
 await test('重复执行不改动（幂等）', async () => {
-  const r = await installOfficeManifest({ manifestText, officeBaseUrl: 'https://localhost:40260', home });
+  const r = await installOfficeManifest({ manifestText, officeBaseUrl: 'https://localhost:40261', home });
   assert.equal(r.ok, true);
   assert.equal(r.results.every((x) => x.changed === false), true);
 });
 
 await test('换地址时旧文件被备份', async () => {
-  const r = await installOfficeManifest({ manifestText, officeBaseUrl: 'https://localhost:40300', home });
+  const r = await installOfficeManifest({ manifestText: manifestText.replace('taskpane.html', 'new-taskpane.html'), officeBaseUrl: 'https://localhost:40261', home });
   assert.equal(r.results.every((x) => x.changed === true), true);
   for (const dir of p.officeWef) {
-    const text = await readFile(join(dir, 'office-connector.xml'), 'utf8');
-    assert.ok(text.includes('40300'));
-    const backups = await readdir(join(dir, 'office-connector-backup'));
-    assert.ok(backups.length >= 1, '应当有备份目录');
+    const text = await readFile(join(dir, 'connector-suite-dsh.xml'), 'utf8');
+    assert.ok(text.includes('new-taskpane.html'));
+    const backups = await readdir(dir);
+    assert.ok(backups.some((name) => name.startsWith('connector-suite-dsh-backup-')), '应当有备份目录');
   }
 });
 
-await test('同 Id 的其它清单被挪走，不留重复', async () => {
+await test('旧版同 Id 清单不被改动', async () => {
   const dir = p.officeWef[0];
+  await writeFile(join(dir, 'office-connector.xml'), manifestText);
   await writeFile(join(dir, 'duplicate.xml'), manifestText);
-  await writeFile(join(dir, 'other-addin.xml'), '<OfficeApp><Id>AAAAAAAA-0000-0000-0000-000000000000</Id></OfficeApp>');
-  const r = await installOfficeManifest({ manifestText, officeBaseUrl: 'https://localhost:40300', home });
-  const moved = r.results[0].movedDuplicates || [];
-  assert.deepEqual(moved, ['duplicate.xml']);
-  assert.equal(existsSync(join(dir, 'duplicate.xml')), false, '重复清单应被挪走');
-  assert.equal(existsSync(join(dir, 'other-addin.xml')), true, '别的加载项不应被动');
+  const r = await installOfficeManifest({ manifestText, officeBaseUrl: 'https://localhost:40261', home });
+  assert.equal(r.ok, true);
+  assert.equal(await readFile(join(dir, 'office-connector.xml'), 'utf8'), manifestText);
+  assert.equal(await readFile(join(dir, 'duplicate.xml'), 'utf8'), manifestText);
 });
 
 await test('缺少 Id 的清单被拒绝', async () => {
-  const r = await installOfficeManifest({ manifestText: '<OfficeApp></OfficeApp>', officeBaseUrl: 'https://localhost:40300', home });
+  const r = await installOfficeManifest({ manifestText: '<OfficeApp></OfficeApp>', officeBaseUrl: 'https://localhost:40261', home });
   assert.equal(r.ok, false);
 });
 
@@ -214,6 +219,52 @@ await test('与原安装脚本算法一致', async () => {
   const { createHash } = await import('node:crypto');
   const expected = createHash('sha256').update('wps_connector_wps_binding_v7|http://127.0.0.1:3891').digest('hex').slice(0, 32);
   assert.equal(wpsItemKey('wps_connector_wps_binding_v7', 'http://127.0.0.1:3891'), expected);
+});
+
+console.log('安全与原子回滚');
+
+await test('Office 清单第二个目录遇符号链接时拒绝并回滚首个目录', async () => {
+  const isoHome = join(root, 'office-rollback-home');
+  const isoPaths = resolvePaths(isoHome);
+  await mkdir(isoPaths.officeWef[0], { recursive: true });
+  await mkdir(isoPaths.officeWef[1], { recursive: true });
+  const originalFirst = '<OfficeApp><Id>d3b27f09-502e-4677-a0e9-906c2b135de5</Id><SourceLocation DefaultValue="https://localhost:40116/addin/taskpane.html" /></OfficeApp>';
+  await writeFile(join(isoPaths.officeWef[0], 'connector-suite-dsh.xml'), originalFirst);
+  const decoy = join(root, 'office-symlink-decoy.xml');
+  const decoyBody = '<OfficeApp><Id>d3b27f09-502e-4677-a0e9-906c2b135de5</Id><SourceLocation DefaultValue="https://localhost:40116/addin/taskpane.html" /></OfficeApp>';
+  await writeFile(decoy, decoyBody);
+  await symlink(decoy, join(isoPaths.officeWef[1], 'connector-suite-dsh.xml'));
+  const r = await installOfficeManifest({ manifestText, officeBaseUrl: 'https://localhost:40261', home: isoHome });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /符号链接/);
+  assert.deepEqual(r.written, []);
+  assert.equal(await readFile(join(isoPaths.officeWef[0], 'connector-suite-dsh.xml'), 'utf8'), originalFirst);
+  assert.equal(await readFile(decoy, 'utf8'), decoyBody);
+});
+
+await test('证书目录为符号链接时拒绝操作', async () => {
+  const isoHome = join(root, 'cert-symlink-home');
+  const isoPaths = resolvePaths(isoHome);
+  const realTarget = join(root, 'cert-symlink-target');
+  await mkdir(realTarget, { recursive: true });
+  await mkdir(dirname(isoPaths.certDir), { recursive: true });
+  await symlink(realTarget, isoPaths.certDir);
+  await assert.rejects(
+    () => runSetup({ home: isoHome, manifestText, officeBaseUrl: 'https://localhost:40261', wpsAddinUrl: 'http://127.0.0.1:40260' }),
+    /证书目录必须为本插件专属 certs 目录/,
+  );
+});
+
+await test('证书目录内包含符号链接文件时拒绝替换目录', async () => {
+  const isoHome = join(root, 'cert-file-symlink-home');
+  const isoPaths = resolvePaths(isoHome);
+  await mkdir(isoPaths.certDir, { recursive: true });
+  const decoy = join(root, 'cert-file-decoy.pem');
+  await writeFile(decoy, 'not-a-cert');
+  await symlink(decoy, join(isoPaths.certDir, 'localhost.pem'));
+  const r = await runSetup({ home: isoHome, manifestText, officeBaseUrl: 'https://localhost:40261', wpsAddinUrl: 'http://127.0.0.1:40260' });
+  assert.equal(r.ok, false);
+  assert.match(r.steps[0].note, /非本插件文件/);
 });
 
 await rm(root, { recursive: true, force: true });

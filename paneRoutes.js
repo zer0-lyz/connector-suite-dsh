@@ -8,7 +8,7 @@
 import { listDocuments, bindDocument, unbindDocument, listThreadBindings } from './bindTools.js';
 import { readDeepseekCatalog, resolveThreadIdentity } from './deepseekCatalog.js';
 import { inspectSetup, runSetup } from './setup.js';
-import { loadManifestText, checkWpsRegistrationTarget } from './setupTool.js';
+import { loadManifestText, checkWpsRegistrationTarget, checkOfficeRegistrationTarget } from './setupTool.js';
 
 const json = (status, body) => new Response(JSON.stringify(body), {
   status,
@@ -235,15 +235,20 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
 
     // 只读：当前配置到位情况。面板每次刷新都会调，所以不做任何写入。
     if (path === '/pane/setup/check' && method === 'GET') {
-      const status = await inspect({ wpsAddinUrl: config.wpsAddinUrl });
-      return json(200, { ok: true, ...summarizeSetup(status) });
+      const status = await inspect({ wpsAddinUrl: config.wpsAddinUrl, officeBaseUrl: config.officeBaseUrl, manifestText: await loadManifest() });
+      const summary = summarizeSetup(status);
+      const wpsTarget = checkWpsRegistrationTarget(state, config.wpsAddinUrl);
+      const officeTarget = checkOfficeRegistrationTarget(state, config.officeBaseUrl);
+      return json(200, { ok: true, ...summary, ready: summary.ready && wpsTarget.ok && officeTarget.ready === true, wpsTarget, officeTarget });
     }
 
     // 执行一键配置。dryRun 只预览不写，面板先跑一次预览给用户看再确认。
     if (path === '/pane/setup/run' && method === 'POST') {
       const body = await readJson(request);
       const target = checkWpsRegistrationTarget(state, config.wpsAddinUrl);
+      const officeTarget = checkOfficeRegistrationTarget(state, config.officeBaseUrl);
       if (body?.dryRun !== true && !target.ok) return fail(409, target.code, target.message);
+      if (body?.dryRun !== true && !officeTarget.ok) return fail(409, officeTarget.code, officeTarget.message);
       const manifestText = await loadManifest();
       if (!manifestText) {
         return fail(500, 'MANIFEST_MISSING', '插件目录里找不到 assets/office/manifest.xml，无法写入 Office 加载项清单');
@@ -254,12 +259,16 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
         manifestText,
         dryRun: body?.dryRun === true,
       });
+      if (body?.dryRun !== true && result.steps?.some((s) => s.step === '证书' && s.changed)) state.httpsRestartRequired = true;
       if (!target.ok) result.wpsTargetWarning = target;
       state.lastSetupAt = new Date().toISOString();
       state.lastSetupOk = result.ok;
       // manual 里是需要用户自己做的动作（点信任、退出重开 WPS、证书要管理员权限），
       // 原样交给面板去显示。
-      return json(200, { ...result, summary: summarizeSetup(await inspect({ wpsAddinUrl: config.wpsAddinUrl })) });
+      const summary = summarizeSetup(await inspect({ wpsAddinUrl: config.wpsAddinUrl, officeBaseUrl: config.officeBaseUrl, manifestText }));
+      const currentOfficeTarget = checkOfficeRegistrationTarget(state, config.officeBaseUrl);
+      if (!currentOfficeTarget.ready) result.officeTargetWarning = currentOfficeTarget;
+      return json(200, { ...result, summary: { ...summary, ready: summary.ready && target.ok && currentOfficeTarget.ready === true }, officeTarget: currentOfficeTarget });
     }
 
     return fail(404, 'NOT_FOUND', `面板接口不存在：${method} ${path}`);

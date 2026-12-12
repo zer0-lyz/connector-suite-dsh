@@ -29,16 +29,16 @@
 
 ## 首次使用要配置一次
 
-WPS 专用入口与旧版完整配置入口并存。只做 WPS 时使用专用入口：
+面板「一键配置」覆盖本插件的证书、Office 清单和 WPS 注册；也可只执行 WPS 专用配置。完整配置使用独立证书目录、Office 清单文件名和加载项 ID，不主动改写旧版 Office 清单。WPS 注册与其他加载项共享宿主配置文件，配置期间应避免同时修改加载项。
 
 | 你说 | 工具 | 做什么 |
 |---|---|---|
 | 预览 WPS 一键配置 | `connector_suite_wps_setup`（`dryRun: true`） | 仅检查 WPS 注册，不写入 |
 | 一键配置 WPS | `connector_suite_wps_setup` | 注册独立 WPS 加载项并备份现有配置，不触及证书和 Office |
-| 旧版完整配置 | `connector_suite_setup` | 兼容旧版，可能配置 Office 与证书；WPS 专用场景不要调用 |
+| 一键完整配置 | `connector_suite_setup` | 配置本插件独立证书、Office 清单和 WPS 加载项；首次生成证书后可能需要重启 DSH |
 | 连接器插件状态 | `connector_suite_status` | 只读检查：插件是否加载、固定端口是否就绪、上次配置结果 |
 
-配置是幂等的，重复执行不会产生副作用，已经是目标状态就报告"无需改动"。所有写入都在用户目录内，不碰系统位置；需要管理员权限的动作（信任证书）不会代劳，会把要执行的命令回报给你。
+重复配置会检查现有状态；证书生成后需重启插件或 DSH，使 HTTPS 加载新证书。配置会尝试在登录钥匙串中信任独立根证书；如果系统拒绝，会提示手工处理。配置期间请勿同时由其他程序修改 WPS 加载项注册文件，跨进程并发修改尚不能完全排除冲突。
 
 **仍需手动的一步**：Office 和 WPS 首次打开加载项时会弹出"信任此加载项"提示，必须点一次。这是 Office 和 WPS 的安全要求，任何插件都绕不开。
 
@@ -109,11 +109,11 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 
 | 技能 | 什么时候用 |
 |---|---|
-| `/connector-suite` | 不确定是 WPS 还是 Office，或者两种都有 |
-| `/wps-connector` | 只操作 WPS 表格 / WPS 文字 |
-| `/office-connector` | 只操作 Excel / Word |
+| `/connector-suite-dsh` | 不确定是 WPS 还是 Office，或者两种都有 |
+| `/connector-suite-dsh-wps` | 只操作 WPS 表格 / WPS 文字 |
+| `/connector-suite-dsh-office` | 只操作 Excel / Word |
 
-技能会告诉模型按"列文档 → 绑定 → 读写 → 回读核对"的顺序做，并把工具名、参数、常见坑写清楚。**这是原来 Codex 里 `/wps-connector` `/connector-suite` 的等价物。**
+这些是本插件独立的技能名称，不覆盖旧插件的同名入口。只操作用户明确授权并绑定当前对话的文档：列文档 → 按需绑定 → 读取 → 写入后回读。
 
 ### 2. 直接说人话
 
@@ -182,7 +182,7 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 | `documentTools.js` | 182 个文档工具的登记与撞名跳过 |
 | `paneRoutes.js` | 侧边栏面板接口 |
 | `client.js` | 侧边栏面板前端 |
-| `skills/` | 三个技能：`connector-suite` / `wps-connector` / `office-connector` |
+| `skills/` | 三个独立技能：`connector-suite-dsh` / `connector-suite-dsh-wps` / `connector-suite-dsh-office` |
 | `assets/shared/toolSchemas.js` | 134 条 WPS 工具定义（随包分发） |
 | `assets/shared/officeToolSchemas.js` | 91 条 Office 工具定义（随包分发） |
 | `assets/office/manifest.xml` | Office 加载项清单模板 |

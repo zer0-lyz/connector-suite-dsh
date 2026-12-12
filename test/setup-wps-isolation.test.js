@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { installWpsAddin, inspectSetup, runSetup, resolvePaths, wpsItemKey } from '../setup.js';
 
@@ -111,4 +111,59 @@ test('写第二文件失败时回滚首文件', async (t) => {
   assert.equal(result.ok, false); assert.match(result.reason, /已回滚/);
   assert.equal(await readFile(join(dir, 'publish.xml'), 'utf8'), xml);
   assert.equal(await readFile(join(dir, 'authaddin.json'), 'utf8'), '{}');
+});
+
+
+test('全量预检发现冲突时不创建证书或写入任何宿主配置', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'full-setup-preflight-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const p = resolvePaths(home);
+  await mkdir(p.officeWef[1], { recursive: true });
+  const foreign = join(p.officeWef[1], 'connector-suite-dsh.xml');
+  await writeFile(foreign, '<OfficeApp><Id>aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa</Id></OfficeApp>');
+  const manifestText = '<OfficeApp><Id>4A8F2D9A-1B2D-4BA8-A888-5F6A9638E8C1</Id></OfficeApp>';
+  const result = await runSetup({ home, manifestText });
+  assert.equal(result.ok, false);
+  assert.match(result.steps[0].note, /不属于本插件/);
+  assert.equal(await readFile(foreign, 'utf8'), '<OfficeApp><Id>aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa</Id></OfficeApp>');
+  await assert.rejects(readFile(join(p.certDir, 'localhost.pem')));
+  await assert.rejects(readFile(join(p.wpsJsaddons, 'publish.xml')));
+});
+
+test('WPS 状态要求两份配置均完整且启用', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'wps-status-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const dir = resolvePaths(home).wpsJsaddons;
+  assert.equal((await installWpsAddin({home, wpsAddinUrl:'http://127.0.0.1:40260'})).ok, true);
+  await writeFile(join(dir, 'publish.xml'), '<jsplugins></jsplugins>');
+  assert.equal((await inspectSetup({home, scope:'wps'})).wps.registered, false);
+});
+
+
+test('Office 目标校验区分启动缺证书与端口异常', async () => {
+  const { checkOfficeRegistrationTarget: check } = await import('../setupTool.js');
+  assert.equal(check({httpsPort: 40261}, 'https://localhost:40261').ready, true);
+  assert.equal(check({httpsPortError: 'ENOENT: no such file'}, undefined).needsRestart, true);
+  assert.equal(check({httpsPortError: 'EADDRINUSE'}, undefined).ok, false);
+  for (const url of ['https://example.com:40261', 'http://localhost:40261', 'https://localhost:40262', 'https://localhost:40261/evil']) assert.equal(check({httpsPort: 40261}, url).ok, false);
+});
+
+test('拒绝旧版证书路径与远程 Office 清单目标', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'cert-config-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const { installOfficeManifest } = await import('../setup.js');
+  const previous = process.env.CONNECTOR_SUITE_DSH_CERT_DIR;
+  try {
+    process.env.CONNECTOR_SUITE_DSH_CERT_DIR = join(homedir(), '.local/share/office-connector/certs');
+    assert.throws(() => resolvePaths(), /旧版/);
+    process.env.CONNECTOR_SUITE_DSH_CERT_DIR = join(homedir(), '.local/share');
+    assert.throws(() => resolvePaths(), /专属/);
+    process.env.CONNECTOR_SUITE_DSH_CERT_DIR = join(homedir(), 'Documents');
+    assert.throws(() => resolvePaths(), /专属/);
+  } finally {
+    if (previous === undefined) delete process.env.CONNECTOR_SUITE_DSH_CERT_DIR; else process.env.CONNECTOR_SUITE_DSH_CERT_DIR = previous;
+  }
+  const result = await installOfficeManifest({home, officeBaseUrl:'https://example.com:40261', manifestText:'<OfficeApp><Id>aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa</Id></OfficeApp>'});
+  assert.equal(result.ok, false);
+  await assert.rejects(readFile(join(resolvePaths(home).officeWef[0], 'connector-suite-dsh.xml')));
 });
