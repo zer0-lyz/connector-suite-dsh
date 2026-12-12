@@ -679,7 +679,9 @@ export async function runTool(toolName, input = {}, { identity } = {}) {
 function createRequestListener(host, port, paneHandler = null, dshContext = null) {
   return async (req, res) => {
     try {
-      const url = new URL(req.url || '/', `http://${host}:${port}`);
+      // IPv6 字面量必须加方括号才能拼出合法 URL，否则 ::1 会把 new URL 抛掉。
+      const urlHost = String(host).includes(':') ? `[${host}]` : host;
+      const url = new URL(req.url || '/', `http://${urlHost}:${port}`);
       const headers = new Headers();
       for (const [key, value] of Object.entries(req.headers)) {
         if (value === undefined) continue;
@@ -720,13 +722,52 @@ export async function listenFixedPort(port, host = '127.0.0.1', paneHandler = nu
  * Office 加载项只认 https（manifest 里写死 https://localhost:40261），
  * 所以除了 http 还要开一条 tls 监听，证书用一键配置时生成的那对。
  * 证书读不到就抛出去，由调用方决定降级——Office 侧不能用了但 WPS 侧照常。
- * @returns 关闭函数
+ *
+ * 证书物料两种来源，二选一：
+ *   - Windows：pfx + passphrase（只给 PFX，不导 PEM——PowerShell 5.1 的 RSA 类
+ *     没有 ExportPkcs8PrivateKey/ExportPkcs1PrivateKey，从 PFX 导 PKCS#8 PEM 走不通）。
+ *   - macOS：certPath + keyPath（一对 PEM），原样保留。
+ *
+ * 另外，manifest 写死的是 localhost，Windows 上 localhost 可能先解析到 ::1，
+ * 所以主监听（127.0.0.1）成功后再用同一套 TLS 选项和同一个 request handler
+ * 起一个只绑 ::1 的 server。主监听成功就算成功，::1 起不来只记原因。
+ *
+ * @returns 关闭函数（关掉主监听和所有回环监听）。关闭函数上挂 server / loopbackServers / loopbackNote，
+ *          现有调用方只把它当 close 用，行为不变。
  */
-export async function listenFixedPortHttps(port, { host = '127.0.0.1', certPath, keyPath, paneHandler = null, dshContext = null } = {}) {
-  const [cert, key] = [readFileSync(certPath), readFileSync(keyPath)];
-  const server = createHttpsServer({ cert, key }, createRequestListener(host, port, paneHandler, dshContext));
+export async function listenFixedPortHttps(port, {
+  host = '127.0.0.1', certPath, keyPath, pfx, passphrase, paneHandler = null, dshContext = null,
+} = {}) {
+  const tls = pfx
+    ? { pfx, ...(passphrase ? { passphrase } : {}) }
+    : { cert: readFileSync(certPath), key: readFileSync(keyPath) };
+  const server = createHttpsServer(tls, createRequestListener(host, port, paneHandler, dshContext));
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
-  return () => new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections?.(); });
+
+  // 主监听已就绪；::1 只是为了让 localhost 两种解析结果都能连上，起不来不算失败。
+  const loopbackServers = [];
+  let loopbackNote = '';
+  try {
+    const ipv6 = createHttpsServer(tls, createRequestListener('::1', port, paneHandler, dshContext));
+    await new Promise((resolve, reject) => { ipv6.once('error', reject); ipv6.listen(port, '::1', resolve); });
+    loopbackServers.push(ipv6);
+  } catch (error) {
+    // 只记错误码和系统消息，不带证书路径、口令等任何物料信息。
+    loopbackNote = `::1 监听未启用（${error?.code || ''} ${error?.message || String(error)}）`.trim();
+  }
+  // 两处都挂：主 server 上和返回的关闭函数上，调用方按原样当 close 用不受影响，需要时两处都读得到。
+  server.loopbackServers = loopbackServers;
+  server.loopbackNote = loopbackNote;
+
+  const close = () => Promise.all([
+    new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections?.(); }),
+    ...loopbackServers.map((extra) => new Promise((resolve) => { extra.close(() => resolve()); extra.closeAllConnections?.(); })),
+  ]).then(() => {});
+  // 挂在返回的关闭函数上：调用方按原样当 close 用，不破坏；需要时能读到主 server 和 ::1 的情况。
+  close.server = server;
+  close.loopbackServers = loopbackServers;
+  close.loopbackNote = loopbackNote;
+  return close;
 }
 
 // 导出给离线测试用

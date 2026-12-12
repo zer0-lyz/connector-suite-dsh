@@ -6,7 +6,12 @@ import { mkdtemp, mkdir, readFile, writeFile, rm, readdir, symlink } from 'node:
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { rewriteManifestBase, wpsItemKey, installOfficeManifest, installWpsAddin, inspectSetup, resolvePaths, runSetup } from '../setup.js';
+import { rewriteManifestBase, wpsItemKey, installOfficeManifest, installWpsAddin, inspectSetup, resolvePaths, runSetup, pruneOfficeRegistrySandbox } from '../setup.js';
+
+const IS_WINDOWS = process.platform === 'win32';
+// Windows 上未开开发者模式、也不是管理员时，只有 junction 能建（文件/目录符号链接报 EPERM，真机实测）；
+// junction 的 lstat().isSymbolicLink() 同样为 true，所以同一套安全校验照样生效。
+const dirLink = (target, path) => symlink(target, path, IS_WINDOWS ? 'junction' : 'dir');
 
 let passed = 0;
 async function test(name, fn) {
@@ -53,11 +58,12 @@ await test('地址里的点号不会被当成通配符', async () => {
 
 console.log('Office 清单写入');
 
-await test('首次写入两个目录，内容为改写后的地址', async () => {
+await test('首次写入清单目录，内容为改写后的地址', async () => {
   const r = await installOfficeManifest({ manifestText, officeBaseUrl: 'https://localhost:40261', home });
   assert.equal(r.ok, true);
   assert.equal(r.addinId, 'd3b27f09-502e-4677-a0e9-906c2b135de5');
-  assert.equal(r.results.length, 2);
+  // macOS 有 Excel/Word 两个 wef 目录；Windows 只落本插件专属 addin 目录，再由注册表指过去。
+  assert.equal(r.results.length, IS_WINDOWS ? 1 : 2);
   for (const dir of p.officeWef) {
     const text = await readFile(join(dir, 'connector-suite-dsh.xml'), 'utf8');
     assert.ok(text.includes('40261/addin/taskpane.html'));
@@ -223,22 +229,38 @@ await test('与原安装脚本算法一致', async () => {
 
 console.log('安全与原子回滚');
 
-await test('Office 清单第二个目录遇符号链接时拒绝并回滚首个目录', async () => {
+await test('Office 清单目录遇符号链接时拒绝并回滚已写入的目录', async () => {
   const isoHome = join(root, 'office-rollback-home');
   const isoPaths = resolvePaths(isoHome);
-  await mkdir(isoPaths.officeWef[0], { recursive: true });
-  await mkdir(isoPaths.officeWef[1], { recursive: true });
-  const originalFirst = '<OfficeApp><Id>d3b27f09-502e-4677-a0e9-906c2b135de5</Id><SourceLocation DefaultValue="https://localhost:40116/addin/taskpane.html" /></OfficeApp>';
-  await writeFile(join(isoPaths.officeWef[0], 'connector-suite-dsh.xml'), originalFirst);
-  const decoy = join(root, 'office-symlink-decoy.xml');
+  const dirs = isoPaths.officeWef;
   const decoyBody = '<OfficeApp><Id>d3b27f09-502e-4677-a0e9-906c2b135de5</Id><SourceLocation DefaultValue="https://localhost:40116/addin/taskpane.html" /></OfficeApp>';
+  if (IS_WINDOWS) {
+    // Windows 只有一个清单目录，符号链接就落在那一个目录里；
+    // 非管理员建不了文件符号链接（真机 EPERM），所以用 junction 顶替，同样是 lstat().isSymbolicLink()。
+    await mkdir(dirs[0], { recursive: true });
+    const decoyDir = join(root, 'office-symlink-decoy-dir');
+    await mkdir(decoyDir, { recursive: true });
+    await writeFile(join(decoyDir, 'connector-suite-dsh.xml'), decoyBody);
+    await dirLink(decoyDir, join(dirs[0], 'connector-suite-dsh.xml'));
+    const r = await installOfficeManifest({ manifestText, officeBaseUrl: 'https://localhost:40261', home: isoHome });
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /符号链接/);
+    assert.deepEqual(r.written, []);
+    assert.equal(await readFile(join(decoyDir, 'connector-suite-dsh.xml'), 'utf8'), decoyBody, '被指向的文件不得被改写');
+    return;
+  }
+  await mkdir(dirs[0], { recursive: true });
+  await mkdir(dirs[1], { recursive: true });
+  const originalFirst = '<OfficeApp><Id>d3b27f09-502e-4677-a0e9-906c2b135de5</Id><SourceLocation DefaultValue="https://localhost:40116/addin/taskpane.html" /></OfficeApp>';
+  await writeFile(join(dirs[0], 'connector-suite-dsh.xml'), originalFirst);
+  const decoy = join(root, 'office-symlink-decoy.xml');
   await writeFile(decoy, decoyBody);
-  await symlink(decoy, join(isoPaths.officeWef[1], 'connector-suite-dsh.xml'));
+  await symlink(decoy, join(dirs[1], 'connector-suite-dsh.xml'));
   const r = await installOfficeManifest({ manifestText, officeBaseUrl: 'https://localhost:40261', home: isoHome });
   assert.equal(r.ok, false);
   assert.match(r.reason, /符号链接/);
   assert.deepEqual(r.written, []);
-  assert.equal(await readFile(join(isoPaths.officeWef[0], 'connector-suite-dsh.xml'), 'utf8'), originalFirst);
+  assert.equal(await readFile(join(dirs[0], 'connector-suite-dsh.xml'), 'utf8'), originalFirst);
   assert.equal(await readFile(decoy, 'utf8'), decoyBody);
 });
 
@@ -248,7 +270,8 @@ await test('证书目录为符号链接时拒绝操作', async () => {
   const realTarget = join(root, 'cert-symlink-target');
   await mkdir(realTarget, { recursive: true });
   await mkdir(dirname(isoPaths.certDir), { recursive: true });
-  await symlink(realTarget, isoPaths.certDir);
+  // realpath 会把 junction 解析到真实目标，于是"必须是本插件专属 certs 目录"这条校验照样命中。
+  await dirLink(realTarget, isoPaths.certDir);
   await assert.rejects(
     () => runSetup({ home: isoHome, manifestText, officeBaseUrl: 'https://localhost:40261', wpsAddinUrl: 'http://127.0.0.1:40260' }),
     /证书目录必须为本插件专属 certs 目录/,
@@ -259,13 +282,28 @@ await test('证书目录内包含符号链接文件时拒绝替换目录', async
   const isoHome = join(root, 'cert-file-symlink-home');
   const isoPaths = resolvePaths(isoHome);
   await mkdir(isoPaths.certDir, { recursive: true });
-  const decoy = join(root, 'cert-file-decoy.pem');
-  await writeFile(decoy, 'not-a-cert');
-  await symlink(decoy, join(isoPaths.certDir, 'localhost.pem'));
+  if (IS_WINDOWS) {
+    // Windows 的证书物料是 localhost.pfx + 根证书 CER；非管理员建不了文件符号链接，
+    // 用一个同名 junction 顶替，verifyOwnedCertDir 仍然按"符号链接"拒绝。
+    const decoyDir = join(root, 'cert-entry-decoy-dir');
+    await mkdir(decoyDir, { recursive: true });
+    await writeFile(join(decoyDir, 'inside'), 'not-a-cert');
+    await dirLink(decoyDir, join(isoPaths.certDir, 'localhost.pfx'));
+  } else {
+    const decoy = join(root, 'cert-file-decoy.pem');
+    await writeFile(decoy, 'not-a-cert');
+    await symlink(decoy, join(isoPaths.certDir, 'localhost.pem'));
+  }
   const r = await runSetup({ home: isoHome, manifestText, officeBaseUrl: 'https://localhost:40261', wpsAddinUrl: 'http://127.0.0.1:40260' });
   assert.equal(r.ok, false);
   assert.match(r.steps[0].note, /非本插件文件/);
 });
+
+// Windows 上 installOfficeManifest 会把清单路径写进按 home 派生的沙箱注册表键，
+// 测试跑完必须清掉，否则会在 Office 里留下一条悬空注册。非 Windows 上这个函数直接返回 false。
+for (const h of [home, join(root, 'office-rollback-home'), join(root, 'cert-symlink-home'), join(root, 'cert-file-symlink-home')]) {
+  await pruneOfficeRegistrySandbox(h);
+}
 
 await rm(root, { recursive: true, force: true });
 console.log(`\n结果：${passed} 项通过${process.exitCode ? '，有失败项' : ''}`);

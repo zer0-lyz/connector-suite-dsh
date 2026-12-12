@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
-import { installWpsAddin, inspectSetup, runSetup, resolvePaths, wpsItemKey } from '../setup.js';
+import { installWpsAddin, inspectSetup, runSetup, resolvePaths, wpsItemKey, pruneOfficeRegistrySandbox } from '../setup.js';
+
+const IS_WINDOWS = process.platform === 'win32';
+/** 旧版 Office Connector 的证书目录：macOS 在 ~/.local/share 下，Windows 在 %LOCALAPPDATA%\Office Connector 下。 */
+const legacyCertDir = () => (IS_WINDOWS
+  ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'Office Connector', 'certs')
+  : join(homedir(), '.local/share/office-connector/certs'));
 
 test('独立注册保留旧入口和其他加载项，重复运行幂等并保留每次备份', async (t) => {
   const home = await mkdtemp(join(tmpdir(), 'wps-setup-isolation-'));
@@ -117,9 +123,12 @@ test('写第二文件失败时回滚首文件', async (t) => {
 test('全量预检发现冲突时不创建证书或写入任何宿主配置', async (t) => {
   const home = await mkdtemp(join(tmpdir(), 'full-setup-preflight-'));
   t.after(() => rm(home, { recursive: true, force: true }));
+  t.after(() => pruneOfficeRegistrySandbox(home));
   const p = resolvePaths(home);
-  await mkdir(p.officeWef[1], { recursive: true });
-  const foreign = join(p.officeWef[1], 'connector-suite-dsh.xml');
+  // macOS 有 Excel/Word 两个 wef 目录，Windows 只有一个清单目录；取最后一个，冲突语义相同。
+  const dir = p.officeWef[p.officeWef.length - 1];
+  await mkdir(dir, { recursive: true });
+  const foreign = join(dir, 'connector-suite-dsh.xml');
   await writeFile(foreign, '<OfficeApp><Id>aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa</Id></OfficeApp>');
   const manifestText = '<OfficeApp><Id>4A8F2D9A-1B2D-4BA8-A888-5F6A9638E8C1</Id></OfficeApp>';
   const result = await runSetup({ home, manifestText });
@@ -151,10 +160,11 @@ test('Office 目标校验区分启动缺证书与端口异常', async () => {
 test('拒绝旧版证书路径与远程 Office 清单目标', async (t) => {
   const home = await mkdtemp(join(tmpdir(), 'cert-config-'));
   t.after(() => rm(home, { recursive: true, force: true }));
+  t.after(() => pruneOfficeRegistrySandbox(home));
   const { installOfficeManifest } = await import('../setup.js');
   const previous = process.env.CONNECTOR_SUITE_DSH_CERT_DIR;
   try {
-    process.env.CONNECTOR_SUITE_DSH_CERT_DIR = join(homedir(), '.local/share/office-connector/certs');
+    process.env.CONNECTOR_SUITE_DSH_CERT_DIR = legacyCertDir();
     assert.throws(() => resolvePaths(), /旧版/);
     process.env.CONNECTOR_SUITE_DSH_CERT_DIR = join(homedir(), '.local/share');
     assert.throws(() => resolvePaths(), /专属/);

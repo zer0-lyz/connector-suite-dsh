@@ -8,11 +8,18 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { join, basename, dirname, resolve, isAbsolute } from 'node:path';
+import { join, basename, dirname, resolve, isAbsolute, relative, sep } from 'node:path';
 import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, readFile, writeFile, copyFile, readdir, rename, mkdtemp, unlink, chmod, rm, lstat } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { isWellFormedXml } from './xmlValidate.js';
 
 const run = promisify(execFile);
+
+const IS_WINDOWS = process.platform === 'win32';
+const IS_DARWIN = process.platform === 'darwin';
+// 证书脚本随插件分发；Windows 上由 PowerShell 生成并信任证书。
+const WINDOWS_CERT_SCRIPT = fileURLToPath(new URL('./scripts/windows/connector-suite-cert.ps1', import.meta.url));
 
 // 插件自己提供加载项页面和接口，所以这两个默认地址必须是插件自己的固定端口，
 // 不能是原版后台的（40116 / 3891）。WPS 加载项是普通 http 页面，不需要 https。
@@ -28,43 +35,232 @@ const LEGACY_OFFICE_BASE_URLS = [
 ];
 
 /**
- * 按主目录算出所有目标位置。
+ * 解析目标路径本身，不做安全校验。resolvePaths 在它之上加"必须是本插件专属目录"的判断。
  * 主目录可以覆盖（测试时指向临时目录），这样真实写入逻辑也能离线验证。
+ *
+ * Windows 上 %LOCALAPPDATA% / %APPDATA% 只在没有显式传 home 时才读环境变量；
+ * 显式传 home（测试、隔离验证）时一律落在 home\AppData\… 下，绝不碰真实用户目录。
  */
-export function resolvePaths(home) {
+export function pathLayout(home) {
   const explicitHome = home !== undefined;
   home ||= homedir();
   const override = !explicitHome && process.env.CONNECTOR_SUITE_DSH_CERT_DIR;
   if (override && !isAbsolute(override)) throw new Error('CONNECTOR_SUITE_DSH_CERT_DIR 必须为绝对路径');
-  const certDir = override ? resolve(override) : join(home, '.local/share/connector-suite-dsh/certs');
-  const legacy = resolve(home, '.local/share/office-connector');
-  let ancestor = certDir;
-  while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) ancestor = dirname(ancestor);
-  const canonical = resolve(realpathSync(ancestor), certDir.slice(ancestor.length).replace(/^\/+/, ''));
-  let legacyAncestor = legacy;
-  while (!existsSync(legacyAncestor) && dirname(legacyAncestor) !== legacyAncestor) legacyAncestor = dirname(legacyAncestor);
-  const canonicalLegacy = resolve(realpathSync(legacyAncestor), legacy.slice(legacyAncestor.length).replace(/^\/+/, ''));
-  if (canonical === canonicalLegacy || canonical.startsWith(`${canonicalLegacy}/`)) throw new Error('拒绝使用旧版 Office Connector 证书目录');
-  const dedicatedPath = join(home, '.local/share/connector-suite-dsh');
-  let dedicatedAncestor = dedicatedPath;
-  while (!existsSync(dedicatedAncestor) && dirname(dedicatedAncestor) !== dedicatedAncestor) dedicatedAncestor = dirname(dedicatedAncestor);
-  const dedicatedRoot = resolve(realpathSync(dedicatedAncestor), dedicatedPath.slice(dedicatedAncestor.length).replace(/^\/+/, ''));
-  if (canonical !== join(dedicatedRoot, 'certs')) throw new Error('证书目录必须为本插件专属 certs 目录，不得指向其他路径');
+  if (IS_WINDOWS) {
+    const local = explicitHome ? join(home, 'AppData', 'Local') : (process.env.LOCALAPPDATA || join(home, 'AppData', 'Local'));
+    const roaming = explicitHome ? join(home, 'AppData', 'Roaming') : (process.env.APPDATA || join(home, 'AppData', 'Roaming'));
+    const dedicatedRoot = join(local, 'connector-suite-dsh');
+    const backupBase = join(local, 'Connector Suite', 'backups');
+    return {
+      home,
+      dedicatedRoot,
+      legacyRoot: join(local, 'Office Connector'),
+      certDir: override ? resolve(override) : join(dedicatedRoot, 'certs'),
+      certSettingsPath: join(dedicatedRoot, 'config', 'certificate-settings.json'),
+      certBackupRoot: join(backupBase, 'office-certs'),
+      // Windows 上清单落本插件专属目录，再由注册表指向它；不写 macOS 的 wef 目录。
+      officeWef: [join(dedicatedRoot, 'addin')],
+      officeRegistryKey: resolveOfficeRegistryKey(explicitHome ? home : undefined),
+      wpsJsaddons: join(roaming, 'kingsoft', 'wps', 'jsaddons'),
+      wpsBackupRoot: join(backupBase, 'wps-jsaddons'),
+    };
+  }
+  const dedicatedRoot = join(home, '.local/share/connector-suite-dsh');
   return {
     home,
-    certDir,
+    dedicatedRoot,
+    legacyRoot: resolve(home, '.local/share/office-connector'),
+    certDir: override ? resolve(override) : join(dedicatedRoot, 'certs'),
+    certSettingsPath: join(dedicatedRoot, 'config', 'certificate-settings.json'),
     certBackupRoot: join(home, 'Library/Application Support/Connector Suite/backups/office-certs'),
     officeWef: [
       join(home, 'Library/Containers/com.microsoft.Excel/Data/Documents/wef'),
       join(home, 'Library/Containers/com.microsoft.Word/Data/Documents/wef'),
     ],
+    officeRegistryKey: null,
     wpsJsaddons: join(home, 'Library/Containers/com.kingsoft.wpsoffice.mac/Data/.kingsoft/wps/jsaddons'),
     wpsBackupRoot: join(home, 'Library/Application Support/Connector Suite/backups/wps-jsaddons'),
   };
 }
 
+/** 把还不存在的路径按"最近的已存在祖先 + 剩余部分"规范化，解析掉符号链接与 .. 。 */
+function canonicalPath(target) {
+  let ancestor = target;
+  while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) ancestor = dirname(ancestor);
+  // 用 path.relative 而不是切片再拼：Windows 的分隔符是 \，切片拼接会算错祖先关系。
+  return resolve(realpathSync(ancestor), relative(ancestor, target));
+}
+
+/** child 是否等于 parent 或位于 parent 之内。跨平台，大小写按平台规则比较。 */
+function isSameOrInside(child, parent) {
+  const rel = relative(parent, child);
+  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
+}
+
+function samePath(a, b) {
+  return isSameOrInside(a, b) && isSameOrInside(b, a);
+}
+
+/**
+ * 按主目录算出所有目标位置，并确认证书目录是本插件专属目录。
+ * 两条安全校验都用 path.relative 判断祖先关系，Windows 上同样成立：
+ *   1. 不得指向旧版 Office Connector 目录；
+ *   2. 必须正好是本插件专属目录下的 certs。
+ */
+export function resolvePaths(home) {
+  const layout = pathLayout(home);
+  const canonical = canonicalPath(layout.certDir);
+  const canonicalLegacy = canonicalPath(layout.legacyRoot);
+  if (isSameOrInside(canonical, canonicalLegacy)) throw new Error('拒绝使用旧版 Office Connector 证书目录');
+  const dedicatedRoot = canonicalPath(layout.dedicatedRoot);
+  if (!samePath(canonical, join(dedicatedRoot, 'certs'))) throw new Error('证书目录必须为本插件专属 certs 目录，不得指向其他路径');
+  return {
+    home: layout.home,
+    certDir: layout.certDir,
+    certSettingsPath: layout.certSettingsPath,
+    certBackupRoot: layout.certBackupRoot,
+    officeWef: layout.officeWef,
+    officeRegistryKey: layout.officeRegistryKey,
+    wpsJsaddons: layout.wpsJsaddons,
+    wpsBackupRoot: layout.wpsBackupRoot,
+  };
+}
+
 const OFFICE_ID = 'd3b27f09-502e-4677-a0e9-906c2b135de5';
 const OFFICE_FILE = 'connector-suite-dsh.xml';
+
+/**
+ * 解析 Office 加载项的注册表键。
+ *
+ * Windows 上 Office 不靠 wef 目录发现清单，而是读
+ * HKCU\SOFTWARE\Microsoft\Office\16.0\Wef\Developer 下"值名 = 清单 <Id>、值 = 清单绝对路径"。
+ * 清单文件仍然落盘（注册表指过去），两者缺一不可。
+ * 只用内置的 powershell.exe，不引依赖；脚本用 -EncodedCommand 下发，路径里的引号和中文都安全。
+ *
+ * 只接受 HKCU：HKLM 既要管理员权限，也不是本插件该写的地方。
+ * 显式传 home（离线测试、隔离验证）时改用一个按 home 派生的沙箱键，
+ * 绝不碰用户真实的 Wef\Developer —— 测试写进去的值会在 Office 里变成一条悬空注册。
+ */
+const DEFAULT_OFFICE_REGISTRY_KEY = 'HKCU:\\SOFTWARE\\Microsoft\\Office\\16.0\\Wef\\Developer';
+const SANDBOX_REGISTRY_ROOT = 'HKCU:\\SOFTWARE\\ConnectorSuiteDSH\\Sandbox';
+
+function resolveOfficeRegistryKey(home) {
+  const override = process.env.CONNECTOR_SUITE_DSH_OFFICE_REGISTRY_KEY;
+  if (override && !/^HKCU:\\/i.test(override)) {
+    throw new Error('CONNECTOR_SUITE_DSH_OFFICE_REGISTRY_KEY 只能指向 HKCU 下的键');
+  }
+  if (override) return override;
+  if (home === undefined) return DEFAULT_OFFICE_REGISTRY_KEY;
+  const digest = createHash('sha256').update(String(home)).digest('hex').slice(0, 16);
+  return `${SANDBOX_REGISTRY_ROOT}\\${digest}`;
+}
+
+function psQuote(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+async function runWindowsRegistryScript(lines) {
+  const script = ["$ErrorActionPreference = 'Stop'", ...lines].join('\n');
+  const r = await tryRun('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-STA', '-EncodedCommand',
+    Buffer.from(script, 'utf16le').toString('base64'),
+  ], { windowsHide: true, timeout: 60000, maxBuffer: 1024 * 1024 });
+  const raw = String(r.stdout || '').trim();
+  const line = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).pop() || '';
+  let parsed = null;
+  try { parsed = JSON.parse(Buffer.from(line, 'base64').toString('utf8')); } catch { parsed = null; }
+  // 调用失败（powershell 起不来、超时、输出不是 base64 JSON）与脚本自己报的业务结果必须分开，
+  // 否则读脚本那种不带 ok 字段的返回会被误判成失败。
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { invocationFailed: true, reason: `无法调用 Windows 注册表脚本：${String(r.stderr || r.stdout || '').trim().slice(0, 300) || `退出码 ${r.code}`}` };
+  }
+  return parsed;
+}
+
+/** 读注册表里本插件 Id 指向的清单路径；没有该值返回 { exists:false }，调用失败返回 { error }。 */
+async function readOfficeRegistryValue(registryKey) {
+  if (!IS_WINDOWS) return null;
+  const r = await runWindowsRegistryScript([
+    `$path = ${psQuote(registryKey)}`,
+    `$name = ${psQuote(OFFICE_ID)}`,
+    '$exists = $false; $value = $null',
+    'try { $item = Get-ItemProperty -Path $path -Name $name -ErrorAction Stop; $exists = $true; $value = [string]$item.$name } catch { $exists = $false }',
+    '$json = [ordered]@{ exists = $exists; value = $value } | ConvertTo-Json -Compress',
+    '[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))',
+  ]);
+  if (r.invocationFailed) return { error: r.reason };
+  return { exists: r.exists === true, value: r.exists === true ? String(r.value ?? '') : null };
+}
+
+/** 写注册表并回读校验。 */
+async function writeOfficeRegistryValue(registryKey, manifestPath) {
+  const r = await runWindowsRegistryScript([
+    `$path = ${psQuote(registryKey)}`,
+    `$name = ${psQuote(OFFICE_ID)}`,
+    `$value = ${psQuote(manifestPath)}`,
+    'if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }',
+    'New-ItemProperty -Path $path -Name $name -Value $value -PropertyType String -Force | Out-Null',
+    '$item = Get-ItemProperty -Path $path -Name $name -ErrorAction Stop',
+    '$after = [string]$item.$name',
+    '$json = [ordered]@{ ok = ($after -eq $value); value = $after } | ConvertTo-Json -Compress',
+    '[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))',
+  ]);
+  if (r.invocationFailed) return { ok: false, reason: r.reason };
+  if (r.ok !== true) return { ok: false, reason: `注册表回读与写入值不一致：${r.value}` };
+  return { ok: true };
+}
+
+/** 统一的成功输出行。PowerShell 不用反斜杠转义双引号，所以 JSON 一律用单引号包。 */
+const PS_OK_LINE = "[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{\"ok\":true}')))";
+
+/**
+ * 回滚注册表：原本没有就删掉值，原本有就写回旧值。
+ * 写完必须回读校验——这一步以前是"发出去就不管"，脚本解析失败时回滚会静默失效。
+ */
+async function restoreOfficeRegistryValue(registryKey, previous) {
+  if (!IS_WINDOWS) return { ok: true };
+  const lines = [`$path = ${psQuote(registryKey)}`, `$name = ${psQuote(OFFICE_ID)}`];
+  if (previous === null) {
+    lines.push('Remove-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue');
+  } else {
+    lines.push(`New-ItemProperty -Path $path -Name $name -Value ${psQuote(previous)} -PropertyType String -Force | Out-Null`);
+  }
+  lines.push(PS_OK_LINE);
+  const r = await runWindowsRegistryScript(lines);
+  if (r.invocationFailed) return { ok: false, reason: r.reason };
+  const after = await readOfficeRegistryValue(registryKey);
+  if (after?.error) return { ok: false, reason: after.error };
+  const expectedExists = previous !== null;
+  if (after.exists !== expectedExists) {
+    return { ok: false, reason: `注册表回滚后状态不符：期望${expectedExists ? '保留' : '删除'}，实际${after.exists ? '存在' : '不存在'}` };
+  }
+  if (expectedExists && !samePath(resolve(String(after.value)), resolve(previous))) {
+    return { ok: false, reason: `注册表回滚后值不符：${after.value}` };
+  }
+  return { ok: true };
+}
+
+/**
+ * 清掉隔离 home 对应的沙箱注册表键（测试收尾用）。
+ * 只删本插件自己的沙箱键，不碰 Wef\Developer。删完回读确认键确实没了。
+ */
+export async function pruneOfficeRegistrySandbox(home) {
+  if (!IS_WINDOWS || home === undefined) return false;
+  const key = resolveOfficeRegistryKey(home);
+  if (!key.toLowerCase().startsWith(`${SANDBOX_REGISTRY_ROOT.toLowerCase()}\\`)) return false;
+  const r = await runWindowsRegistryScript([
+    `$path = ${psQuote(key)}`,
+    'if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }',
+    PS_OK_LINE,
+  ]);
+  if (r.invocationFailed || r.ok !== true) return false;
+  const check = await runWindowsRegistryScript([
+    `$path = ${psQuote(key)}`,
+    '$json = [ordered]@{ gone = -not (Test-Path -LiteralPath $path) } | ConvertTo-Json -Compress',
+    '[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))',
+  ]);
+  return check.invocationFailed ? false : check.gone === true;
+}
 
 const stamp = () => new Date().toISOString().replace(/[:.]/g, '-');
 const shortStamp = () => new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12);
@@ -92,8 +288,60 @@ async function backupFile(path, backupDir) {
 
 const CERT_FILES = ['localhost-key.pem', 'localhost.pem', 'office-connector-rootCA-key.pem', 'office-connector-rootCA.pem'];
 
+// Windows 上的证书物料是 PFX + 导出的根证书 CER，不导 PEM：
+// PowerShell 5.1 的 RSA 没有 ExportPkcs8PrivateKey/ExportPkcs1PrivateKey，从 PFX 导 PKCS#8 PEM 走不通。
+const WINDOWS_CERT_FILES = ['localhost.pfx', 'connector-suite-dsh-root-ca.cer'];
+/** 根证书文件名：macOS 是 PEM，Windows 是导出的 CER。 */
+const rootCertFileName = () => (IS_WINDOWS ? 'connector-suite-dsh-root-ca.cer' : 'office-connector-rootCA.pem');
+
+async function fileSha256(path) {
+  try { return createHash('sha256').update(await readFile(path)).digest('hex'); }
+  catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
+}
+
+/**
+ * 调用随插件分发的 PowerShell 证书脚本。
+ * 脚本永远 exit 0，结果是 base64(JSON)（避免控制台代码页把中文路径弄成乱码）。
+ */
+async function runWindowsCertScript(action, paths, extra = {}) {
+  const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', WINDOWS_CERT_SCRIPT,
+    '-Action', action, '-CertDir', paths.certDir, '-SettingsPath', paths.certSettingsPath];
+  if (extra.backupRoot) args.push('-BackupRoot', extra.backupRoot);
+  if (extra.expectedPfx) args.push('-ExpectedPfxSha256', extra.expectedPfx);
+  if (extra.expectedRootCer) args.push('-ExpectedRootCerSha256', extra.expectedRootCer);
+  if (extra.expectedSettings) args.push('-ExpectedSettingsSha256', extra.expectedSettings);
+  const r = await tryRun('powershell.exe', args, { windowsHide: true, timeout: 180000, maxBuffer: 4 * 1024 * 1024 });
+  const raw = String(r.stdout || '').trim();
+  const line = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).pop() || '';
+  let parsed = null;
+  try { parsed = JSON.parse(Buffer.from(line, 'base64').toString('utf8')); } catch { parsed = null; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const detail = String(r.stderr || r.stdout || '').trim().slice(0, 300) || `退出码 ${r.code}`;
+    return { ok: false, invocationFailed: true, reason: `无法调用 Windows 证书脚本：${detail}` };
+  }
+  return parsed;
+}
+
+async function windowsCertSnapshot(paths) {
+  return {
+    pfx: await fileSha256(join(paths.certDir, 'localhost.pfx')),
+    rootCer: await fileSha256(join(paths.certDir, 'connector-suite-dsh-root-ca.cer')),
+    settings: await fileSha256(paths.certSettingsPath),
+  };
+}
+
+/** Windows：证书齐全性、链完整性、有效期与信任状态全部由脚本读取真实证书存储判断。 */
+async function inspectCertWindows(home) {
+  let paths;
+  try { paths = resolvePaths(home); } catch (error) { return { state: 'error', reason: error.message }; }
+  const r = await runWindowsCertScript('Inspect', paths);
+  if (r.invocationFailed) return { state: 'error', reason: r.reason };
+  const state = ['missing', 'invalid', 'ready', 'untrusted'].includes(r.state) ? r.state : 'invalid';
+  return { state, reason: r.reason || null, rootThumbprint: r.rootThumbprint ?? null, leafThumbprint: r.leafThumbprint ?? null };
+}
+
 /** 检查证书是否齐全、私钥与证书是否配对、证书链是否有效、是否快过期。 */
-async function inspectCert(home, certDir) {
+async function inspectCertDarwin(home, certDir) {
   const dir = certDir || resolvePaths(home).certDir;
   const key = join(dir, 'localhost-key.pem');
   const cert = join(dir, 'localhost.pem');
@@ -131,23 +379,33 @@ async function inspectCert(home, certDir) {
 }
 
 const OWNED_CERT_ENTRIES = new Set([...CERT_FILES, 'localhost.csr', 'localhost-openssl.cnf', 'localhost-v3.ext', 'office-connector-rootCA.srl']);
+// Windows 上证书目录里只允许这两样；脚本自己产生的 *.tmp 临时文件在脚本内清理，
+// 这里若撞见残留临时文件同样拒绝替换，交由用户查看。
+const OWNED_CERT_ENTRIES_WINDOWS = new Set(WINDOWS_CERT_FILES);
 
 /** 检查目标证书目录是否为非符号链接目录，且仅含本插件自有普通文件。 */
 async function verifyOwnedCertDir(dir) {
+  const owned = IS_WINDOWS ? OWNED_CERT_ENTRIES_WINDOWS : OWNED_CERT_ENTRIES;
   let st;
   try { st = await lstat(dir); } catch (e) { if (e?.code === 'ENOENT') return { exists: false, ok: true }; throw e; }
+  // junction 与目录符号链接在 Windows 上 lstat().isSymbolicLink() 同样为 true（真机实测）。
   if (st.isSymbolicLink() || !st.isDirectory()) return { exists: true, ok: false, reason: '证书目录为符号链接或非目录，拒绝替换' };
   const entries = await readdir(dir, { withFileTypes: true });
   for (const entry of entries) {
-    if (!OWNED_CERT_ENTRIES.has(entry.name) || entry.isSymbolicLink() || !entry.isFile()) {
+    if (!owned.has(entry.name) || entry.isSymbolicLink() || !entry.isFile()) {
       return { exists: true, ok: false, reason: '证书目录包含非本插件文件，拒绝替换目录' };
     }
   }
   return { exists: true, ok: true };
 }
 
+/** 按平台分派证书状态检查。 */
+async function inspectCert(home, certDir) {
+  return IS_WINDOWS ? inspectCertWindows(home) : inspectCertDarwin(home, certDir);
+}
+
 /** 生成根证书和 localhost 证书。已有且有效时跳过。 */
-async function ensureCertMaterial(home) {
+async function ensureCertMaterialDarwin(home) {
   const paths = resolvePaths(home);
   const dir = paths.certDir;
   const before = await inspectCert(home);
@@ -183,7 +441,7 @@ async function ensureCertMaterial(home) {
   await chmod(caKey, 0o600); await chmod(key, 0o600);
   await chmod(caCert, 0o644); await chmod(cert, 0o644);
 
-  const after = await inspectCert(home, stage);
+  const after = await inspectCertDarwin(home, stage);
   if (after.state === 'invalid' || after.state === 'missing') return { generated: true, state: 'error', reason: `生成后校验未通过：${after.reason || '材料缺失'}` };
   // 再次核验目标目录状态，缩短 TOCTOU 窗口并在移入隔离备份目录后二次校验。
   const reCheck = await verifyOwnedCertDir(dir);
@@ -209,7 +467,7 @@ async function ensureCertMaterial(home) {
 }
 
 /** 尝试在登录钥匙串里信任根证书。不代劳需要管理员密码的动作。 */
-async function trustCert(home) {
+async function trustCertDarwin(home) {
   const paths = resolvePaths(home);
   const caCert = join(paths.certDir, 'office-connector-rootCA.pem');
   const loginKeychain = join(paths.home, 'Library/Keychains/login.keychain-db');
@@ -222,6 +480,68 @@ async function trustCert(home) {
     reason: r.ok ? '登录钥匙串信任不足' : `登录钥匙串写入失败：${r.stderr.trim().slice(0, 200)}`,
     needsAdmin: true,
   };
+}
+
+/**
+ * Windows：证书由 PowerShell 在 CurrentUser\My 里生成，导出 localhost.pfx 与根证书 CER，
+ * 并把根证书写进 CurrentUser\Root（不需要管理员权限）。
+ * 幂等、回滚、备份、并发变更检测全部在脚本里完成；这里只做目录所有权预检与结果转译。
+ */
+async function ensureCertMaterialWindows(home) {
+  const paths = resolvePaths(home);
+  const before = await inspectCertWindows(home);
+  if (before.state === 'ready' || before.state === 'untrusted') return { generated: false, state: before.state, reason: before.reason };
+  const preCheck = await verifyOwnedCertDir(paths.certDir);
+  if (!preCheck.ok) return { generated: false, state: 'error', reason: preCheck.reason };
+  // 备份根不能落在旧版目录里，也不能落在证书目录里（否则备份会把证书自己备份进去）。
+  const layout = pathLayout(home);
+  if (isSameOrInside(paths.certBackupRoot, layout.legacyRoot) || isSameOrInside(paths.certBackupRoot, paths.certDir)) {
+    return { generated: false, state: 'error', reason: '备份目录不能落在旧版目录或证书目录内，拒绝写入' };
+  }
+  await mkdir(paths.certBackupRoot, { recursive: true });
+  // 把当前文件指纹交给脚本，脚本写入前逐个比对，配置期间被外部改动就中止并回滚。
+  const snapshot = await windowsCertSnapshot(paths);
+  const r = await runWindowsCertScript('Ensure', paths, {
+    backupRoot: paths.certBackupRoot,
+    expectedPfx: snapshot.pfx,
+    expectedRootCer: snapshot.rootCer,
+    expectedSettings: snapshot.settings,
+  });
+  if (r.invocationFailed) return { generated: false, state: 'error', reason: r.reason };
+  if (r.ok !== true) {
+    const cleanup = r.cleanupStatus === 'failed' ? `；回滚未完成：${(r.cleanupErrors || []).join('；')}` : '；已回滚本次写入';
+    return { generated: false, state: 'error', reason: `${r.operation ? `${r.operation} 失败：` : ''}${r.reason || '未知错误'}${cleanup}`, backupDir: r.backupDir || null };
+  }
+  // 脚本自报生成后状态；再做一次独立 Inspect 复核，不采信脚本自己的结论。
+  const after = await inspectCertWindows(home);
+  if (after.state === 'invalid' || after.state === 'missing' || after.state === 'error') {
+    return { generated: true, state: 'error', reason: `生成后校验未通过：${after.reason || after.state}`, backupDir: r.backupDir || null };
+  }
+  return {
+    generated: r.generated === true,
+    state: after.state,
+    reason: after.reason || r.trustError || null,
+    backupDir: r.backupDir || null,
+    rootThumbprint: after.rootThumbprint,
+    leafThumbprint: after.leafThumbprint,
+  };
+}
+
+/** Windows：把根证书写进 CurrentUser\Root；系统信任对话框由脚本自动确认，失败则提示手动信任。 */
+async function trustCertWindows(home) {
+  const paths = resolvePaths(home);
+  const r = await runWindowsCertScript('Trust', paths);
+  if (r.invocationFailed) return { ok: false, method: null, reason: r.reason, needsAdmin: false };
+  if (r.ok === true) return { ok: true, method: r.method || 'current-user-root' };
+  return { ok: false, method: null, reason: r.reason || '写入 CurrentUser\\Root 失败', needsAdmin: r.needsAdmin === true, needsManual: r.needsManual === true };
+}
+
+async function ensureCertMaterial(home) {
+  return IS_WINDOWS ? ensureCertMaterialWindows(home) : ensureCertMaterialDarwin(home);
+}
+
+async function trustCert(home) {
+  return IS_WINDOWS ? trustCertWindows(home) : trustCertDarwin(home);
 }
 
 // ───────────────────────── 第 2 步：Office 加载项清单 ─────────────────────────
@@ -249,7 +569,7 @@ function applyManifestBase(text, toBase) {
   return text.replace(new RegExp(pattern, 'g'), toBase);
 }
 
-export async function installOfficeManifest({ manifestText, officeBaseUrl = DEFAULT_OFFICE_BASE_URL, home, dryRun = false }) {
+export async function installOfficeManifest({ manifestText, officeBaseUrl = DEFAULT_OFFICE_BASE_URL, home, dryRun = false, testHooks }) {
   const p = resolvePaths(home);
   let u; try { u = new URL(officeBaseUrl); } catch { u = null; }
   if (!u || u.protocol !== 'https:' || u.hostname !== 'localhost' || Number(u.port || 443) !== 40261 || u.username || u.password || u.pathname !== '/' || u.search || u.hash) return { ok: false, reason: 'Office 地址必须为 https://localhost:40261' };
@@ -262,13 +582,49 @@ export async function installOfficeManifest({ manifestText, officeBaseUrl = DEFA
     const target = join(dir, OFFICE_FILE);
     const files = existsSync(dir) ? await readdir(dir) : [];
     for (const file of files.filter((f) => f.toLowerCase().endsWith('.xml'))) {
-      const existing = await readFile(join(dir, file), 'utf8');
+      const entry = join(dir, file);
+      // 符号链接（含 Windows 的 junction）一律先拒绝：读穿它等于把别处的文件当成本目录的清单，
+      // 归属判断就不可靠了。写入阶段还会再查一次，防的是预检之后被换掉。
+      try {
+        if ((await lstat(entry)).isSymbolicLink()) return { ok: false, reason: `拒绝覆盖符号链接清单：${entry}`, written: [] };
+      } catch (e) { if (e?.code !== 'ENOENT') throw e; }
+      let existing;
+      try { existing = await readFile(entry, 'utf8'); }
+      catch (error) {
+        // 读不出来（被占用、指向目录、权限不足）就无法判断归属，按拒绝处理。
+        return { ok: false, reason: `目录中的清单无法读取，拒绝继续：${entry}（${error.code || error.message}）`, written: [] };
+      }
       const id = ADDIN_ID_RE.exec(existing)?.[1]?.trim();
-      if (file !== OFFICE_FILE && id?.toLowerCase() === OFFICE_ID) return { ok: false, reason: `独立加载项 Id 已被其他清单占用：${file}` };
-      if (file === OFFICE_FILE && id?.toLowerCase() !== OFFICE_ID) return { ok: false, reason: `目标清单不属于本插件：${file}` };
+      if (file !== OFFICE_FILE && id?.toLowerCase() === OFFICE_ID) return { ok: false, reason: `独立加载项 Id 已被其他清单占用：${file}`, written: [] };
+      if (file === OFFICE_FILE && id?.toLowerCase() !== OFFICE_ID) return { ok: false, reason: `目标清单不属于本插件：${file}`, written: [] };
     }
     const before = await readOptional(target);
     results.push({ dir, target, before, changed: before !== text });
+  }
+  // Windows 还要过注册表这一关：Office 只认 HKCU\...\Wef\Developer 里"值名 = 清单 Id"的那条。
+  // 同 Id 的旧条目如果指向一份真实存在、且不属于本插件的清单，一律拒绝覆盖；
+  // 指向已不存在的路径（目录搬家后的残留）才允许接管，并记下旧值供回滚。
+  const manifestPath = results[0]?.target;
+  const registryKey = p.officeRegistryKey;
+  let registryBefore = null;
+  let registryChanged = false;
+  if (IS_WINDOWS && manifestPath && registryKey) {
+    const reg = await readOfficeRegistryValue(registryKey);
+    if (reg?.error) return { ok: false, reason: reg.error };
+    registryBefore = reg?.exists ? reg.value : null;
+    if (registryBefore && !isAbsolute(registryBefore)) {
+      return { ok: false, reason: `注册表中同一加载项 Id 的路径不是绝对路径，拒绝覆盖：${registryBefore}` };
+    }
+    if (registryBefore && !samePath(resolve(registryBefore), manifestPath)) {
+      const foreign = await readOptional(registryBefore);
+      if (foreign !== null) {
+        const id = ADDIN_ID_RE.exec(foreign)?.[1]?.trim();
+        if (basename(registryBefore) !== OFFICE_FILE || id?.toLowerCase() !== OFFICE_ID) {
+          return { ok: false, reason: `注册表中同一加载项 Id 已指向其他清单，拒绝覆盖：${registryBefore}` };
+        }
+      }
+    }
+    registryChanged = registryBefore === null || !samePath(resolve(registryBefore), manifestPath);
   }
   const written = [];
   const applied = [];
@@ -312,7 +668,50 @@ export async function installOfficeManifest({ manifestText, officeBaseUrl = DEFA
       return { ok: false, reason: `Office 清单写入失败：${error.message}`, written: rb.rollbackErrors.length ? written : [], ...rb };
     }
   }
-  return { ok: true, addinId: OFFICE_ID, written, results: results.map(({before, target, ...r}) => r) };
+  // 清单落盘之后再写注册表：注册表指向的文件必须已经存在，否则 Office 侧会拿到一条悬空注册。
+  // 注册表写失败就把刚才写下的清单一并回滚，不留"清单在、注册没有"的半成品。
+  if (!dryRun && IS_WINDOWS && manifestPath && registryKey && registryChanged) {
+    const previous = registryBefore;
+    if (testHooks?.beforeRegistryWrite) await testHooks.beforeRegistryWrite(manifestPath);
+    // 测试钩子可以替换写入本身，用来验证"注册表写失败 → 清单回滚 + 注册表还原"这条路径。
+    const reg = testHooks?.writeRegistry
+      ? await testHooks.writeRegistry({ registryKey, manifestPath, previous })
+      : await writeOfficeRegistryValue(registryKey, manifestPath);
+    if (!reg?.ok) {
+      const rb = await rollbackOfficeManifests();
+      const restored = await restoreOfficeRegistryValue(registryKey, previous);
+      return {
+        ok: false,
+        reason: `注册表写入失败：${reg?.reason || '未知错误'}${restored.ok ? '（注册表已还原）' : `（注册表还原失败：${restored.reason}）`}`,
+        written: rb.rollbackErrors.length ? written : [],
+        ...rb,
+        registryRestored: restored.ok,
+      };
+    }
+    // 再独立回读一次（写入函数内部的回读与写入在同一个进程里，不算独立校验）。
+    const after = testHooks?.readRegistry
+      ? await testHooks.readRegistry({ registryKey, manifestPath })
+      : await readOfficeRegistryValue(registryKey);
+    if (after?.error || after?.exists !== true || !samePath(resolve(String(after.value)), manifestPath)) {
+      const rb = await rollbackOfficeManifests();
+      const restored = await restoreOfficeRegistryValue(registryKey, previous);
+      return {
+        ok: false,
+        reason: `注册表回读校验失败：${after?.error || after?.value || '值缺失'}${restored.ok ? '（注册表已还原）' : `（注册表还原失败：${restored.reason}）`}`,
+        written: rb.rollbackErrors.length ? written : [],
+        ...rb,
+        registryRestored: restored.ok,
+      };
+    }
+  }
+  return {
+    ok: true,
+    addinId: OFFICE_ID,
+    written,
+    registryChanged: IS_WINDOWS ? registryChanged : false,
+    registryKey: IS_WINDOWS ? registryKey : null,
+    results: results.map(({ before, target, ...r }) => r),
+  };
 }
 
 // ───────────────────────── 第 3 步：WPS 加载项注册 ─────────────────────────
@@ -330,8 +729,10 @@ const xmlUnescape = (text) => text.replace(/&quot;/g, '"').replace(/&apos;/g, "'
 export const wpsItemKey = (name, url) => createHash('sha256').update(`${name}|${url}`).digest('hex').slice(0, 32);
 
 // 系统 xmllint 验证完整 XML；拒绝 DTD/实体声明，避免读取外部资源。
+// Windows 没有 xmllint，改用随插件分发的零依赖校验器（同样拒绝 DOCTYPE/ENTITY）。
 async function validWpsXml(text) {
   if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(text)) return false;
+  if (IS_WINDOWS) return isWellFormedXml(text);
   return new Promise((resolve) => {
     let child;
     try { child = spawn('/usr/bin/xmllint', ['--nonet', '--noout', '-'], { stdio: ['pipe', 'ignore', 'ignore'] }); }
@@ -351,8 +752,27 @@ async function readOptional(path) {
 }
 async function atomicWpsWrite(dir, path, text) {
   const temp = join(dir, `.connector-suite-${basename(path)}-${process.pid}-${Math.random().toString(36).slice(2)}.tmp`);
-  try { await writeFile(temp, text, { flag: 'wx' }); await rename(temp, path); }
+  try { await writeFile(temp, text, { flag: 'wx' }); await replaceFile(temp, path); }
   finally { await unlink(temp).catch(() => {}); }
+}
+
+/**
+ * 原子替换目标文件。
+ * Windows 上 rename 覆盖已存在文件可行（真机实测），但目标被 Office/WPS 占用时会 EBUSY/EPERM，
+ * 所以 Windows 上对这两种错误做有限次重试；macOS 保持一次 rename 的原行为。
+ */
+async function replaceFile(temp, target) {
+  if (!IS_WINDOWS) return rename(temp, target);
+  let lastError;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try { return await rename(temp, target); }
+    catch (error) {
+      lastError = error;
+      if (error.code !== 'EPERM' && error.code !== 'EBUSY' && error.code !== 'EACCES') throw error;
+      await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
+    }
+  }
+  throw new Error(`目标文件被其他程序占用，无法替换：${target}（${lastError.code}）`);
 }
 
 // 写入前先完整解析和备份；无法判断所有权或格式损坏时保留原文并停止。
@@ -465,7 +885,11 @@ export async function installWpsAddin({ wpsAddinUrl, home, testHooks, dryRun = f
  * @param opts.dryRun         只检查不写入
  */
 async function runSetupUnlocked(opts = {}) {
-  if (process.platform !== 'darwin') return { ok: false, code: 'UNSUPPORTED_PLATFORM', reason: '本配置仅支持 macOS' };
+  // 平台分派：macOS 走 openssl + 钥匙串 + wef 目录；Windows 走 PowerShell 证书 + 注册表；
+  // 其它平台没有可用的信任与注册路径，明确拒绝，不做任何写入。
+  if (!IS_DARWIN && !IS_WINDOWS) {
+    return { ok: false, code: 'UNSUPPORTED_PLATFORM', reason: `本配置仅支持 macOS 与 Windows，当前平台为 ${process.platform}` };
+  }
   const officeBaseUrl = opts.officeBaseUrl || DEFAULT_OFFICE_BASE_URL;
   const wpsAddinUrl = opts.wpsAddinUrl || DEFAULT_WPS_ADDIN_URL;
   const dryRun = opts.dryRun === true;
@@ -518,10 +942,13 @@ async function runSetupUnlocked(opts = {}) {
     } else {
       const trust = await trustCert(opts.home);
       if (trust.ok) {
-        steps.push({ step: '证书', changed: true, state: 'ready', note: '已在登录钥匙串中信任' });
+        steps.push({ step: '证书', changed: true, state: 'ready', note: IS_WINDOWS ? '已在 CurrentUser\\Root 中信任' : '已在登录钥匙串中信任' });
       } else {
         steps.push({ step: '证书', changed: material.generated, ok: false, state: 'untrusted', note: trust.reason });
-        manual.push(`请检查并手动信任独立根证书：${join(paths.certDir, 'office-connector-rootCA.pem')}`);
+        manual.push(`请检查并手动信任独立根证书：${join(paths.certDir, rootCertFileName())}`);
+        if (IS_WINDOWS && trust.needsManual) {
+          manual.push('双击根证书文件 →「安装证书」→「当前用户」→「将所有证书放入下列存储」→「受信任的根证书颁发机构」');
+        }
       }
     }
   }
@@ -532,11 +959,16 @@ async function runSetupUnlocked(opts = {}) {
   if (!opts.manifestText) {
     steps.push({ step: 'Office 加载项', changed: false, ok: false, note: '缺少清单内容' });
   } else if (dryRun) {
-    steps.push({ step: 'Office 加载项', changed: false, note: `将写入 ${paths.officeWef.length} 个目录，地址 ${officeBaseUrl}` });
+    steps.push({ step: 'Office 加载项', changed: false, note: `将写入 ${paths.officeWef.length} 个目录，地址 ${officeBaseUrl}${IS_WINDOWS ? '；并写入注册表 HKCU\\SOFTWARE\\Microsoft\\Office\\16.0\\Wef\\Developer' : ''}` });
   } else {
     const r = await installOfficeManifest({ manifestText: opts.manifestText, officeBaseUrl, home: opts.home });
-    steps.push({ step: 'Office 加载项', changed: r.ok ? r.results.some((x) => x.changed) : Boolean(r.written?.length), ok: r.ok, note: r.ok ? `清单 ${r.addinId} 已就位` : `${r.reason}${r.written?.length ? `；已写入 ${r.written.length} 处，未自动回滚` : ''}`, detail: r.ok ? r.results : { written: r.written || [] } });
-    if (r.ok) manual.push('打开 Excel 或 Word，在"插入 → 加载项"里找到 Connector Suite DSH 并点信任');
+    const officeNote = r.ok
+      ? `清单 ${r.addinId} 已就位${IS_WINDOWS ? (r.registryChanged ? '，注册表已写入并回读校验' : '，注册表无需改动') : ''}`
+      : `${r.reason}${r.written?.length ? `；已写入 ${r.written.length} 处，未自动回滚` : ''}`;
+    steps.push({ step: 'Office 加载项', changed: r.ok ? (r.results.some((x) => x.changed) || r.registryChanged) : Boolean(r.written?.length), ok: r.ok, note: officeNote, detail: r.ok ? r.results : { written: r.written || [] } });
+    if (r.ok) manual.push(IS_WINDOWS
+      ? '打开 Excel 或 Word，在"插入 → 加载项 → 共享文件夹/开发人员加载项"里找到 Connector Suite DSH；首次会提示"信任此加载项"，点"信任"'
+      : '打开 Excel 或 Word，在"插入 → 加载项"里找到 Connector Suite DSH 并点信任');
   }
 
   if (!dryRun && steps.some((s) => s.ok === false)) return { ok: false, dryRun, officeBaseUrl, wpsAddinUrl, steps, manual };
@@ -608,5 +1040,15 @@ export async function inspectSetup(opts = {}) {
     dir,
     installed: expectedManifest !== null && (await readOptional(join(dir, OFFICE_FILE))) === expectedManifest,
   })));
+  // Windows：清单落盘不算注册完成，注册表里那条值必须正好指向这份清单。
+  if (IS_WINDOWS && office.length && p.officeRegistryKey) {
+    const manifestPath = join(p.officeWef[0], OFFICE_FILE);
+    const reg = await readOfficeRegistryValue(p.officeRegistryKey);
+    const registered = !reg?.error && reg?.exists === true && isAbsolute(String(reg.value))
+      && samePath(resolve(String(reg.value)), manifestPath);
+    office[0].registered = registered;
+    office[0].registryKey = p.officeRegistryKey;
+    if (reg?.error) office[0].registryError = reg.error;
+  }
   return { certificate: cert, office, wps };
 }
