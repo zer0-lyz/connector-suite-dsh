@@ -28,10 +28,12 @@ const WINDOWS_READ_SCRIPT = [
   '$out = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), (New-Object System.Text.UTF8Encoding($false)))',
   '$text = $null',
   '$last = $null',
-  // 剪贴板被别的进程占用时 Get-Clipboard 抛 ExternalException，重试几次再认输。
-  'for ($i = 0; $i -lt 8; $i++) {',
+  // 剪贴板被别的进程占用时 Get-Clipboard 抛 ExternalException。
+  // 真机上 WPS 占用剪贴板时，8 次 × 60ms（约 0.5 秒）不够，会把整条写入打成 CLIPBOARD_FAILED；
+  // 改成 10 次递增退避（60→300ms，合计约 2.4 秒），仍远小于 10 秒超时。
+  'for ($i = 0; $i -lt 10; $i++) {',
   '  try { $text = Get-Clipboard -Raw; $last = $null; break }',
-  '  catch { $last = $_; Start-Sleep -Milliseconds 60 }',
+  '  catch { $last = $_; Start-Sleep -Milliseconds ([Math]::Min(60 * ($i + 1), 300)) }',
   '}',
   'if ($null -ne $last) {',
   `  $out.Write('${WINDOWS_ERROR_MARKER}' + $last.Exception.GetType().Name + ': ' + $last.Exception.Message)`,
@@ -52,12 +54,12 @@ const WINDOWS_WRITE_SCRIPT = [
   '$stream.CopyTo($buffer)',
   '$text = [Text.Encoding]::UTF8.GetString($buffer.ToArray())',
   '$last = $null',
-  // 剪贴板被别的进程占用时 Set-Clipboard 抛 ExternalException，重试几次再认输。
-  'for ($i = 0; $i -lt 8; $i++) {',
+  // 剪贴板被别的进程占用时 Set-Clipboard 抛 ExternalException，重试策略与读侧一致。
+  'for ($i = 0; $i -lt 10; $i++) {',
   '  try {',
   '    if ($text.Length -eq 0) { Set-Clipboard -Value $null } else { Set-Clipboard -Value $text }',
   '    $last = $null; break',
-  '  } catch { $last = $_; Start-Sleep -Milliseconds 60 }',
+  '  } catch { $last = $_; Start-Sleep -Milliseconds ([Math]::Min(60 * ($i + 1), 300)) }',
   '}',
   'if ($null -ne $last) {',
   '  $out = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), (New-Object System.Text.UTF8Encoding($false)))',
