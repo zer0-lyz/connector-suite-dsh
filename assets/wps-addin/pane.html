@@ -14,7 +14,9 @@
 </head>
 <body>
   <h1 id="pageTitle">Connector Suite DSH</h1>
-  <p>DSH 插件版本 v0.1.0</p>
+  <!-- 版本号不写死：启动时向插件的 /api/update/check 取 package.json 的 version，
+       否则每次更新插件都要记得回来改这一行，忘了就会一直显示旧版本。 -->
+  <p id="pluginVersion">DSH 插件版本 读取中…</p>
   <p id="status" role="status">连接状态：检查中</p>
   <section><dl><dt>当前文档</dt><dd id="document">等待文档注册</dd><dt>文档会话</dt><dd id="session">未注册</dd></dl></section>
   <button id="refresh" type="button">刷新连接状态</button>
@@ -26,6 +28,22 @@
       const status = document.getElementById('status');
       const doc = document.getElementById('document');
       const session = document.getElementById('session');
+      const version = document.getElementById('pluginVersion');
+      // 版本号单独取：这条请求不带访问标识，失败也不该影响下面的连接状态显示。
+      async function loadVersion() {
+        // 页面没这个元素就跳过：本段脚本会被单独抽出来在精简环境里运行，
+        // 缺元素不该让整个连接状态检查抛错。
+        if (!version) return;
+        try {
+          const origin = resolveWpsConnectorBridgeUrl();
+          const response = await fetch(origin + '/api/update/check', {cache:'no-store'});
+          const data = await response.json();
+          const value = data && data.current && data.current.version;
+          version.textContent = value ? 'DSH 插件版本 v' + value : 'DSH 插件版本 未知';
+        } catch (error) {
+          version.textContent = 'DSH 插件版本 读取失败';
+        }
+      }
       async function refresh() {
         try {
           // The runtime validates this same page origin before using it.
@@ -59,6 +77,7 @@
       }
       document.getElementById('refresh').addEventListener('click', refresh);
       window.addEventListener('wpsConnectorStateChanged', refresh);
+      loadVersion();
       refresh();
     }());
   </script>

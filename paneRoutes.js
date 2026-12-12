@@ -9,6 +9,9 @@ import { listDocuments, bindDocument, unbindDocument, listThreadBindings } from 
 import { readDeepseekCatalog, resolveThreadIdentity } from './deepseekCatalog.js';
 import { inspectSetup, runSetup } from './setup.js';
 import { loadManifestText, checkWpsRegistrationTarget, checkOfficeRegistrationTarget } from './setupTool.js';
+// 版本号只有一个来源：routes.js 从 package.json 读出来的 PRODUCT_VERSION。
+// 面板显示的和加载项「检查更新」看到的是同一个值，改版本号不用改两处。
+import { PRODUCT_VERSION } from './routes.js';
 
 const json = (status, body) => new Response(JSON.stringify(body), {
   status,
@@ -52,7 +55,13 @@ function summarizeSetup(status) {
       needsTrust: certState === 'untrusted',
     },
     office: { installed: officeInstalled, total: officeTotal, ok: officeInstalled === officeTotal },
-    wps: { registered: Boolean(status.wps.registered), ok: Boolean(status.wps.registered) },
+    // registered 是「WPS 认不认这条注册」，loaded 是「WPS 这次启动有没有真的把它加载起来」。
+    // 注册了但没加载，多半是改了注册表还没重启 WPS，两件事要分开说。
+    wps: {
+      registered: Boolean(status.wps.registered),
+      ok: Boolean(status.wps.registered),
+      loaded: status.wps.loaded || { wps: false, et: false },
+    },
   };
 }
 
@@ -152,6 +161,7 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
       return json(200, {
         ok: true,
         plugin: 'connector-suite-dsh',
+        version: PRODUCT_VERSION,
         startedAt: state.startedAt ?? null,
         fixedPort: httpPort,
         fixedPortError: state.fixedPortError ?? null,
@@ -219,7 +229,15 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
     // WPS 专用配置不读取或修改 Office/证书，也不要求 Office 清单存在。
     if (path === '/pane/wps-setup/check' && method === 'GET') {
       const status = await inspect({ scope: 'wps', wpsAddinUrl: config.wpsAddinUrl });
-      return json(200, { ok: true, ready: Boolean(status.wps?.registered), wps: { registered: Boolean(status.wps?.registered), ok: Boolean(status.wps?.registered) } });
+      return json(200, {
+        ok: true,
+        ready: Boolean(status.wps?.registered),
+        wps: {
+          registered: Boolean(status.wps?.registered),
+          ok: Boolean(status.wps?.registered),
+          loaded: status.wps?.loaded || { wps: false, et: false },
+        },
+      });
     }
     if (path === '/pane/wps-setup/run' && method === 'POST') {
       const body = await readJson(request);

@@ -47,37 +47,57 @@ window.__ModuleLoader__.load({
     }
 
     // ---------- 样式 ----------
+    // 只用 DSH 主题里真实存在的变量（Theme.listTokens 给出的 14 个）。
+    // 之前引用的 --dsw-alias-state-info-primary、--dsw-alias-state-warning-primary、
+    // --dsw-alias-fill-l1/l2/l3 都不存在，会静默落到硬编码色，深色模式下面板就花了。
+    const OK = 'var(--dsw-alias-state-success-primary,#2e7d32)';
+    const BAD = 'var(--dsw-alias-state-error-primary,#c0392b)';
     const S = {
-      // 侧栏可以拖得很窄：根节点不设最小宽度，内容才会在卡片内换行，而不是把面板撑宽。
-      root: { padding: '12px 14px', fontSize: 13, lineHeight: 1.6, color: 'var(--dsw-alias-label-primary,#222)', overflow: 'auto', height: '100%', boxSizing: 'border-box', minWidth: 0, overflowWrap: 'anywhere' },
-      head: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 },
-      title: { fontSize: 14, fontWeight: 600 },
-      card: { border: '1px solid var(--dsw-alias-border-l1,#e5e5e5)', borderRadius: 8, padding: 10, marginBottom: 10, minWidth: 0, overflow: 'hidden' },
-      label: { fontSize: 12, color: 'var(--dsw-alias-label-secondary,#666)', marginBottom: 4 },
-      hint: { fontSize: 12, color: 'var(--dsw-alias-label-secondary,#888)' },
-      // 每条文档占两行：第一行是类型、文件名和状态，第二行是操作按钮。侧栏窄时按钮换到下一行，不会溢出。
-      row: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, padding: '8px 0', borderBottom: '1px solid var(--dsw-alias-border-l1,#f0f0f0)' },
+      // 侧栏可以拖得很窄：根节点不设最小宽度，内容在行内换行，而不是把面板撑宽。
+      root: { padding: '10px 12px 16px', fontSize: 13, lineHeight: 1.5, color: 'var(--dsw-alias-label-primary,#222)', overflow: 'auto', height: '100%', boxSizing: 'border-box', minWidth: 0, overflowWrap: 'anywhere' },
+      // 标题行：名字、版本号、刷新按钮挤在一行。
+      head: { display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 },
+      title: { fontSize: 14, fontWeight: 600, letterSpacing: '-0.01em' },
+      version: { fontSize: 11, color: 'var(--dsw-alias-label-secondary,#999)', fontVariantNumeric: 'tabular-nums' },
+      // 分区靠一条发丝线加上下留白区分，不画卡片边框——侧栏本来就窄，卡片白吃两圈内边距。
+      section: { borderTop: '1px solid var(--dsw-alias-border-l1,#ececec)', marginTop: 10, paddingTop: 10 },
+      sectionLabel: { fontSize: 11, fontWeight: 600, letterSpacing: '0.02em', color: 'var(--dsw-alias-label-secondary,#999)', marginBottom: 4 },
+      // 折叠标题：整行可点，右侧跟一句摘要。折起来时这一行就是该分区的全部内容。
+      disclosure: { display: 'flex', alignItems: 'center', gap: 6, width: '100%', padding: 0, border: 'none', background: 'transparent', color: 'var(--dsw-alias-label-secondary,#999)', fontFamily: 'inherit', fontSize: 11, fontWeight: 600, letterSpacing: '0.02em', lineHeight: 'inherit', textAlign: 'left', cursor: 'pointer' },
+      disclosureSummary: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 5, fontWeight: 400, letterSpacing: 0, minWidth: 0 },
+      foldBody: { marginTop: 6 },
+      hint: { fontSize: 12, color: 'var(--dsw-alias-label-secondary,#999)' },
+      // 状态行：圆点 + 名称 + 说明。名称列定宽让三行对齐，说明可换行，窄栏下也不会撑宽。
+      statRow: { display: 'flex', alignItems: 'baseline', gap: 8, padding: '3px 0' },
+      statName: { width: 76, flexShrink: 0, fontSize: 12 },
+      statNote: { flex: 1, minWidth: 0, fontSize: 12, color: 'var(--dsw-alias-label-secondary,#999)' },
+      dot: { width: 6, height: 6, borderRadius: '50%', flexShrink: 0, alignSelf: 'center' },
+      // 两个桥并排，窄栏时整组换行。
+      bridgeRow: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' },
+      bridgeItem: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 },
+      // 每条文档一行：类型、文件名、状态、操作。侧栏窄时后面的元素换到下一行，不会溢出。
+      row: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, padding: '6px 0' },
       docName: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-      badge: { fontSize: 11, padding: '1px 6px', borderRadius: 4, background: 'var(--dsw-alias-state-success-primary,#2e7d32)', color: '#fff', flexShrink: 0 },
-      tag: { fontSize: 11, padding: '1px 6px', borderRadius: 4, background: 'var(--dsw-alias-fill-l2,#f2f2f2)', color: 'var(--dsw-alias-label-secondary,#666)', flexShrink: 0 },
-      btn: { fontSize: 12, padding: '4px 8px', borderRadius: 6, whiteSpace: 'nowrap', border: '1px solid var(--dsw-alias-border-l1,#ddd)', background: 'transparent', color: 'inherit', cursor: 'pointer', flexShrink: 0 },
-      btnPrimary: { fontSize: 12, padding: '4px 8px', borderRadius: 6, whiteSpace: 'nowrap', border: 'none', background: 'var(--dsw-alias-state-info-primary,#2f6fed)', color: '#fff', cursor: 'pointer', flexShrink: 0 },
+      badge: { fontSize: 11, padding: '0 5px', borderRadius: 4, lineHeight: '18px', background: OK, color: '#fff', flexShrink: 0 },
+      tag: { fontSize: 11, padding: '0 5px', borderRadius: 4, lineHeight: '18px', background: 'var(--dsw-alias-bg-layer-1,#f3f3f3)', color: 'var(--dsw-alias-label-secondary,#777)', flexShrink: 0 },
+      // 软色标签只换字色、底色和普通标签一样：侧栏里颜色越少越安静。
+      badgeSoft: { fontSize: 11, padding: '0 5px', borderRadius: 4, lineHeight: '18px', background: 'var(--dsw-alias-bg-layer-1,#f3f3f3)', color: 'var(--dsw-alias-brand-primary,#2f6fed)', flexShrink: 0 },
+      // 被其他对话绑定时用的提示色，和绿色的「已打开」区分开。
+      badgeWarn: { fontSize: 11, padding: '0 5px', borderRadius: 4, lineHeight: '18px', background: 'var(--dsw-alias-bg-layer-1,#f3f3f3)', color: 'var(--dsw-alias-state-warn-primary,#b26a00)', flexShrink: 0 },
+      btn: { fontSize: 12, padding: '3px 8px', borderRadius: 6, whiteSpace: 'nowrap', border: '1px solid var(--dsw-alias-border-l1,#ddd)', background: 'transparent', color: 'inherit', cursor: 'pointer', flexShrink: 0 },
+      btnPrimary: { fontSize: 12, padding: '3px 8px', borderRadius: 6, whiteSpace: 'nowrap', border: 'none', background: 'var(--dsw-alias-brand-primary,#2f6fed)', color: '#fff', cursor: 'pointer', flexShrink: 0 },
       // 解绑按钮：和「绑定」并排放在同一行，颜色用中性灰，避免和主操作抢视线。
-      btnGhost: { fontSize: 12, padding: '4px 8px', borderRadius: 6, whiteSpace: 'nowrap', border: '1px solid var(--dsw-alias-border-l1,#ddd)', background: 'transparent', color: 'var(--dsw-alias-label-secondary,#666)', cursor: 'pointer', flexShrink: 0 },
-      errorBox: { border: '1px solid var(--dsw-alias-state-error-primary,#c0392b)', borderRadius: 8, padding: 10, marginBottom: 10 },
-      warnBox: { border: '1px solid var(--dsw-alias-border-l1,#e5e5e5)', borderRadius: 8, padding: 10, marginBottom: 10, background: 'var(--dsw-alias-fill-l1,#fafafa)' },
+      btnGhost: { fontSize: 12, padding: '3px 8px', borderRadius: 6, whiteSpace: 'nowrap', border: '1px solid var(--dsw-alias-border-l1,#ddd)', background: 'transparent', color: 'var(--dsw-alias-label-secondary,#777)', cursor: 'pointer', flexShrink: 0 },
+      iconBtn: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 24, height: 24, padding: 0, borderRadius: 6, border: '1px solid var(--dsw-alias-border-l1,#ddd)', background: 'transparent', color: 'var(--dsw-alias-label-secondary,#777)', cursor: 'pointer', flexShrink: 0 },
+      // 提示条改成左侧一道色条：比整圈边框省地方，指向性也更强。
+      errorBox: { borderLeft: '2px solid var(--dsw-alias-state-error-primary,#c0392b)', paddingLeft: 8, marginBottom: 8 },
+      warnBox: { borderLeft: '2px solid var(--dsw-alias-state-warn-primary,#b26a00)', paddingLeft: 8, marginBottom: 8 },
       pre: { whiteSpace: 'pre-wrap', fontSize: 11, lineHeight: 1.5, margin: 0, wordBreak: 'break-all' },
       toast: { position: 'fixed', top: 14, right: 14, zIndex: 99, padding: '6px 12px', borderRadius: 8, color: '#fff', fontSize: 12, boxShadow: '0 2px 8px rgba(0,0,0,.25)' },
-      dot: { width: 8, height: 8, borderRadius: '50%', flexShrink: 0 },
-      stepRow: { display: 'flex', alignItems: 'flex-start', gap: 8, padding: '6px 0', borderBottom: '1px solid var(--dsw-alias-border-l1,#f0f0f0)' },
+      stepRow: { display: 'flex', alignItems: 'flex-start', gap: 8, padding: '3px 0' },
       stepName: { width: 78, flexShrink: 0, fontSize: 12 },
-      stepNote: { flex: 1, minWidth: 0, fontSize: 12, color: 'var(--dsw-alias-label-secondary,#666)', wordBreak: 'break-word' },
-      manualList: { margin: '6px 0 0', paddingLeft: 18, fontSize: 12, color: 'var(--dsw-alias-label-secondary,#666)' },
-      okBox: { border: '1px solid var(--dsw-alias-state-success-primary,#2e7d32)', borderRadius: 8, padding: 10, marginBottom: 10 },
-      // 「当前对话绑定总览」里文档行的备注（已打开 / 未打开）。
-      badgeSoft: { fontSize: 11, padding: '1px 6px', borderRadius: 4, background: 'var(--dsw-alias-fill-l3,#e8f0fe)', color: 'var(--dsw-alias-state-info-primary,#2f6fed)', flexShrink: 0 },
-      // 被其他对话绑定时用的提示色，和绿色的「已打开」区分开。
-      badgeWarn: { fontSize: 11, padding: '1px 6px', borderRadius: 4, background: 'var(--dsw-alias-fill-l2,#fdf1e3)', color: 'var(--dsw-alias-state-warning-primary,#b26a00)', flexShrink: 0 },
+      stepNote: { flex: 1, minWidth: 0, fontSize: 12, color: 'var(--dsw-alias-label-secondary,#999)', wordBreak: 'break-word' },
+      manualList: { margin: '2px 0 0', paddingLeft: 16, fontSize: 12, color: 'var(--dsw-alias-label-secondary,#999)' },
     };
 
     const HOST_LABEL = { et: 'WPS 表格', wpp: 'WPS 文字', excel: 'Excel', word: 'Word' };
@@ -117,7 +137,7 @@ window.__ModuleLoader__.load({
     function PanelIcon(props) {
       const size = (props && props.size) || 18;
       const active = props && props.active;
-      const stroke = active ? 'var(--dsw-alias-state-info-primary,#2f6fed)' : 'currentColor';
+      const stroke = active ? 'var(--dsw-alias-brand-primary,#2f6fed)' : 'currentColor';
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke, strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' },
         h('rect', { x: 3, y: 4, width: 18, height: 16, rx: 2 }),
         h('path', { d: 'M3 10h18' }),
@@ -129,11 +149,11 @@ window.__ModuleLoader__.load({
     // 每一项的状态文案都是给人看的，不直接把后端的状态码甩出来。
     const SETUP_ITEMS = [
       { key: 'certificate', label: '本机证书' },
-      { key: 'office', label: 'DSH Office 加载项' },
-      { key: 'wps', label: 'DSH WPS 加载项' },
+      { key: 'office', label: 'Office 加载项' },
+      { key: 'wps', label: 'WPS 加载项' },
     ];
 
-    function setupItemText(key, item, setup) {
+    function setupItemText(key, item) {
       if (!item) return '尚未取得状态';
       if (key === 'certificate') {
         if (item.ok) return '已生成并被系统信任';
@@ -145,64 +165,91 @@ window.__ModuleLoader__.load({
         if (item.ok) return '清单已写入 Excel 和 Word';
         return `写了 ${item.installed} / ${item.total} 个位置`;
       }
-      if (item.ok) return '已在 WPS 里注册';
-      return '还没注册';
+      if (!item.ok) return '还没注册';
+      // 注册成立只是「WPS 认这条记录」。这次启动有没有真的把两个组件加载起来是另一件事，
+      // 加载项改了注册表没重启 WPS 时会卡在这一步，不能笼统报「已注册」让人以为能用。
+      const loaded = item.loaded || {};
+      const missing = [!loaded.et && '表格', !loaded.wps && '文字'].filter(Boolean);
+      return missing.length ? `已注册，但${missing.join('和')}组件这次没加载` : '已注册，表格和文字组件均已加载';
     }
 
     function SetupCard(props) {
-      const { setup, busy, onPreview, onRun, preview, running, runResult, error } = props;
+      const { setup, busy, onPreview, onRun, preview, running, runResult, error, open, onToggle } = props;
       const items = setup ? SETUP_ITEMS.map((def) => ({
         ...def,
         item: setup[def.key],
         ok: Boolean(setup[def.key] && setup[def.key].ok),
-        text: setupItemText(def.key, setup[def.key], setup),
+        text: setupItemText(def.key, setup[def.key]),
       })) : [];
+      const badCount = items.filter((it) => !it.ok).length;
+      const manualCount = ((runResult && runResult.manual) || []).length;
+      // 折起来时标题行必须自己能说明问题，否则用户看不到「还有事要做」就把它当成已就绪。
+      const summaryText = !setup
+        ? (busy ? '检查中…' : '尚未取得状态')
+        : manualCount > 0
+          ? `还有 ${manualCount} 步手工`
+          : setup.ready ? '已配置' : `${badCount} 项待处理`;
 
-      return h('div', { style: S.card },
-        h('div', { style: S.label }, '本机配置'),
+      return h('div', { style: S.section },
+        h('button', {
+          style: S.disclosure, onClick: onToggle,
+          'aria-expanded': open ? 'true' : 'false',
+          title: open ? '收起本机配置详情' : '展开本机配置详情',
+        },
+          h('svg', {
+            width: 10, height: 10, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+            strokeWidth: 2.5, strokeLinecap: 'round', strokeLinejoin: 'round', style: { flexShrink: 0 },
+          }, h('path', { d: open ? 'M6 9l6 6 6-6' : 'M9 6l6 6-6 6' })),
+          h('span', null, '本机配置'),
+          h('span', { style: S.disclosureSummary },
+            items.map((it) => h('span', {
+              key: it.key, style: { ...S.dot, background: it.ok ? OK : BAD }, title: it.label + '：' + it.text,
+            })),
+            h('span', { style: { fontSize: 11, whiteSpace: 'nowrap' } }, summaryText))),
 
-        !setup && h('div', { style: S.hint }, busy ? '正在检查…' : '尚未取得状态'),
+        open && h('div', { style: S.foldBody },
+          !setup && h('div', { style: S.hint }, busy ? '正在检查…' : '尚未取得状态'),
 
-        items.map((it) => h('div', { key: it.key, style: { display: 'flex', alignItems: 'center', gap: 8, padding: '3px 0' } },
-          h('span', { style: { ...S.dot, background: it.ok ? 'var(--dsw-alias-state-success-primary,#2e7d32)' : 'var(--dsw-alias-state-error-primary,#c0392b)' } }),
-          h('span', { style: { width: 78, flexShrink: 0, fontSize: 12 } }, it.label),
-          h('span', { style: { ...S.hint, flex: 1, minWidth: 0 } }, it.text))),
+          items.map((it) => h('div', { key: it.key, style: S.statRow },
+            h('span', { style: { ...S.dot, background: it.ok ? OK : BAD } }),
+            h('span', { style: S.statName }, it.label),
+            h('span', { style: S.statNote }, it.text))),
 
-        setup?.officeTarget && !setup.officeTarget.ready && h('div', { style: S.hint }, setup.officeTarget.message || 'Office HTTPS 服务尚未就绪，请重启后检查。'),
-        setup?.wpsTarget && !setup.wpsTarget.ok && h('div', { style: S.hint }, setup.wpsTarget.message),
-        error && h('div', { style: { ...S.hint, color: 'var(--dsw-alias-state-error-primary,#c0392b)', marginTop: 6 } }, error),
+          setup?.officeTarget && !setup.officeTarget.ready && h('div', { style: { ...S.hint, marginTop: 4 } }, setup.officeTarget.message || 'Office HTTPS 服务尚未就绪，请重启后检查。'),
+          setup?.wpsTarget && !setup.wpsTarget.ok && h('div', { style: { ...S.hint, marginTop: 4 } }, setup.wpsTarget.message),
+          error && h('div', { style: { ...S.hint, color: BAD, marginTop: 4 } }, error),
 
-        // 已全部到位：只留一个重新检查的入口，不摆按钮让人以为还有事要做。
-        setup && setup.ready && !runResult && h('div', { style: { marginTop: 8 } },
-          h('span', { style: S.badge }, '配置检查通过，宿主连接尚需验证')),
+          // 已全部到位：只留一个重新检查的入口，不摆按钮让人以为还有事要做。
+          setup && setup.ready && !runResult && h('div', { style: { marginTop: 6 } },
+            h('span', { style: S.badge }, '配置检查通过，宿主连接尚需验证')),
 
-        setup && !setup.ready && !runResult && h('div', { style: { display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' } },
-          h('button', { style: S.btn, onClick: onPreview, disabled: busy || running }, running ? '处理中…' : '先看看要改什么'),
-          h('button', { style: S.btnPrimary, onClick: onRun, disabled: busy || running }, running ? '处理中…' : '一键配置')),
+          setup && !setup.ready && !runResult && h('div', { style: { display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' } },
+            h('button', { style: S.btn, onClick: onPreview, disabled: busy || running }, running ? '处理中…' : '先看看要改什么'),
+            h('button', { style: S.btnPrimary, onClick: onRun, disabled: busy || running }, running ? '处理中…' : '一键配置')),
 
-        // 预览：只说不做，让用户先知道要动哪些文件。
-        preview && !runResult && h('div', { style: { marginTop: 8 } },
-          h('div', { style: S.label }, '预览（不会写入任何文件）'),
-          (preview.steps || []).map((s, i) => h('div', { key: 'p' + i, style: S.stepRow },
-            h('span', { style: S.stepName }, s.step),
-            h('span', { style: S.stepNote }, s.note || (s.changed ? '会改动' : '无需改动')))),
-          h('div', { style: { display: 'flex', gap: 8, marginTop: 8 } },
-            h('button', { style: S.btnPrimary, onClick: onRun, disabled: running }, running ? '配置中…' : '确认执行'))),
+          // 预览：只说不做，让用户先知道要动哪些文件。
+          preview && !runResult && h('div', { style: { marginTop: 8 } },
+            h('div', { style: S.sectionLabel }, '预览（不会写入任何文件）'),
+            (preview.steps || []).map((s, i) => h('div', { key: 'p' + i, style: S.stepRow },
+              h('span', { style: S.stepName }, s.step),
+              h('span', { style: S.stepNote }, s.note || (s.changed ? '会改动' : '无需改动')))),
+            h('div', { style: { display: 'flex', gap: 6, marginTop: 6 } },
+              h('button', { style: S.btnPrimary, onClick: onRun, disabled: running }, running ? '配置中…' : '确认执行'))),
 
-        // 执行结果：分三段——做了什么、还剩什么要手工做、现在状态。
-        runResult && h('div', { style: { marginTop: 8 } },
-          h('div', { style: S.label }, '执行结果'),
-          (runResult.steps || []).map((s, i) => h('div', { key: 'r' + i, style: S.stepRow },
-            h('span', { style: { ...S.dot, marginTop: 5, background: s.ok === false ? 'var(--dsw-alias-state-error-primary,#c0392b)' : 'var(--dsw-alias-state-success-primary,#2e7d32)' } }),
-            h('span', { style: S.stepName }, s.step),
-            h('span', { style: S.stepNote }, s.note || (s.changed ? '已改动' : '无需改动')))),
-          (runResult.manual || []).length > 0 && h('div', { style: { marginTop: 8 } },
-            h('div', { style: S.label }, '还需要你手工做'),
-            h('ul', { style: S.manualList },
-              runResult.manual.map((m, i) => h('li', { key: 'm' + i, style: { marginBottom: 4 } }, m)))),
-          runResult.summary && runResult.summary.ready
-            ? h('div', { style: { marginTop: 8 } }, h('span', { style: S.badge }, '配置检查通过，宿主连接尚需验证'))
-            : h('div', { style: { ...S.hint, marginTop: 8 } }, '配置还没全部到位，按上面的提示处理后再点刷新。')));
+          // 执行结果：分三段——做了什么、还剩什么要手工做、现在状态。
+          runResult && h('div', { style: { marginTop: 8 } },
+            h('div', { style: S.sectionLabel }, '执行结果'),
+            (runResult.steps || []).map((s, i) => h('div', { key: 'r' + i, style: S.stepRow },
+              h('span', { style: { ...S.dot, marginTop: 5, background: s.ok === false ? BAD : OK } }),
+              h('span', { style: S.stepName }, s.step),
+              h('span', { style: S.stepNote }, s.note || (s.changed ? '已改动' : '无需改动')))),
+            (runResult.manual || []).length > 0 && h('div', { style: { marginTop: 6 } },
+              h('div', { style: S.sectionLabel }, '还需要你手工做'),
+              h('ul', { style: S.manualList },
+                runResult.manual.map((m, i) => h('li', { key: 'm' + i }, m)))),
+            runResult.summary && runResult.summary.ready
+              ? h('div', { style: { marginTop: 6 } }, h('span', { style: S.badge }, '配置检查通过，宿主连接尚需验证'))
+              : h('div', { style: { ...S.hint, marginTop: 6 } }, '配置还没全部到位，按上面的提示处理后再点刷新。'))));
     }
 
     // ---------- 面板 ----------
@@ -226,6 +273,9 @@ window.__ModuleLoader__.load({
       const [runResult, setRunResult] = useState(null);
       const [setupBusy, setSetupBusy] = useState(false);
       const [setupError, setSetupError] = useState('');
+      // null = 还没人点过，跟着「有没有事要做」走；点过之后固定成用户的选择，
+      // 否则每次 refresh 都会把用户刚展开的详情又折回去。
+      const [setupOpen, setSetupOpen] = useState(null);
 
       const toast2 = useCallback((msg, kind) => {
         setToast({ msg, kind });
@@ -374,44 +424,68 @@ window.__ModuleLoader__.load({
         setSetupBusy(false);
       };
 
+      // 没人手动点过时：正在预览、出错、或还没跑过配置且没配好，就展开（按钮和提示得看得见）；
+      // 跑过配置或已经全好，就折成一行，只留后台程序的运行状态。
+      // 折起来也不能让人误以为「全好了」，所以摘要文字由 SetupCard 自己算，这里只给布尔值。
+      const setupNeedsAction = Boolean(preview)
+        || Boolean(setupError)
+        || Boolean(setup && !setup.ready && !runResult);
+      const setupExpanded = setupOpen === null ? setupNeedsAction : setupOpen;
+
       return h('div', { style: S.root },
-        toast && h('div', { style: { ...S.toast, background: toast.kind === 'danger' ? 'var(--dsw-alias-state-error-primary,#c0392b)' : 'var(--dsw-alias-state-success-primary,#2e7d32)' } }, toast.msg),
+        toast && h('div', { style: { ...S.toast, background: toast.kind === 'danger' ? BAD : OK } }, toast.msg),
 
         h('div', { style: S.head },
           h('span', { style: S.title }, '连接器'),
-          h('button', { style: S.btn, onClick: () => refresh(), disabled: busy }, busy ? '刷新中…' : '刷新')),
+          // 版本号来自后端 /pane/status（同一个 package.json 的 version），不是前端写死的。
+          status && status.version && h('span', { style: S.version }, 'v' + status.version),
+          h('span', { style: { flex: 1 } }),
+          h('button', {
+            style: S.iconBtn, onClick: () => refresh(), disabled: busy,
+            title: busy ? '刷新中…' : '刷新',
+            'aria-label': '刷新',
+          }, h('svg', {
+            width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none',
+            stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round',
+          }, h('path', { d: 'M20 11a8 8 0 1 0-2.3 6' }), h('path', { d: 'M20 4v7h-7' })))),
 
         error && h('div', { style: S.errorBox },
-          h('div', { style: { fontWeight: 600, marginBottom: 4 } }, '出错了'),
+          h('div', { style: { fontWeight: 600, marginBottom: 2 } }, '出错了'),
           h('div', { style: { fontSize: 12 } }, error)),
 
         !threadId && h('div', { style: S.warnBox },
-          h('div', { style: { fontWeight: 600, marginBottom: 4 } }, '当前没有打开的对话'),
+          h('div', { style: { fontWeight: 600, marginBottom: 2 } }, '当前没有打开的对话'),
           h('div', { style: S.hint }, '绑定是「某个对话 ↔ 某个文档」的关系。请先打开或新建一个对话，再回来绑定文档。')),
 
-        h('div', { style: S.card },
-          h('div', { style: S.label }, '后台程序'),
+        h('div', { style: S.section },
+          h('div', { style: S.sectionLabel }, '后台程序'),
           bridges.length === 0 && h('div', { style: S.hint }, busy ? '正在检查…' : '尚未取得状态'),
-          bridges.map((b) => h('div', { key: b.id, style: { display: 'flex', alignItems: 'center', gap: 8, padding: '3px 0' } },
-            h('span', { style: { ...S.dot, background: b.reachable ? 'var(--dsw-alias-state-success-primary,#2e7d32)' : 'var(--dsw-alias-state-error-primary,#c0392b)' } }),
-            h('span', { style: { flex: 1 } }, b.label),
-            h('span', { style: S.hint }, b.reachable ? '正常' : '没连上'))),
-          status && status.fixedPortError && h('div', { style: { ...S.hint, marginTop: 6 } }, '固定端口异常：' + status.fixedPortError)),
+          h('div', { style: S.bridgeRow },
+            bridges.map((b) => h('span', { key: b.id, style: S.bridgeItem, title: b.reachable ? b.url : (b.error || '没连上') },
+              h('span', { style: { ...S.dot, background: b.reachable ? OK : BAD } }),
+              b.label,
+              h('span', { style: S.hint }, b.reachable ? '正常' : '没连上')))),
+          status && status.fixedPortError && h('div', { style: { ...S.hint, marginTop: 4 } }, '固定端口异常：' + status.fixedPortError)),
 
         h(SetupCard, {
           setup, busy, running: setupBusy, preview, runResult, error: setupError,
           onPreview: previewSetup, onRun: runSetupNow,
+          open: setupExpanded, onToggle: () => setSetupOpen(!setupExpanded),
         }),
 
-        threadId && h('div', { style: S.card },
-          h('div', { style: S.label }, '当前对话'),
+        threadId && h('div', { style: S.section },
+          h('div', { style: S.sectionLabel }, '当前对话'),
           identity ? h('div', null,
-            h('div', null, '项目：' + (identity.projectName || identity.projectId || '未知')),
-            h('div', null, '对话：' + (identity.threadTitle || identity.threadId || '未知')))
+            h('div', { style: { ...S.statRow, padding: 0 } },
+              h('span', { style: S.statName }, '项目'),
+              h('span', { style: { ...S.statNote, color: 'inherit' } }, identity.projectName || identity.projectId || '未知')),
+            h('div', { style: { ...S.statRow, padding: 0 } },
+              h('span', { style: S.statName }, '对话'),
+              h('span', { style: { ...S.statNote, color: 'inherit' } }, identity.threadTitle || identity.threadId || '未知')))
             : h('div', { style: S.hint }, '尚未取得项目与对话信息。')),
 
-        h('div', { style: S.card },
-          h('div', { style: S.label }, '打开着的文档'),
+        h('div', { style: S.section },
+          h('div', { style: S.sectionLabel }, '打开着的文档'),
           openDocuments.length === 0 && h('div', { style: S.hint },
             threadId ? '此刻没有打开着的未绑定文档。已绑定到当前对话的文档在下方「当前对话绑定总览」里。' : '打开对话后才会列出文档。'),
           openDocuments.map((d) => {
@@ -433,7 +507,7 @@ window.__ModuleLoader__.load({
                 onClick: () => bind(d.sessionId, { takeOver: true }),
               }, '重新绑定');
             } else if (d.claimedOwnership === 'other-thread') {
-              action = h('span', { style: { display: 'flex', gap: 6, width: '100%', justifyContent: 'flex-end' } },
+              action = h('span', { style: { display: 'flex', gap: 6, marginLeft: 'auto' } },
                 h('button', {
                   style: S.btnGhost, disabled: busy || !threadId, title: '解除那个对话对这个文档的绑定，文档变为未绑定',
                   onClick: () => unbind(d.sessionId, { releaseOccupied: true }),
@@ -450,12 +524,12 @@ window.__ModuleLoader__.load({
               action);
           })),
 
-        h('div', { style: S.hint },
+        h('div', { style: { ...S.hint, marginTop: 6 } },
           '绑定后，在这个对话里直接说「读一下 A1 到 B10」就能操作文档。'),
 
         // 当前对话的绑定总览：当前对话绑定过的全部文档，含已经关闭的。
-        threadId && h('div', { style: S.card },
-          h('div', { style: S.label }, '当前对话绑定总览'),
+        threadId && h('div', { style: S.section },
+          h('div', { style: S.sectionLabel }, '当前对话绑定总览'),
           bindings.length === 0 && h('div', { style: S.hint }, '当前对话还没有绑定任何文档。'),
           bindings.map((b) => h('div', { key: b.host + ':' + b.documentKey, style: S.row },
             h('span', { style: S.tag }, b.hostLabel || hostLabel(b.host)),
@@ -464,12 +538,12 @@ window.__ModuleLoader__.load({
             // 打开着的文档按会话解绑；已经关闭的文档没有会话，按文档身份删掉当前对话的绑定记录。
             b.sessionId
               ? h('button', { style: S.btnGhost, onClick: () => unbind(b.sessionId), disabled: busy || !threadId, title: '解除这个文档与当前对话的绑定' }, '解绑')
-              : h('button', { style: S.btnGhost, onClick: () => unbind(null, { documentKey: b.documentKey }), disabled: busy || !threadId, title: '文档没有打开，点击后删除当前对话对这个文档的绑定记录' }, '解绑'))),
+              : h('button', { style: S.btnGhost, onClick: () => unbind(null, { documentKey: b.documentKey }), disabled: busy || !threadId, title: '文档没有打开，点击后删除当前对话对这个文档的绑定记录' }, '解绑')))),
 
         // 绑了两个以上才需要「全部解绑」；只有一个时逐行解绑就够了。
         bindings.filter((b) => b.sessionId).length > 1
-          ? h('div', { style: { marginTop: 8 } }, h('button', { style: S.btn, onClick: () => unbind(), disabled: busy }, '全部解绑'))
-          : null));
+          ? h('div', { style: { marginTop: 6 } }, h('button', { style: S.btn, onClick: () => unbind(), disabled: busy }, '全部解绑'))
+          : null);
     }
 
     // apply() 把取当前对话身份的能力塞进来，面板组件自己拿不到 ctx。

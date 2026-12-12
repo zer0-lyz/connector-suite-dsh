@@ -493,7 +493,11 @@ await test('WPS 检查只检查 WPS，不加载清单或读取证书、Office', 
       config: { wpsAddinUrl: 'http://127.0.0.1:3888' }, setup: wpsOnlySetup({ registered, calls }),
     });
     assert.equal(res.status, 200);
-    assert.deepEqual(await res.json(), { ok: true, ready: registered, wps: { registered, ok: registered } });
+    assert.deepEqual(await res.json(), {
+      ok: true,
+      ready: registered,
+      wps: { registered, ok: registered, loaded: { wps: false, et: false } },
+    });
     assert.deepEqual(calls, ['inspect']);
   }
 });

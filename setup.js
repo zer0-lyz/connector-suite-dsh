@@ -569,22 +569,38 @@ export async function inspectSetup(opts = {}) {
   const wpsPublish = join(p.wpsJsaddons, 'publish.xml');
   const wpsAuth = join(p.wpsJsaddons, 'authaddin.json');
   let wpsRegistered = false;
-  if (existsSync(wpsAuth)) {
+  const wpsLoaded = { wps: false, et: false };
+  if (existsSync(wpsPublish)) {
     try {
-      const data = JSON.parse(await readFile(wpsAuth, 'utf8'));
       const base = (opts.wpsAddinUrl || DEFAULT_WPS_ADDIN_URL).replace(/\/$/, '');
       const xml = await readOptional(wpsPublish);
       const valid = xml && await validWpsXml(xml);
+      // 注册是否成立只看 publish.xml —— WPS 启动时读的就是它。
+      // authaddin.json 是 WPS 自己的运行状态缓存：加载后它会把条目键换成自己生成的
+      // 随机串、只保留当前用到的组件段、把 et 条目的 enable 写成 enable_dev。
+      // 所以它不能当注册依据，只能用来报告"是否已加载"。
       wpsRegistered = Boolean(valid && ['et', 'wps'].every((section) => {
         const def = WPS_DEFS[section];
-        const key = wpsItemKey(def.name, base);
-        const item = data?.[section]?.[key];
-        const entries = [...xml.matchAll(/<jspluginonline\b[^>]*\/>/g)].filter(([entry]) => entry.includes(`name="${def.name}"`) && entry.includes(`url="${xmlEscape(base)}/"`) && entry.includes(`type="${section}"`) && entry.includes('enable="enable"'));
-        return entries.length === 1 && item?.name === def.name && item.path === base && item.enable === true && String(data[section].namelist || '').split(';').includes(key);
+        const entries = [...xml.matchAll(/<jspluginonline\b[^>]*\/>/g)].filter(([entry]) =>
+          entry.includes(`name="${def.name}"`) && entry.includes(`url="${xmlEscape(base)}/"`)
+          && entry.includes(`type="${section}"`) && /\benable="enable(?:_dev)?"/.test(entry));
+        return entries.length === 1;
       }));
+      if (wpsRegistered && existsSync(wpsAuth)) {
+        const data = JSON.parse(await readFile(wpsAuth, 'utf8'));
+        for (const section of ['et', 'wps']) {
+          const sec = data?.[section];
+          if (!sec || typeof sec !== 'object') continue;
+          const namelist = String(sec.namelist || '').split(';');
+          // 键名由 WPS 决定，只能在段内按「名称 + 地址」找到本插件的条目。
+          wpsLoaded[section] = Object.entries(sec).some(([key, item]) => key !== 'namelist'
+            && item && typeof item === 'object' && item.name === WPS_DEFS[section].name
+            && item.path === base && item.enable === true && namelist.includes(key));
+        }
+      }
     } catch { wpsRegistered = false; }
   }
-  const wps = { publishExists: existsSync(wpsPublish), authExists: existsSync(wpsAuth), registered: wpsRegistered };
+  const wps = { publishExists: existsSync(wpsPublish), authExists: existsSync(wpsAuth), registered: wpsRegistered, loaded: wpsLoaded };
   if (opts.scope === 'wps') return { scope: 'wps', wps };
   const cert = await inspectCert(opts.home);
   const expectedManifest = opts.manifestText ? applyManifestBase(opts.manifestText.replace(ADDIN_ID_RE, `<Id>${OFFICE_ID}</Id>`), opts.officeBaseUrl || DEFAULT_OFFICE_BASE_URL) : null;

@@ -1,6 +1,8 @@
 // 登记一个状态查询工具，可以直接在 DSH 对话里检查插件是否正常。
 // tools 服务用可选方式获取（ctx.get），拿不到就跳过，不影响插件其它部分。
 import { BRIDGES } from './legacyBridge.js';
+// 版本号和面板显示的是同一个值：都来自 routes.js 从 package.json 读出的 PRODUCT_VERSION。
+import { PRODUCT_VERSION } from './routes.js';
 
 export function registerStatusTool(ctx, state) {
   let tools = null;
@@ -27,7 +29,7 @@ export function registerStatusTool(ctx, state) {
       });
       return {
         plugin: 'connector-suite-dsh',
-        version: 1,
+        version: PRODUCT_VERSION,
         running: true,
         startedAt: state.startedAt,
         dshOrigin: state.dshOrigin ?? '（未取得）',
