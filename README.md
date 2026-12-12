@@ -140,17 +140,20 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 
 ## 工具
 
-登记进 DSH 对话的文档工具共 182 个，按 `documentTools.js` 里的 `ALLOWED` 白名单放行，全部以 `connector_suite_` 前缀注册：
+登记进 DSH 对话的文档工具共 176 个，按 `documentTools.js` 里的 `ALLOWED` 白名单放行，全部以 `connector_suite_` 前缀注册。白名单只收录两侧加载项里真的有 `command.toolName` 分支的能力：宣告了但没有处理器的工具一旦登记，DSH 里能调到、发到加载项必抛 `Unsupported command`，所以不放行。
 
 | 族 | 数量 | 例子 |
 |---|---|---|
-| `connector_suite_et_*` WPS 表格 | 22 | `connector_suite_et_read_range` `connector_suite_et_write_blocks` `connector_suite_et_format_range` |
-| `connector_suite_wpp_*` WPS 文字 | 94 | `connector_suite_wpp_read_document_text` `connector_suite_wpp_insert_text` `connector_suite_wpp_apply_style` |
+| `connector_suite_et_*` WPS 表格 | 25 | `connector_suite_et_read_range` `connector_suite_et_write_blocks` `connector_suite_et_format_range` |
+| `connector_suite_wpp_*` WPS 文字 | 90 | `connector_suite_wpp_read_document_text` `connector_suite_wpp_insert_text` `connector_suite_wpp_apply_style` |
 | `connector_suite_excel_*` Excel | 31 | `connector_suite_excel_read_range` `connector_suite_excel_write_blocks` `connector_suite_excel_format_range` |
-| `connector_suite_word_*` Word | 35 | `connector_suite_word_read_tables` `connector_suite_word_insert_text` `connector_suite_word_format_paragraphs` |
+| `connector_suite_word_*` Word | 30 | `connector_suite_word_read_tables` `connector_suite_word_insert_text` `connector_suite_word_format_paragraphs` |
 | `connector_suite_*` 插件自带 | 6 | `connector_suite_list_documents` `connector_suite_bind_document` |
 
-随包的两份工具定义（`assets/shared/toolSchemas.js` 134 条、`officeToolSchemas.js` 91 条，共 225 条）比白名单多 4 条，加载项侧也没有对应能力，所以不放行：`et.group_rows`、`et.ungroup_rows`、`et.read_row_outline`、`wpp.apply_table_settings`。
+随包的两份工具定义（`assets/shared/toolSchemas.js` 134 条、`officeToolSchemas.js` 91 条，共 225 条）比白名单多 49 条，分两类，都不放行：
+
+- **加载项没有实现**：表格格式模板的保存 / 列出 / 应用 / 删除（`wpp.*` 与 `word.*` 各 4 条）、`word.capture_table_format`、`wpp.apply_table_settings`。
+- **面板与同步编排**：`office.*` 25 条（项目 / 线程绑定、Excel↔Word 数据源与表同步、Agent 指令收发）和 `wps.*` 13 条（`wps.batch`、`wps.open_pane`、`wps.save_binding` 等）。这些由 DSH 侧发起，加载项面板不做入口。
 
 **无前缀别名默认不注册。** 同一份能力同时以 `mcp__connectors__*`、`connector_suite_*`、无前缀别名三份注入时，单次请求的工具数会突破上游模型的 1000 上限（实测 zai 返回 `400 code 1214`），整轮请求失败——无前缀别名是纯冗余，所以默认不登记。需要旧名字时在插件配置里设 `registerLegacyAliases: true` 打开。
 
@@ -179,7 +182,7 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 | `setupTool.js` | 配置工具 |
 | `statusTool.js` | 状态查询工具 |
 | `bindTools.js` | 列文档 / 绑定 / 解绑工具 |
-| `documentTools.js` | 182 个文档工具的登记与撞名跳过 |
+| `documentTools.js` | 176 个文档工具的登记与撞名跳过 |
 | `paneRoutes.js` | 侧边栏面板接口 |
 | `client.js` | 侧边栏面板前端 |
 | `skills/` | 三个独立技能：`connector-suite-dsh` / `connector-suite-dsh-wps` / `connector-suite-dsh-office` |
