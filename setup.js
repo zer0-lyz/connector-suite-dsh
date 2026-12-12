@@ -536,7 +536,7 @@ async function runSetupUnlocked(opts = {}) {
   } else {
     const r = await installOfficeManifest({ manifestText: opts.manifestText, officeBaseUrl, home: opts.home });
     steps.push({ step: 'Office 加载项', changed: r.ok ? r.results.some((x) => x.changed) : Boolean(r.written?.length), ok: r.ok, note: r.ok ? `清单 ${r.addinId} 已就位` : `${r.reason}${r.written?.length ? `；已写入 ${r.written.length} 处，未自动回滚` : ''}`, detail: r.ok ? r.results : { written: r.written || [] } });
-    if (r.ok) manual.push('打开 Excel 或 Word，在"插入 → 加载项"里找到 Office Connector 并点信任');
+    if (r.ok) manual.push('打开 Excel 或 Word，在"插入 → 加载项"里找到 Connector Suite DSH 并点信任');
   }
 
   if (!dryRun && steps.some((s) => s.ok === false)) return { ok: false, dryRun, officeBaseUrl, wpsAddinUrl, steps, manual };

@@ -178,7 +178,7 @@ function setActiveTab(tabName, { persist = true } = {}) {
   }
   document.body.classList.toggle("agent-pane-mode", nextTab === "agent");
   const pageTitle = document.querySelector("header h1");
-  if (pageTitle) pageTitle.textContent = nextTab === "agent" ? "Agent 对话" : nextTab === "sync" ? "表格同步" : nextTab === "table-format" ? "表格格式" : "Office Connector";
+  if (pageTitle) pageTitle.textContent = nextTab === "agent" ? "Agent 对话" : nextTab === "sync" ? "表格同步" : nextTab === "table-format" ? "表格格式" : "Connector Suite DSH";
   if (nextTab === "sync" && token && host) loadTableSyncPanel().catch((error) => log("sync panel load failed", { message: error.message }));
   if (nextTab === "table-format" && token && host) {
     tableFormatPanelController?.configure?.();
@@ -3281,7 +3281,7 @@ async function excelEnsureNamedRangeAnchor(input = {}) {
     let reused = !existing.isNullObject;
     let namedItem = existing;
     if (existing.isNullObject) {
-      namedItem = context.workbook.names.add(anchorName, range, "Office Connector Excel-Word sync anchor");
+      namedItem = context.workbook.names.add(anchorName, range, "Connector Suite DSH Excel-Word sync anchor");
       try {
         namedItem.visible = false;
       } catch {
@@ -4525,7 +4525,7 @@ async function excelGetDataValidation(input) {
       if (validation.ignoreBlanks === undefined) validation.ignoreBlanks = cachedValidation.ignoreBlanks;
       validation.cached = true;
       validation.cacheSource = cachedValidation.source;
-      warnings.push("dataValidation.rule was not returned by Office.js; using the last rule set by Office Connector for this range.");
+      warnings.push("dataValidation.rule was not returned by Office.js; using the last rule set by Connector Suite DSH for this range.");
     }
     return {
       host: "Excel",
@@ -8293,7 +8293,7 @@ async function wordEnsureTableSyncAnchor(input = {}) {
     const range = table.getRange();
     const control = range.insertContentControl(Word.ContentControlType.richText || "RichText");
     control.tag = anchorTag;
-    control.title = `Office Connector sync ${anchorTag}`;
+    control.title = `Connector Suite DSH sync ${anchorTag}`;
     control.load(["tag", "title", "id"]);
     table.load(["rowCount", "columnCount"]);
     await context.sync();
