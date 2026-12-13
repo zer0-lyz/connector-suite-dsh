@@ -357,6 +357,57 @@ await test('解绑一个没绑到本对话的文档报 SESSION_NOT_BOUND 且不�
   assert.equal(store.sessions.get('S2').binding.threadId, T2);
 });
 
+await test('总览过期：会话离线后按会话解绑仍删掉本对话的记录和面板侧旧绑定', async () => {
+  addSession('S1', 'et', '现金流1206.xlsx');
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
+  // 文档另存为新名字：旧会话没心跳变离线，但面板总览还按会话号发解绑。
+  store.sessions.get('S1').lastSeenAt = new Date(Date.now() - 120000).toISOString();
+  addSession('S2', 'et', '现金流1210.xlsx');
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S2' });
+
+  const res = await bind.unbindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
+  assert.equal(res.ok, true);
+  assert.equal(res.offline, true);
+  assert.equal(res.count, 1);
+  assert.equal(res.boundCount, 1);
+  assert.equal(res.cleared[0].documentName, '现金流1206.xlsx');
+  const left = await bind.listThreadBindings({ threadId: T1, identity: identity(T1) });
+  assert.deepEqual(left.bindings.map((b) => b.documentName), ['现金流1210.xlsx']);
+  // 面板侧的旧绑定也清掉，不留孤儿。
+  assert.equal(store.sessions.get('S1').binding, null);
+  assert.equal(store.bindings.bindings.some((b) => b.documentKey === '/tmp/S1'), false);
+});
+
+await test('离线会话的记录属于别的对话时不删，报 SESSION_OFFLINE', async () => {
+  addSession('S2', 'wpp', '合同.docx');
+  await bind.bindDocument({ identity: identity(T2), threadId: T2, sessionId: 'S2' });
+  store.sessions.get('S2').lastSeenAt = new Date(Date.now() - 120000).toISOString();
+
+  await assert.rejects(
+    () => bind.unbindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S2' }),
+    (error) => {
+      assert.equal(error.code, 'SESSION_OFFLINE');
+      assert.equal(error.status, 409);
+      return true;
+    },
+  );
+  const mine = await bind.listThreadBindings({ threadId: T2, identity: identity(T2) });
+  assert.equal(mine.count, 1);
+});
+
+await test('按文档解绑时顺带清掉离线会话的面板侧旧绑定', async () => {
+  addSession('S1', 'et', '预算表.xlsx');
+  await bind.bindDocument({ identity: identity(T1), threadId: T1, sessionId: 'S1' });
+  store.sessions.get('S1').lastSeenAt = new Date(Date.now() - 120000).toISOString();
+  const overview = await bind.listThreadBindings({ threadId: T1, identity: identity(T1) });
+  assert.equal(overview.bindings[0].online, false);
+
+  const res = await bind.unbindDocument({ identity: identity(T1), threadId: T1, documentKey: '/tmp/S1' });
+  assert.equal(res.count, 1);
+  assert.equal(store.sessions.get('S1').binding, null);
+  assert.equal(store.bindings.bindings.length, 0);
+});
+
 await test('不给 sessionId 时仍然解掉本对话的全部绑定', async () => {
   addSession('S1', 'et', '预算表.xlsx');
   addSession('S2', 'wpp', '合同.docx');
