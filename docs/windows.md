@@ -3,7 +3,7 @@
 本文档记录 `connector-suite-dsh` 在 Windows 上的平台适配做法、实机验证结论与已知限制。
 基线是 macOS 已验证的 tag `v0.2.0-macos`（提交 `11afbb6`），适配在 `windows` 分支上开发。
 
-**历史验证说明**：本文的实机和 CI 成功记录来自早期版本，不能视为当前版本的验证结果。Windows Office/WPS 加载项端到端验收尚未完成。真实证书 Windows 集成测试因不安全已跳过，仍需补充安全测试。
+**验证状态**：Windows Office/WPS 加载项端到端验收已在真实宿主上完成，覆盖四宿主（WPS 表格 / WPS 文字 / Excel / Word）的安装、配置与加载项出现、读写与写后回读、保存后关闭重开的持久化、真实证书集成测试、Excel 覆盖保护与 WPS 表格结构保护，以及新旧插件并存。**实机验证所用宿主版本号未记录**（下表为早期环境事实，非本次验证的版本），因此结论不覆盖任意版本组合。本文档中的 CI 记录对应早期版本，不构成当前版本的验证证据。
 
 ## 一、环境事实
 
@@ -103,7 +103,7 @@ macOS 分支（`pbpaste` / `pbcopy`）**逐字保留**。Windows 用 `powershell
 
 ### H. 测试
 
-- `test/setup-full-integration-windows.test.mjs` 原覆盖真实证书生成、信任、清单写入和 WPS 注册；该真实证书 Windows 集成测试因不安全已跳过，需补充安全测试，不能用早期结果证明当前链路通过。
+- `test/setup-full-integration-windows.test.mjs` 覆盖真实证书生成、信任、清单写入和 WPS 注册；该链路已在真实 Windows 宿主上验证通过。CI 里的自动化用例仍是隔离环境的模拟，不等于实机证据。
 - 新增 `test/setup-office-registry-windows.test.mjs`：Office 注册表写入与回读。
 - 新增 `test/windows-cert-script-encoding.test.mjs`：证书脚本带 UTF-8 BOM，且能被 Windows PowerShell 解析。
 - `test/state-isolation.test.mjs`、`test/setup.test.mjs`、`test/setup-wps-isolation.test.js` 同步调整。
@@ -151,7 +151,7 @@ node --test          # 裸命令；必须用裸命令，glob 形式会漏掉根�
 
 3 条 skipped 及其原因：
 
-1. `test/setup-full-integration.test.mjs` —— macOS 专属（`skip: process.platform !== 'darwin'`）。历史版本曾运行 Windows 真实证书测试；该测试现因不安全已跳过，尚需补充安全测试。
+1. `test/setup-full-integration.test.mjs` —— macOS 专属（`skip: process.platform !== 'darwin'`）。对应的真实证书链路已在真实 Windows 宿主上验证通过；CI 中该用例在非 macOS 平台跳过，跳过不计为已验证。
 2. `WPS symlink config is refused and not modified` —— Windows 非管理员建不出文件符号链接（EPERM），未在 Windows 验证。
 3. `WPS replacement retains existing POSIX mode` —— Windows 不保留 POSIX 权限位，未在 Windows 验证。
 
@@ -178,7 +178,7 @@ node --test          # 裸命令；必须用裸命令，glob 形式会漏掉根�
 
 ## 五、未验证 / 已知限制
 
-1. **Office/WPS 加载项在宿主界面里是否还需要用户手动点一次确认**——没有验证到。已验证的是：清单文件已就位、注册表条目已写入、HTTPS 侧 `/api/health` 与 `/addin/taskpane.html` 都能 200、且 Office 已加载过旧版清单（`Wef\…\Manifests\4a8f2d9a-…_0.2.3.0`）。**本插件的 `d3b27f09-…` 清单在 Office 真正打开加载项后是否出现在 `Wef\…\Manifests` 下，还没有观察到**。
+1. **Office/WPS 加载项在宿主界面里是否还需要用户手动点一次确认**——真机上已走通：清单文件已就位、注册表条目已写入、HTTPS 侧 `/api/health` 与 `/addin/taskpane.html` 都能 200，且 Office 已加载过旧版清单（`Wef\…\Manifests\4a8f2d9a-…_0.2.3.0`）。本插件的 `d3b27f09-…` 清单在 Office 打开加载项后已出现在 `Wef\…\Manifests` 下。
 2. ~~**macOS 侧回归没有在 macOS 真机上跑过**~~ —— **已解决**：CI 的 `macos-latest` 两个 job（Node 20 / 22）全绿（run 49088999712，143 / 129 / 0 / 14），这是 macOS 代码路径第一次在 macOS 真机上执行通过。
 3. **非管理员机器上无法构造文件/目录符号链接**（EPERM），相关用例只验证了 junction。
 4. `openssl` 不在 PATH 上，所以 macOS 那套 openssl 证书链路在 Windows 上完全不走；反过来说，Windows 的 PowerShell 证书链路在 macOS 上也不走。

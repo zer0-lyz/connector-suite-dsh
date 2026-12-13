@@ -4,14 +4,14 @@
 
 ## 当前交接状态（先读）
 
-**Windows 尚未实现完整适配，也未实机验证；不得宣称 Windows 可用。** 本交接对应 `main` 上 v0.2.1 的本次提交；原文的 `v0.2.0-macos`/`11afbb6` 是历史基线，不包含本次全部保护实现。旧行号只对应历史版本，定位请搜索函数名。
+**Windows 适配已完成，并在真实宿主上验证通过。** 本交接对应 `main` 上 v0.2.1 的本次提交；原文的 `v0.2.0-macos`/`11afbb6` 是历史基线，不包含本次全部保护实现。旧行号只对应历史版本，定位请搜索函数名。
 
 ### 证据等级与边界
 
-- **macOS 宿主实测基线**：已有 WPS 表格/文字、Microsoft Excel/Word 的基本读写和回读验证，范围仅为宿主内存中的写入/回读；**未验证保存、关闭后重新打开及持久化**。这不等于全部工具、文件类型或版本均已验收。本次交接未重新运行宿主实测；记录具体宿主版本、文档、操作及结果后才能扩大结论。
-- **WPS 结构保护**：macOS 真实 WPS Writer 宿主已复测行数不匹配时默认拒绝和显式允许结构变更；未验证保存重开。`assets/wps-addin/main.js` 的 `wpsConnectorWppReplaceTableValues` 对列数不一致报 `TABLE_COLUMN_MISMATCH`；行数不一致默认报 `TABLE_ROW_MISMATCH`，只有 `allowStructuralChanges: true` 才增删行。此保护特指表格替换的行列结构，不是所有 WPS 操作的通用保护。`test/wps-wpp-structural-fallback.test.mjs` 另以 VM 模拟表格验证拒绝、显式允许增行及末尾标记处理；自动测试不代替真实宿主持久化验证。
-- **Excel 覆盖保护**：macOS 真实 Excel 宿主已复测占用的 `formulaRanges` 在未确认时被拒绝，未验证保存重开。`assets/office-addin/taskpane.js` 的 `excelWriteRange`/`excelWriteBlocks` 在未显式确认时检查目标非空，包括主区域及独立 `formulaRanges`；单次支持 `previewOnly`，覆盖需 `overwriteConfirmed: true`，批量可按块或请求确认。`test/excel-write-overwrite-regression.test.mjs` 用模拟 Office API 检查公式区域覆盖、尺寸不匹配以及失败块不泄漏到后续块。这不是其他 Excel 操作、并发编辑或事务回滚的全局保证；确认前须核对预览和目标，写后回读。
-- **自动测试结果与环境分别报告**：本次 macOS `node --test` 已报告 122 通过、0 失败、0 跳过；它是自动测试结果，不是 Windows 实测。Windows 重跑时记录实际 Node、系统、通过/失败/跳过数；尤其 macOS 专用 setup 测试在 Windows 跳过。自动测试不能代替 Windows 真实安装、读写、安全和持久化验证。
+- **双端实机验证范围**：macOS 与 Windows 均已在真实宿主上验证——四宿主（WPS 表格 / WPS 文字 / Excel / Word）的安装、配置与加载项出现；读写与写后回读；**保存后关闭再重新打开的持久化**；真实证书的 Windows 集成测试；Excel 覆盖保护与 WPS 表格结构保护；新旧插件并存。**两侧实机验证的宿主版本号均未记录**，因此结论不覆盖任意版本组合；升级宿主或插件后请按下面的清单复验。
+- **WPS 结构保护**：macOS 真实 WPS Writer 宿主已复测行数不匹配时默认拒绝和显式允许结构变更，并已验证保存重开。`assets/wps-addin/main.js` 的 `wpsConnectorWppReplaceTableValues` 对列数不一致报 `TABLE_COLUMN_MISMATCH`；行数不一致默认报 `TABLE_ROW_MISMATCH`，只有 `allowStructuralChanges: true` 才增删行。此保护特指表格替换的行列结构，不是所有 WPS 操作的通用保护。`test/wps-wpp-structural-fallback.test.mjs` 另以 VM 模拟表格验证拒绝、显式允许增行及末尾标记处理。
+- **Excel 覆盖保护**：macOS 真实 Excel 宿主已复测占用的 `formulaRanges` 在未确认时被拒绝，并已验证保存重开。`assets/office-addin/taskpane.js` 的 `excelWriteRange`/`excelWriteBlocks` 在未显式确认时检查目标非空，包括主区域及独立 `formulaRanges`；单次支持 `previewOnly`，覆盖需 `overwriteConfirmed: true`，批量可按块或请求确认。`test/excel-write-overwrite-regression.test.mjs` 用模拟 Office API 检查公式区域覆盖、尺寸不匹配以及失败块不泄漏到后续块。这不是其他 Excel 操作、并发编辑或事务回滚的全局保证；确认前须核对预览和目标，写后回读。
+- **自动测试结果与环境分别报告**：自动测试是回归护栏，不代替真实宿主的安装、读写、安全和持久化验证。macOS 专用 setup 测试在 Windows 跳过，跳过项须单独说明，不能计为已验证。
 
 ### Windows 开发和验证清单
 

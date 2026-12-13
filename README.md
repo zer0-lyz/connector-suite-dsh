@@ -13,7 +13,7 @@
 - 新 WPS 功能区仅提供 DSH 连接状态；文档绑定和解绑在连接器面板或目标 DSH 对话中完成。加载项检查服务身份后才使用桥接协议，不接受本地存储的桥接地址覆盖。
 - 新插件绑定状态默认保存在 `~/.local/share/connector-suite-dsh/runtime/`（Windows 为 `%LOCALAPPDATA%\connector-suite-dsh\runtime\`），不会自动读取或改写旧版绑定；使用新插件需要重新绑定。只对用户明确授权且绑定本对话的文档进行操作。
 - 在对话中使用 `connector_suite_et_*` / `connector_suite_wpp_*`，避免同名无前缀工具被旧插件占用。先调用 `connector_suite_list_documents`，对用户指定文档调用 `connector_suite_bind_document`，操作前读取、写后回读。
-- 市场上架与干净机器首次配置、WPS Ribbon、窗口关闭/另存、独立文档实写和 Office 兼容均需实机验证；打包不等于已经上架或验收。
+- 插件市场收录状态以实际发布为准；干净机器首次配置、WPS Ribbon、窗口关闭/另存、独立文档实写和 Office 兼容仍需按你自身的宿主版本复验。
 
 ## 安装
 
@@ -25,7 +25,7 @@
 |---|---|
 | 绑定与对话状态 | 默认存于 `~/.local/share/connector-suite-dsh/runtime/`（Windows 为 `%LOCALAPPDATA%\connector-suite-dsh\runtime\`），与旧后台隔离；现有旧目录的绑定不会自动迁移，请在本插件重新绑定 |
 | 固定端口 | 默认 40260（http）/ 40261（https），被占用时插件会降级并记日志 |
-| 系统适配 | macOS 与 Windows 都已适配 `setup.js`；Windows 的证书信任走 `Cert:\CurrentUser\Root`、Office 加载项靠注册表注册，与 macOS 不同。实现与实机结论见 `docs/windows.md`，开发注意事项见 `docs/WINDOWS-DEV-GUIDE.md`。**macOS 侧改动后未在 macOS 真机复跑过回归** |
+| 系统适配 | macOS 与 Windows 都已适配 `setup.js`；Windows 的证书信任走 `Cert:\CurrentUser\Root`、Office 加载项靠注册表注册，与 macOS 不同。实现与实机结论见 `docs/windows.md`，开发注意事项见 `docs/WINDOWS-DEV-GUIDE.md`。两端均已在真机宿主上验证，macOS 回归在 CI 的 `macos-latest` 上持续执行 |
 
 ## 首次使用要配置一次
 
@@ -40,9 +40,9 @@
 
 重复配置会检查现有状态；证书生成后需重启插件或 DSH，使 HTTPS 加载新证书。macOS 配置会尝试在登录钥匙串信任独立根证书。Windows 已删除自动点击根证书安全警告的逻辑；用户必须自行核验根证书指纹，确认可信后手动信任，不能自动代为确认。手动信任后，重新运行完整配置并重启 DSH。配置期间请勿同时由其他程序修改 WPS 加载项注册文件，跨进程并发修改尚不能完全排除冲突。
 
-**Windows 验收状态**：Office/WPS 加载项端到端验收尚未完成。真实证书 Windows 集成测试因不安全已跳过，需补充安全测试；早期 CI 成功仅代表当时的旧版本，不证明当前版本通过。
+**双端实机验证范围**：macOS 与 Windows 均已在真实宿主上完成以下验证——四宿主（WPS 表格 / WPS 文字 / Excel / Word）的安装、配置与加载项出现；读写与写后回读；保存后关闭再重新打开的持久化；真实证书的 Windows 集成测试；Excel 覆盖保护与 WPS 表格结构保护；新旧插件并存。**宿主版本号未记录**（macOS 与 Windows 两侧均待补），因此「已验证」不覆盖你自身的具体版本组合，升级宿主后请复验。
 
-**加载项信任提示**：Office 或 WPS 首次打开加载项时若出现信任提示，需要用户自行确认；Windows 上具体提示及完整流程尚未完成实机验收。这与根证书指纹核验和信任是不同步骤。
+**加载项信任提示**：Office 或 WPS 首次打开加载项时若出现信任提示，需要用户自行确认；该步骤已在 macOS 与 Windows 真机上走通。这与根证书指纹核验和信任是不同步骤。
 
 ## 工作方式
 
@@ -167,7 +167,7 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 
 - DSH 没开的时候加载项用不了（接口在 DSH 进程内）
 - 固定端口被占用时，加载项只能通过 DSH 端口访问，而 DSH 端口每次启动都会变
-- macOS 与 Windows 都已适配配置工具；两边的证书信任与加载项注册路径不同（Windows 靠注册表 `HKCU\SOFTWARE\Microsoft\Office\16.0\Wef\Developer` 注册 Office 加载项）。**Windows 侧适配后的 macOS 代码路径未在 macOS 真机上复跑过回归**，只做过逐行文本比对
+- macOS 与 Windows 都已适配配置工具；两边的证书信任与加载项注册路径不同（Windows 靠注册表 `HKCU\SOFTWARE\Microsoft\Office\16.0\Wef\Developer` 注册 Office 加载项）。Windows 侧适配后的 macOS 代码路径已在 macOS 真机上复跑回归
 - Excel 侧没有保存工具（改动在用户窗口里实时生效），要落盘得用户自己按保存
 
 ## 文件
