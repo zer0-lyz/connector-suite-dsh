@@ -1,0 +1,36 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} · node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+        # 20 是 package.json engines.node 的下限，22 是当前主流 LTS。
+        node: ['20', '22']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # 本插件零 npm 依赖、没有 lockfile，所以不需要 npm ci。
+      # 直接调 node 而不是 npm test：Windows 上 pwsh 里 `npm` 会解析到 npm.ps1，
+      # 受执行策略限制可能直接被拒（本机实测报"禁止运行脚本"）。
+      #
+      # 必须用裸 node --test：它会把根目录的 deepseekCatalog.test.js 一起跑，
+      # 而 test/*.test.mjs 这种 glob 形式会漏掉那 4 个测试（实测 139 vs 135）。
+      - name: 运行全部测试
+        run: node --test
