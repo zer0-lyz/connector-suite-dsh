@@ -134,15 +134,22 @@ macOS 分支（`pbpaste` / `pbcopy`）**逐字保留**。Windows 用 `powershell
 ## 四、测试结果
 
 ```bash
-node --test          # 裸命令
+node --test          # 裸命令；必须用裸命令，glob 形式会漏掉根目录的 deepseekCatalog.test.js
 ```
 
-| 分支 | tests | pass | fail | skipped |
+| 分支 / 环境 | tests | pass | fail | skipped |
 |---|---|---|---|---|
 | `v0.2.0-macos`（基线，直接在 Windows 上跑） | 95 | 83 | **11** | 1 |
-| `windows`（适配后） | 119 | **118** | **0** | 1 |
+| 合入 `main` 后，Node v26.14.0 | 139 | **136** | **0** | 3 |
+| 合入 `main` 后，Node v24.15.0 | 139 | **136** | **0** | 3 |
 
-唯一 skipped 的是 `test/setup-full-integration.test.mjs`（macOS 专属，`skip: process.platform !== 'darwin'`）。它就是交接文档 H 段说的覆盖盲区，已由 `test/setup-full-integration-windows.test.mjs` 补上——该测试在 Windows 上**真的运行**（约 22 秒，真实证书 + 隔离 home + 沙箱注册表）。
+对照：`node --test test/*.test.mjs test/*.test.js` 只跑 135 个（漏掉根目录 `deepseekCatalog.test.js` 的 4 个）。
+
+3 条 skipped 及其原因：
+
+1. `test/setup-full-integration.test.mjs` —— macOS 专属（`skip: process.platform !== 'darwin'`）。它就是交接文档 H 段说的覆盖盲区，已由 `test/setup-full-integration-windows.test.mjs` 补上——该测试在 Windows 上**真的运行**（真实证书 + 隔离 home + 沙箱注册表）。
+2. `WPS symlink config is refused and not modified` —— Windows 非管理员建不出文件符号链接（EPERM），未在 Windows 验证。
+3. `WPS replacement retains existing POSIX mode` —— Windows 不保留 POSIX 权限位，未在 Windows 验证。
 
 基线在 Windows 上失败的 11 项，正是交接文档 A–H 各段对应的平台层；适配后全部转绿。
 

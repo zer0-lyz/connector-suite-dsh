@@ -11,7 +11,7 @@
 - DSH 插件内置独立的 WPS 加载项；在 DSH 插件市场安装或通过插件界面添加本地 bundle 后，完全重启 DSH，再在连接器面板使用「一键配置」或调用 `connector_suite_wps_setup`。首次在 WPS 打开 **Connector Suite DSH** 时可能需要手动信任并重启 WPS；保持 DSH 运行。
 - WPS 专用配置仅注册新的独立 WPS 加载项，不修改 Office 或证书，不移除、重写原版 WPS 加载项。WPS 注册目录仍为系统既有位置。新旧加载项能否并存需确认原版入口仍指向其原后台；若旧条目曾被其他操作改址，本配置不会自动恢复它。
 - 新 WPS 功能区仅提供 DSH 连接状态；文档绑定和解绑在连接器面板或目标 DSH 对话中完成。加载项检查服务身份后才使用桥接协议，不接受本地存储的桥接地址覆盖。
-- 新插件绑定状态默认保存在 `~/.local/share/connector-suite-dsh/runtime/`，不会自动读取或改写旧版绑定；使用新插件需要重新绑定。只对用户明确授权且绑定本对话的文档进行操作。
+- 新插件绑定状态默认保存在 `~/.local/share/connector-suite-dsh/runtime/`（Windows 为 `%LOCALAPPDATA%\connector-suite-dsh\runtime\`），不会自动读取或改写旧版绑定；使用新插件需要重新绑定。只对用户明确授权且绑定本对话的文档进行操作。
 - 在对话中使用 `connector_suite_et_*` / `connector_suite_wpp_*`，避免同名无前缀工具被旧插件占用。先调用 `connector_suite_list_documents`，对用户指定文档调用 `connector_suite_bind_document`，操作前读取、写后回读。
 - 市场上架与干净机器首次配置、WPS Ribbon、窗口关闭/另存、独立文档实写和 Office 兼容均需实机验证；打包不等于已经上架或验收。
 
@@ -23,9 +23,9 @@
 
 | 项 | 说明 |
 |---|---|
-| 绑定与对话状态 | 默认存于 `~/.local/share/connector-suite-dsh/runtime/`，与旧后台隔离；现有旧目录的绑定不会自动迁移，请在本插件重新绑定 |
+| 绑定与对话状态 | 默认存于 `~/.local/share/connector-suite-dsh/runtime/`（Windows 为 `%LOCALAPPDATA%\connector-suite-dsh\runtime\`），与旧后台隔离；现有旧目录的绑定不会自动迁移，请在本插件重新绑定 |
 | 固定端口 | 默认 40260（http）/ 40261（https），被占用时插件会降级并记日志 |
-| 系统适配 | 目前只在 macOS 上验证过。Windows 的证书信任和加载项注册路径不同，`setup.js` 尚未适配 |
+| 系统适配 | macOS 与 Windows 都已适配 `setup.js`；Windows 的证书信任走 `Cert:\CurrentUser\Root`、Office 加载项靠注册表注册，与 macOS 不同。实现与实机结论见 `docs/windows.md`，开发注意事项见 `docs/WINDOWS-DEV-GUIDE.md`。**macOS 侧改动后未在 macOS 真机复跑过回归** |
 
 ## 首次使用要配置一次
 
@@ -38,7 +38,7 @@
 | 一键完整配置 | `connector_suite_setup` | 配置本插件独立证书、Office 清单和 WPS 加载项；首次生成证书后可能需要重启 DSH |
 | 连接器插件状态 | `connector_suite_status` | 只读检查：插件是否加载、固定端口是否就绪、上次配置结果 |
 
-重复配置会检查现有状态；证书生成后需重启插件或 DSH，使 HTTPS 加载新证书。配置会尝试在登录钥匙串中信任独立根证书；如果系统拒绝，会提示手工处理。配置期间请勿同时由其他程序修改 WPS 加载项注册文件，跨进程并发修改尚不能完全排除冲突。
+重复配置会检查现有状态；证书生成后需重启插件或 DSH，使 HTTPS 加载新证书。配置会尝试在登录钥匙串（macOS）或 `Cert:\CurrentUser\Root`（Windows，不需要管理员）中信任独立根证书；如果系统拒绝，会提示手工处理。配置期间请勿同时由其他程序修改 WPS 加载项注册文件，跨进程并发修改尚不能完全排除冲突。
 
 **仍需手动的一步**：Office 和 WPS 首次打开加载项时会弹出"信任此加载项"提示，必须点一次。这是 Office 和 WPS 的安全要求，任何插件都绕不开。
 
@@ -132,7 +132,7 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 
 没有项目编号的旧记录显示为「旧绑定」，右侧有「重新绑定」按钮；点击后用当前对话重新绑定这个文档，同时清掉旧记录。直接调用绑定工具而不带接管标志时，旧记录仍然拒绝接管。
 
-旧规则留下的记录没有项目编号，无法确认原来属于哪个对话。文档列表中 `ownership: legacy` 和 `bindingDiagnostic` 只说明这条记录无法验证归属，不显示其他对话的身份或内容。处理方式是在面板上点「重新绑定」，由用户明确用当前对话覆盖旧记录；旧记录在重新绑定或解绑时一并清除。插件默认状态位于 `~/.local/share/connector-suite-dsh/runtime/`，环境变量可能覆盖实际路径。
+旧规则留下的记录没有项目编号，无法确认原来属于哪个对话。文档列表中 `ownership: legacy` 和 `bindingDiagnostic` 只说明这条记录无法验证归属，不显示其他对话的身份或内容。处理方式是在面板上点「重新绑定」，由用户明确用当前对话覆盖旧记录；旧记录在重新绑定或解绑时一并清除。插件默认状态位于 `~/.local/share/connector-suite-dsh/runtime/`（Windows 为 `%LOCALAPPDATA%\connector-suite-dsh\runtime\`），环境变量可能覆盖实际路径。
 
 ### 绑了多个文档之后
 
@@ -165,7 +165,7 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 
 - DSH 没开的时候加载项用不了（接口在 DSH 进程内）
 - 固定端口被占用时，加载项只能通过 DSH 端口访问，而 DSH 端口每次启动都会变
-- 目前只在 macOS 上验证过；Windows 上证书和加载项注册路径不同，配置工具尚未适配
+- macOS 与 Windows 都已适配配置工具；两边的证书信任与加载项注册路径不同（Windows 靠注册表 `HKCU\SOFTWARE\Microsoft\Office\16.0\Wef\Developer` 注册 Office 加载项）。**Windows 侧适配后的 macOS 代码路径未在 macOS 真机上复跑过回归**，只做过逐行文本比对
 - Excel 侧没有保存工具（改动在用户窗口里实时生效），要落盘得用户自己按保存
 
 ## 文件
