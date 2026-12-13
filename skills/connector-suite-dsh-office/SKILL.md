@@ -81,6 +81,12 @@ description: |
 
 **批注**：`connector_suite_word_add_comment` / `connector_suite_word_add_comment_to_range` / `connector_suite_word_read_comments`
 
+## Word 替换定位、备份与恢复
+
+- 整表替换、跨节替换或其他结构性写入前，先说明保存及备份会落盘并取得用户明确同意；Word 没有本插件的保存工具，请用户在 Word 中保存。核对 `connector_suite_word_read_document_identity` 的身份和本地路径，将已保存文件复制到同目录 `_历史版本备份/`，使用不覆盖已有文件的时间戳文件名，并验证备份可读且对应当前保存版本。未保存、无本地路径或备份失败时停止写入，不要编造保存工具。
+- 文本替换前用 `connector_suite_word_find_text` 检查全文匹配及上下文；结果不完整或多处匹配时，扩大查找文本直到唯一，不能唯一定位就停止。对 `connector_suite_word_format_paragraphs` 的标题、包含文本及索引定位也要先用 `connector_suite_word_read_document_structure` 核对目标和相邻段落；段落索引变动后重新读取。用户明确要求批量替换时，逐项确认范围及预期数量，不因设置 `maxReplacements` 就假定目标正确。
+- 每批替换后用 `connector_suite_word_read_document_structure` 回读并核对受影响范围的标题、相邻内容及字数；该工具不支持分页，若长度限制或宿主能力使范围无法完整覆盖，停止后续操作并如实报告，不得声称验证通过。异常立即停止并报告。定位 `_历史版本备份/` 中最近且已验证的备份；恢复前说明覆盖影响并取得用户明确授权，确认目标关闭，恢复后重新打开绑定并回读。文件级修复仅在用户明确授权时使用，不能保证备份必然恢复成功。
+
 ## 已知的坑
 
 - **Word 文档工具按段落索引定位**：先用 `connector_suite_word_read_document_structure` 拿到索引，再按索引改，别靠猜。

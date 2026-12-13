@@ -10,6 +10,12 @@ description: |
 
 **本插件的独立工具名**：本文下方所有工具示例都已写成完整名字（`connector_suite_et_read_range` 这种）。无前缀的旧简写（`et_read_range` 等）默认**不注册**，照旧名调用会找不到工具；只有管理员在插件配置里显式打开 `registerLegacyAliases` 才有。只操作用户明确指定且已绑定本对话的文档，未经明确授权不得自动绑定。配置仅在用户明确要求时调用 `connector_suite_wps_setup`。
 
+## 总则与文档已关闭时
+
+本 skill 被调用后，文档读写一律优先使用 `connector_suite_et_*` / `connector_suite_wpp_*`；改用 python-docx、openpyxl 等文件级脚本仅在用户明确要求时允许，须先说明风险并获得确认，不得静默降级。
+
+`connector_suite_wpp_*` 只能操作已打开且绑定的文档。调用 `connector_suite_list_documents`：目标已打开但未绑定时，仅在用户明确授权后调用 `connector_suite_bind_document`；文档已关闭或会话失效时停止操作，提示用户在 WPS 中重新打开，再经明确授权绑定。重新核对文档身份和 `sessionId`；禁止静默改用文件级处理。
+
 ## 和 Office 的区别
 
 | | WPS | Office |
@@ -89,8 +95,16 @@ description: |
 
 **保存**：`connector_suite_wpp_save_document`。只有用户要求才存。
 
+## 替换前定位、备份与恢复
+
+- 结构性写操作（整表替换、跨节替换、删行列）前，说明保存及备份会落盘并取得用户明确同意；确认文档身份和可用路径，调用 `connector_suite_wpp_save_document` 保存，再将磁盘文件复制到同目录 `_历史版本备份/`，使用不覆盖已有文件的时间戳文件名，验证备份存在且可读。此备份只复制文件，不得用文件级脚本编辑文档。未保存、无本地路径、备份失败或不能确认备份对应当前内容时停止写入，说明原因。
+- 调用 `connector_suite_wpp_replace_between_anchors`、`connector_suite_wpp_replace_block` 前，用 `connector_suite_wpp_find_text` 在全文分别查找起始/结束锚点或块锚点；确认结果完整且各自唯一、顺序正确，并回读目标段落和相邻标题。若重复，扩长锚文本并重新查找直到唯一；无法证明唯一或结果被截断时停止。不要用首次匹配猜测目标。
+- 优先用 `connector_suite_wpp_list_paragraphs` 取得最新段落号及上下文，再用 `connector_suite_wpp_insert_after_paragraph`、`connector_suite_wpp_apply_paragraph_format_by_indexes` 或 `connector_suite_wpp_replace_paragraph`；替换前核对目标段落文本与相邻标题，段落号可能因编辑变化，批量操作中须重新定位。段落替换无需虚构起止锚点，但不得依赖未核实索引。
+- 每批替换后用 `connector_suite_wpp_read_document_text` / `connector_suite_wpp_list_paragraphs` 回读覆盖完整影响范围，比较节标题、相邻内容及字数与预期；异常立即停止、保留现场并向用户报告。定位 `_历史版本备份/` 中最近且已验证的备份；恢复会覆盖数据，须先说明影响、取得用户明确授权并确认目标文档已关闭，安全恢复后重新打开绑定并核对。文件级修复仅限用户明确授权，不能把备份当成保证恢复成功。
+
 ## 已知的坑
 
+- **表格列数不一致**：`connector_suite_wpp_replace_table_values` 报“目标 WPS 文字表格列数与源数据列数不一致”时停止重试；先读取表格并核对行列映射、合并单元格及目标范围，在确认可逐格写入且不需变更结构后，使用 `connector_suite_wpp_write_table_cell`（`preserveStyle: true`）逐格写，再用 `connector_suite_wpp_read_table` 回读校验。映射不明确或宿主不支持时停止并说明。
 - **WPS 文字的字符偏移不稳定**：能按段落号（`*_by_indexes` / `*_after_paragraph`）就别用 start/end 偏移。
 - **批量改段落格式**：一次 `connector_suite_wpp_apply_paragraph_format_by_indexes` 传一组段落号，不要一个一个调。
 - **表格格式复制**：`connector_suite_wpp_copy_table_style` 默认不复制列宽行高合并单元格，要一起复制就显式给 `scope`。
