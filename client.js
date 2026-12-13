@@ -129,6 +129,8 @@ window.__ModuleLoader__.load({
       try {
         return await fetchOnce('', path, init);
       } catch (error) {
+        // 接口已经应答（哪怕是业务拒绝）就原样透出服务端的话；只有网络层失败才说连不上。
+        if (error && error.answered) throw error;
         throw new Error('连不上 DSH 同源插件接口：' + String((error && error.message) || error));
       }
     }
@@ -341,6 +343,7 @@ window.__ModuleLoader__.load({
       useEffect(() => { setDocuments([]); setIdentity(null); refresh(threadId); }, [threadId, refresh]);
       // Session inventory changes when documents are closed or saved under a new
       // name. Refresh the panel periodically, but never stack slow pane requests.
+      // 总览也要跟着刷：旧会话离线后，总览里的「已打开」和按钮走法都会变。
       useEffect(() => {
         let active = true;
         let inFlight = false;
@@ -352,6 +355,11 @@ window.__ModuleLoader__.load({
             if (active && currentThread.current === threadId) {
               setDocuments(Array.isArray(list.documents) ? list.documents : []);
               setIdentity(list.identity || null);
+            }
+            // 总览取不到不算失败，下一轮再试。
+            const overview = await callPane('/pane/bindings', { threadId }).catch(() => null);
+            if (active && currentThread.current === threadId && Array.isArray(overview?.bindings)) {
+              setBindings(overview.bindings);
             }
           } catch (err) {
             if (active) diag({ documentsRefreshError: String(err && err.message || err).slice(0, 400) });

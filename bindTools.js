@@ -291,6 +291,38 @@ function deleteBindingRecord(store, recordKey) {
 }
 
 /**
+ * 按记录键删掉一条 DSH 绑定记录，并顺手清掉同一个文档在面板侧留下的旧绑定。
+ * 文档关闭或另存为新名字后，旧会话会离线但还留在 store 里；不清它面板侧的
+ * session.binding 的话，面板记录里会留下一条孤儿，下次打开同路径的文件被判成"旧绑定"。
+ */
+async function releaseRecordByDocument(store, recordKey, entry) {
+  const removed = deleteBindingRecord(store, recordKey);
+  // 离线条目不带会话号，按文档身份找回那个离线会话。
+  const wantedKey = String(entry?.documentKey || '');
+  const offlineSession = (entry?.sessionId && store.sessions.get(entry.sessionId))
+    || [...store.sessions.values()].find((session) => trustedDocumentIdentity(session)?.documentKey === wantedKey);
+  if (offlineSession) {
+    await removeBinding(store, offlineSession);
+    deleteAgentThread(store, offlineSession, 'deepseek');
+    clearLegacyDeepseekRecord(store, offlineSession);
+  }
+  await persistAgentProviderState(store);
+  return removed;
+}
+
+/** 当前对话自己的 DSH 绑定记录里，会话号对得上的那一条（在线与否不限）。 */
+function findOwnRecordBySessionId(store, threadId, identity, sessionId) {
+  for (const [recordKey, saved] of Object.entries(store.agentProviderState.threads)) {
+    if (!recordKey.startsWith('deepseek:v2::') || !saved) continue;
+    if (String(saved.sessionId || '') !== String(sessionId)) continue;
+    if (!saved.projectId || String(saved.projectId) !== String(identity.projectId)) continue;
+    if (String(saved.threadId) !== String(threadId)) continue;
+    return { recordKey, documentKey: String(saved.documentKey || ''), documentName: '', sessionId };
+  }
+  return null;
+}
+
+/**
  * 解除当前对话的文档绑定。
  * 给了 sessionId 只解这一个文档；不给就把这个对话绑着的文档全解掉。
  */
@@ -306,18 +338,37 @@ async function unbindDocumentInternal({ threadId, sessionId, documentKey, identi
     const mine = await listThreadBindings({ threadId, identity });
     const entry = mine.bindings.find((b) => b.documentKey === wantedKey);
     if (!entry) throw { code: 'SESSION_NOT_BOUND', status: 409, message: '这个文档没有绑定到当前对话，不需要解绑。', details: { documentKey: wantedKey, boundCount: mine.count } };
-    const removed = deleteBindingRecord(store, entry.recordKey);
-    await persistAgentProviderState(store);
+    const removed = await releaseRecordByDocument(store, entry.recordKey, entry);
     const left = await listBoundDocuments(identity);
     return {
       ok: true, threadId, sessionId: null, documentKey: wantedKey,
-      cleared: [{ documentKey: wantedKey, documentName: entry.documentName || '', online: false }],
+      cleared: [{ sessionId: entry.sessionId || null, documentKey: wantedKey, documentName: entry.documentName || '', online: false }],
       count: removed ? 1 : 0, boundCount: left.length, needsSessionId: left.length > 1, hint: '',
     };
   }
 
   const wanted = sessionId ? String(sessionId) : '';
   const targets = wanted ? bound.filter((session) => session.sessionId === wanted) : bound;
+
+  // 总览渲染时文档还在线，点下去之前它已经离线（关闭或另存为新名字）：
+  // 会话不在"在线且绑定到本对话"的列表里，但记录还在。只要记录确实属于当前对话，
+  // 就按记录删掉，不能报"没有绑定"——用户明明看到它绑着。
+  if (wanted && !targets.length) {
+    const mine = await listThreadBindings({ threadId, identity });
+    // 离线条目不带会话号，按记录里存的会话号找；文档名用离线会话上的。
+    const record = findOwnRecordBySessionId(store, threadId, identity, wanted);
+    const entry = mine.bindings.find((b) => b.sessionId === wanted)
+      || (record ? { ...record, documentName: store.sessions.get(wanted)?.documentName || '' } : null);
+    if (entry) {
+      const removed = await releaseRecordByDocument(store, entry.recordKey, entry);
+      const left = await listBoundDocuments(identity);
+      return {
+        ok: true, threadId, sessionId: wanted, documentKey: entry.documentKey, offline: true,
+        cleared: [{ sessionId: wanted, documentKey: entry.documentKey, documentName: entry.documentName || '', online: false }],
+        count: removed ? 1 : 0, boundCount: left.length, needsSessionId: left.length > 1, hint: '',
+      };
+    }
+  }
 
   // 点的是"解绑这个文档"，但它本来就没绑到本对话——不能当成成功，
   // 否则用户会以为解掉了，实际什么都没发生。
@@ -342,6 +393,16 @@ async function unbindDocumentInternal({ threadId, sessionId, documentKey, identi
     };
   }
   if (wanted && !targets.length) {
+    // 会话还留在 store 里但已离线：提示用户刷新后按文档解绑，而不是说它没绑定。
+    const stale = store.sessions.get(wanted);
+    if (stale && stale.status === 'offline') {
+      throw {
+        code: 'SESSION_OFFLINE',
+        status: 409,
+        message: '这个文档的会话已经离线，绑定记录不属于当前对话。请点面板右上角刷新后重试。',
+        details: { sessionId: wanted, boundCount: bound.length },
+      };
+    }
     throw {
       code: 'SESSION_NOT_BOUND',
       status: 409,
