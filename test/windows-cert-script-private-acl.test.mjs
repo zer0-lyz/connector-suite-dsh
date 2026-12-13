@@ -45,6 +45,10 @@ test('敏感文件以 CreateNew + 受保护 DACL 原子创建，并校验实际 
   assert.match(body, /rules\.Count -ne 1/, '必须校验只存在一条 ACE');
   assert.match(body, /Private file ACL verification failed/, '校验失败必须抛错，不能继续写敏感数据');
   assert.match(body, /stream\.Dispose\(\)[\s\S]*throw/, '校验失败必须关闭文件句柄');
+  // 句柄必须同时拿到读权限：FileSystemRights::Write 不含 ReadPermissions/READ_CONTROL，
+  // 回读 DACL 会抛 UnauthorizedAccessException，整条证书流程失败。
+  assert.match(body, /FileSystemRights\]::Modify/, '必须用 Modify 打开句柄，Write 无法回读 ACL');
+  assert.doesNotMatch(body, /FileSystemRights\]::Write\s*,/, '不得只用 Write 打开句柄');
 });
 
 test('PFX、明文设置与备份都走私密写入路径', () => {

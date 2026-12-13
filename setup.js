@@ -668,6 +668,8 @@ export async function installOfficeManifest({ manifestText, officeBaseUrl = DEFA
     }
     return { rolledBack, rollbackErrors };
   }
+  // 回滚被跳过或失败的目标仍然保留本次写入的内容，必须如实报告，否则用户会误以为盘上什么都没写。
+  const retainedWritten = (rb) => (rb.rollbackErrors.length ? written.filter((t) => !rb.rolledBack.includes(t)) : []);
   if (!dryRun) for (const item of results) {
     if (!item.changed) continue;
     try {
@@ -675,12 +677,12 @@ export async function installOfficeManifest({ manifestText, officeBaseUrl = DEFA
       try {
         if ((await lstat(item.target)).isSymbolicLink()) {
           const rb = await rollbackOfficeManifests();
-          return { ok: false, reason: `拒绝覆盖符号链接清单：${item.target}`, written: rb.rollbackErrors.length ? written : [], ...rb };
+          return { ok: false, reason: `拒绝覆盖符号链接清单：${item.target}${retainedWritten(rb).length ? '；部分清单未能回滚，本次写入内容仍在盘上' : ''}`, written: retainedWritten(rb), ...rb };
         }
       } catch (e) { if (e?.code !== 'ENOENT') throw e; }
       if (await readOptional(item.target) !== item.before) {
         const rb = await rollbackOfficeManifests();
-        return { ok: false, reason: 'Office 清单在配置期间已变化', written: rb.rollbackErrors.length ? written : [], ...rb };
+        return { ok: false, reason: `Office 清单在配置期间已变化${retainedWritten(rb).length ? '；部分清单未能回滚，本次写入内容仍在盘上' : ''}`, written: retainedWritten(rb), ...rb };
       }
       if (item.before !== null) {
         const backup = await mkdtemp(join(item.dir, 'connector-suite-dsh-backup-'));
@@ -691,7 +693,7 @@ export async function installOfficeManifest({ manifestText, officeBaseUrl = DEFA
       written.push(item.target);
     } catch (error) {
       const rb = await rollbackOfficeManifests();
-      return { ok: false, reason: `Office 清单写入失败：${error.message}`, written: rb.rollbackErrors.length ? written : [], ...rb };
+      return { ok: false, reason: `Office 清单写入失败：${error.message}${retainedWritten(rb).length ? '；部分清单未能回滚，本次写入内容仍在盘上' : ''}`, written: retainedWritten(rb), ...rb };
     }
   }
   // 清单落盘之后再写注册表：注册表指向的文件必须已经存在，否则 Office 侧会拿到一条悬空注册。
@@ -709,8 +711,8 @@ export async function installOfficeManifest({ manifestText, officeBaseUrl = DEFA
       const restored = reg?.conflict ? { ok: false, reason: '写前检测到冲突，未尝试回滚' } : await restoreOfficeRegistryValue(registryKey, previous, manifestPath);
       return {
         ok: false,
-        reason: `注册表写入失败：${reg?.reason || '未知错误'}${restored.ok ? '（注册表已还原）' : `（注册表还原失败：${restored.reason}）`}`,
-        written: rb.rollbackErrors.length ? written : [],
+        reason: `注册表写入失败：${reg?.reason || '未知错误'}${restored.ok ? '（注册表已还原）' : `（注册表还原失败：${restored.reason}）`}${retainedWritten(rb).length ? '；部分清单未能回滚，本次写入内容仍在盘上' : ''}`,
+        written: retainedWritten(rb),
         ...rb,
         registryRestored: restored.ok,
       };
@@ -724,8 +726,8 @@ export async function installOfficeManifest({ manifestText, officeBaseUrl = DEFA
       const restored = await restoreOfficeRegistryValue(registryKey, previous, manifestPath);
       return {
         ok: false,
-        reason: `注册表回读校验失败：${after?.error || after?.value || '值缺失'}${restored.ok ? '（注册表已还原）' : `（注册表还原失败：${restored.reason}）`}`,
-        written: rb.rollbackErrors.length ? written : [],
+        reason: `注册表回读校验失败：${after?.error || after?.value || '值缺失'}${restored.ok ? '（注册表已还原）' : `（注册表还原失败：${restored.reason}）`}${retainedWritten(rb).length ? '；部分清单未能回滚，本次写入内容仍在盘上' : ''}`,
+        written: retainedWritten(rb),
         ...rb,
         registryRestored: restored.ok,
       };
@@ -936,8 +938,14 @@ export async function installWpsAddin({ wpsAddinUrl, home, testHooks, dryRun = f
  */
 export function untrustedCertificateGuidance(certPath, material, platform = process.platform) {
   const thumbprint = material.rootThumbprint;
+  // 指纹口径必须与平台实际能核验的一致：macOS 不提供 SHA-1 指纹时不要再让用户去比对一个拿不到的值。
+  const first = thumbprint
+    ? `请先核验独立根证书 SHA-1 指纹：${thumbprint}；证书文件：${certPath}`
+    : platform === 'darwin'
+      ? `当前平台未提供独立根证书 SHA-1 指纹，请按下述钥匙串 SHA-256 指纹核验后再信任；证书文件：${certPath}`
+      : `未能获取独立根证书 SHA-1 指纹，请勿盲目信任并先核验；证书文件：${certPath}`;
   return [
-    `请先核验独立根证书 SHA-1 指纹：${thumbprint || '未能获取，请勿盲目信任并先核验'}；证书文件：${certPath}`,
+    first,
     ...(platform === 'darwin' ? ['可在 macOS 钥匙串访问的证书信息中查看 SHA-256 指纹，并与通过独立可信渠道取得的预期指纹比对；自行查看指纹本身不能证明证书可信。'] : []),
     '手动信任核验后的根证书后，请重新运行完整配置。',
     ...(material.generated ? ['证书已生成，请重启 DSH 或插件以重新加载 HTTPS 监听。'] : []),

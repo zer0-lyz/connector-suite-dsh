@@ -46,7 +46,10 @@ function New-PrivateFileStream([string]$Path) {
     [System.Security.AccessControl.AccessControlType]::Allow)
   $security.AddAccessRule($rule)
   $stream = New-Object System.IO.FileStream(
-    $Path, [System.IO.FileMode]::CreateNew, [System.IO.FileSystemRights]::Write,
+    $Path, [System.IO.FileMode]::CreateNew,
+    # Write alone omits ReadPermissions/READ_CONTROL, so the handle cannot be used to read the
+    # DACL back for verification; Modify also requests Synchronize for synchronous writes.
+    ([System.Security.AccessControl.FileSystemRights]::Modify),
     [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::None, $security)
   try {
     # 必须用自己已经打开的句柄回读 ACL：File.GetAccessControl 会另开一次句柄，
