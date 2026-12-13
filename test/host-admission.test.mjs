@@ -7,9 +7,9 @@ import { apply, resolveHostAdmission, hostAuthUnavailableResponse } from '../ind
 const DSH_ROUTES_LABEL = 'connector-suite: dsh routes';
 const ORIGIN = 'http://dsh.test';
 
-function applyDshRoutesOnly(connection) {
+function applyDshRoutesOnly(connection, { withFetch = true } = {}) {
   const routes = new Map();
-  if (connection) {
+  if (connection && withFetch) {
     connection.fetch = {
       register(route) {
         routes.set(route.path, route);
@@ -45,6 +45,12 @@ test('resolveHostAdmission: 宿主没有提供 requestRejection 时返回 null',
   assert.equal(resolveHostAdmission({ connection: { requestRejection: 'yes' } }), null);
 });
 
+test('resolveHostAdmission: DSH 0.3 只有 connection.fetch 时直接放行（宿主已在载体层鉴权）', () => {
+  const admit = resolveHostAdmission({ connection: { fetch: { register() {} } } });
+  assert.equal(typeof admit, 'function');
+  assert.equal(admit({ method: 'GET', headers: {} }), undefined);
+});
+
 test('resolveHostAdmission: 以 connection 为 this 调用宿主 requestRejection', () => {
   const seen = [];
   const connection = {
@@ -76,7 +82,7 @@ test('ctx.connection 缺失: 登记 effect 不抛错，也没有路由被登记'
   assert.equal(routes.size, 0);
 });
 
-test('宿主没有 requestRejection: 所有 DSH 路由（含 health/handshake/面板）都拒绝服务', async () => {
+test('宿主只有 connection.fetch(DSH 0.3): 路由照常服务，不再退化成 503', async () => {
   const routes = applyDshRoutesOnly({});
   assert.ok(routes.size > 0);
   for (const path of [
@@ -92,13 +98,14 @@ test('宿主没有 requestRejection: 所有 DSH 路由（含 health/handshake/�
     assert.ok(routes.has(path), `应登记 ${path}`);
   }
   for (const [path, route] of routes) {
-    const { status, body } = await callRoute(route);
-    assert.equal(status, 503, `${path} 应拒绝服务`);
-    assert.deepEqual(body, {
-      ok: false,
-      error: { code: 'HOST_AUTH_UNAVAILABLE', message: 'host security check unavailable' },
-    });
+    const { status } = await callRoute(route);
+    assert.notEqual(status, 503, `${path} 不应再返回 503 HOST_AUTH_UNAVAILABLE`);
   }
+});
+
+test('宿主既无 requestRejection 也无 connection.fetch: 不登记任何路由（fail-closed）', () => {
+  const routes = applyDshRoutesOnly({}, { withFetch: false });
+  assert.equal(routes.size, 0);
 });
 
 test('宿主拒绝(403): 原始请求交给 requestRejection，连接类路由返回 403 FORBIDDEN', async () => {

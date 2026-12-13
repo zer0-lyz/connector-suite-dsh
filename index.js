@@ -59,12 +59,26 @@ const DSH_ROUTES = [
   ...PANE_ROUTES,
 ];
 
-// 宿主准入：requestRejection 返回 401/403 表示宿主拒绝该请求，undefined 表示放行。
-// 必须以 connection 为 this 调用；拿不到时返回 null，由调用方按 fail-closed 处理。
+// 宿主准入：返回的函数给出 401/403/503 表示宿主拒绝该请求，undefined 表示放行。
+// 拿不到判定手段时返回 null，由调用方按 fail-closed 处理。
+//
+// - DSH <= 0.2：宿主提供 connection.requestRejection，必须以 connection 为 this 调用。
+// - DSH >= 0.3：Connection 移除了 requestRejection / ConnectionAdmission / admitConnection。
+//   经 connection.fetch.register 登记的精确路由，由 Connection.createSharedFetchHandler
+//   先确认 peer.principal.kind === 'owner' 才交给 route.fetch；外层 webserver 还先做过
+//   isTrustedRequest（Host/Origin）校验。请求能走到这里，说明宿主已经完成准入，
+//   这里不能再按 0.2 的方式重复判定，否则会退化成一律 503。
 export function resolveHostAdmission(ctx) {
   const connection = ctx?.connection;
-  if (!connection || typeof connection.requestRejection !== 'function') return null;
-  return (request) => connection.requestRejection(request);
+  if (!connection) return null;
+  if (typeof connection.requestRejection === 'function') {
+    return (request) => connection.requestRejection(request);
+  }
+  // 0.3+：只有登记在 connection.fetch 上的路由，才是宿主鉴权过的路径。
+  if (connection.fetch && typeof connection.fetch.register === 'function') {
+    return () => undefined;
+  }
+  return null;
 }
 
 export function hostAuthUnavailableResponse() {
