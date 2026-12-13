@@ -112,7 +112,7 @@ function samePath(a, b) {
  * WPS-only 入口必须能在证书目录本身有问题（例如被指到旧版目录）时照常工作，
  * 否则"修 WPS 注册"会被一个跟它无关的证书路径问题挡住。
  */
-function resolveWpsPaths(home) {
+export function resolveWpsPaths(home) {
   const layout = pathLayout(home);
   return { home: layout.home, wpsJsaddons: layout.wpsJsaddons, wpsBackupRoot: layout.wpsBackupRoot };
 }
