@@ -837,14 +837,25 @@ export async function installWpsAddin({ wpsAddinUrl, home, testHooks, dryRun = f
   if (!(await validWpsXml(publishAfter))) return { ok: false, reason: '生成的 publish.xml 格式无效，未修改' };
   for (const section of ['et', 'wps']) {
     const sec = data[section] ??= { namelist: '' };
-    const removed = new Set();
-    for (const [key, item] of Object.entries(sec)) {
-      if (key !== 'namelist' && item && typeof item === 'object' && isOwnedWpsEntry(item.name, item.path, base)) {
-        removed.add(key);
-        delete sec[key];
-      }
-    }
     const def = WPS_DEFS[section];
+    const removed = new Set();
+    // authaddin.json 是 WPS 自己的运行状态缓存：加载项被 WPS 真正加载后，WPS 会把条目键换成
+    // 它自己生成的随机串，并把 isload/mode 提升为 true/2、写入 md5。
+    // 地址没变的本插件条目原样保留——重写成 mode:1/isload:false 的种子等于把 WPS 已确认的
+    // 加载状态抹掉，用户下次打开 WPS 会被要求重新启用。
+    // 地址变了的旧条目照旧清掉（换地址等于旧注册失效），只按"名称 + 地址都相同"保留。
+    let keptKey = null;
+    for (const [key, item] of Object.entries(sec)) {
+      if (key === 'namelist' || !item || typeof item !== 'object' || !isOwnedWpsEntry(item.name, item.path, base)) continue;
+      if (keptKey === null && item.name === def.name && item.path === base) { keptKey = key; continue; }
+      removed.add(key);
+      delete sec[key];
+    }
+    if (keptKey !== null) {
+      const current = String(sec.namelist || '').split(';').filter(Boolean);
+      if (!current.includes(keptKey)) sec.namelist = [...current, keptKey].join(';');
+      continue;
+    }
     const key = wpsItemKey(def.name, base);
     if (Object.hasOwn(sec, key)) return { ok: false, reason: `authaddin.json 的 ${section} 键冲突，未修改` };
     sec[key] = { enable: true, icon: iconUrl, image: iconUrl, imageUrl: iconUrl,
@@ -1046,9 +1057,12 @@ export async function inspectSetup(opts = {}) {
             const sec = data?.[section];
             if (!sec || typeof sec !== 'object') continue;
             const namelist = String(sec.namelist || '').split(';');
+            // "已加载"必须是 WPS 自己提升后的状态：它加载完成才把 isload 置 true。
+            // 本插件写入的种子条目也是 enable:true，只看 enable 会把"刚注册、还没被 WPS 加载"
+            // 误报成"已加载"。
             wpsLoaded[section] = Object.entries(sec).some(([key, item]) => key !== 'namelist'
               && item && typeof item === 'object' && item.name === WPS_DEFS[section].name
-              && item.path === base && item.enable === true && namelist.includes(key));
+              && item.path === base && item.enable === true && item.isload === true && namelist.includes(key));
           }
         } catch { /* cache damage must not invalidate publish.xml registration */ }
       }

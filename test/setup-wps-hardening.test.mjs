@@ -41,6 +41,47 @@ test('WPS status trusts valid publish XML despite malformed auth cache', async (
   assert.deepEqual(status.wps.loaded, { wps: false, et: false });
 });
 
+test('WPS 已加载的条目重跑配置后原样保留，状态仍报告已加载', async (t) => {
+  const home = await fixture(t);
+  const dir = wpsDir(home);
+  await mkdir(dir, { recursive: true });
+  const base = 'http://127.0.0.1:40260';
+  await installWpsAddin({ home, wpsAddinUrl: base });
+  const authPath = join(dir, 'authaddin.json');
+  // 模拟 WPS 真正加载后的状态：键被换成它自己生成的随机串，isload/mode 提升，md5 写入。
+  const data = JSON.parse(await readFile(authPath, 'utf8'));
+  for (const section of ['et', 'wps']) {
+    const def = { et: 'connector_suite_dsh_et_binding_v1', wps: 'connector_suite_dsh_wps_binding_v1' }[section];
+    const key = Object.keys(data[section]).find((k) => k !== 'namelist' && data[section][k]?.name === def);
+    const item = data[section][key];
+    delete data[section][key];
+    const wpsKey = `wpsrandom${section}`.padEnd(32, '0');
+    data[section][wpsKey] = { ...item, isload: true, mode: 2, md5: 'abc123' };
+    data[section].namelist = data[section].namelist.split(';').filter(Boolean).map((k) => (k === key ? wpsKey : k)).join(';');
+  }
+  const promoted = `${JSON.stringify(data, null, 4)}\n`;
+  await writeFile(authPath, promoted);
+
+  const rerun = await installWpsAddin({ home, wpsAddinUrl: base });
+  assert.equal(rerun.ok, true);
+  assert.equal(rerun.authChanged, false, 'WPS 已提升的状态不得被重写成种子');
+  assert.equal(await readFile(authPath, 'utf8'), promoted);
+
+  const status = await inspectSetup({ scope: 'wps', home });
+  assert.equal(status.wps.registered, true);
+  assert.deepEqual(status.wps.loaded, { wps: true, et: true });
+});
+
+test('WPS 刚注册、尚未被 WPS 加载时不得报告已加载', async (t) => {
+  const home = await fixture(t);
+  const dir = wpsDir(home);
+  await mkdir(dir, { recursive: true });
+  await installWpsAddin({ home, wpsAddinUrl: 'http://127.0.0.1:40260' });
+  const status = await inspectSetup({ scope: 'wps', home });
+  assert.equal(status.wps.registered, true);
+  assert.deepEqual(status.wps.loaded, { wps: false, et: false });
+});
+
 test('WPS symlink config is refused and not modified', async (t) => {
   const home = await fixture(t);
   const dir = wpsDir(home);
