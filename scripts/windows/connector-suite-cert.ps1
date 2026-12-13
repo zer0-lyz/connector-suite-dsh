@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
   [ValidateSet("Inspect", "Ensure", "Trust", "Probe")]
   [string]$Action = "Inspect",

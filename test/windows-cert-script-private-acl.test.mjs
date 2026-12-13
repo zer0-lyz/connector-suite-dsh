@@ -16,7 +16,8 @@ const script = readFileSync(new URL('../scripts/windows/connector-suite-cert.ps1
 
 function functionBody(name) {
   // 函数体里可能有嵌套的 `if (...) { ... }`，所以从声明行读到下一个顶层 `}` 为止。
-  const lines = script.split('\n');
+  // GitHub Actions 的 Windows checkout 会把换行转成 CRLF，这里必须先去掉行尾 \r。
+  const lines = script.split('\n').map((line) => line.replace(/\r$/, ''));
   const start = lines.findIndex((line) => new RegExp(`^function ${name}\\b`).test(line));
   assert.ok(start >= 0, `找不到函数 ${name}`);
   const end = lines.findIndex((line, index) => index > start && line === '}');
