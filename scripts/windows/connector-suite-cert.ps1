@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
   [ValidateSet("Inspect", "Ensure", "Trust", "Probe")]
   [string]$Action = "Inspect",
@@ -33,10 +33,54 @@ function Get-FileSha256([string]$Path) {
   return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
-function Write-Utf8NoBom([string]$Path, [string]$Text) {
-  $parent = Split-Path -Parent $Path
-  if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-  [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($false)))
+# Create the file with a protected DACL in the same kernel operation as creation.
+# Never open an existing file: in particular, do not retain its explicit ACEs.
+function New-PrivateFileStream([string]$Path) {
+  $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+  if (-not $sid) { throw "Cannot determine current Windows user SID" }
+  $security = New-Object System.Security.AccessControl.FileSecurity
+  $security.SetOwner($sid)
+  $security.SetAccessRuleProtection($true, $false)
+  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+    $sid, [System.Security.AccessControl.FileSystemRights]::FullControl,
+    [System.Security.AccessControl.AccessControlType]::Allow)
+  $security.AddAccessRule($rule)
+  $stream = New-Object System.IO.FileStream(
+    $Path, [System.IO.FileMode]::CreateNew, [System.IO.FileSystemRights]::Write,
+    [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::None, $security)
+  try {
+    # 必须用自己已经打开的句柄回读 ACL：File.GetAccessControl 会另开一次句柄，
+    # 在 FileShare::None 下会撞共享冲突。FileStream.GetAccessControl 只存在于
+    # .NET Framework（Windows PowerShell 5.1）；缺失时宁可失败，也不跳过 ACL 校验。
+    if (-not ($stream | Get-Member -Name GetAccessControl -MemberType Method)) {
+      throw "当前 PowerShell 不支持 FileStream.GetAccessControl，请使用 Windows PowerShell 5.1"
+    }
+    $actual = $stream.GetAccessControl()
+    $rules = @($actual.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+    if (-not $actual.AreAccessRulesProtected -or $rules.Count -ne 1 -or
+        $rules[0].IdentityReference.Value -ne $sid.Value -or $rules[0].IsInherited -or
+        $rules[0].AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or
+        (($rules[0].FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -ne [System.Security.AccessControl.FileSystemRights]::FullControl)) {
+      throw "Private file ACL verification failed for '$Path'"
+    }
+    return $stream
+  } catch {
+    $stream.Dispose()
+    throw
+  }
+}
+
+function Write-PrivateBytes([string]$Path, [byte[]]$Bytes) {
+  $stream = New-PrivateFileStream $Path
+  try { $stream.Write($Bytes, 0, $Bytes.Length); $stream.Flush() } finally { $stream.Dispose() }
+}
+
+function Copy-PrivateFile([string]$Source, [string]$Destination) {
+  $inputStream = [System.IO.File]::OpenRead($Source)
+  try {
+    $outputStream = New-PrivateFileStream $Destination
+    try { $inputStream.CopyTo($outputStream); $outputStream.Flush() } finally { $outputStream.Dispose() }
+  } finally { $inputStream.Dispose() }
 }
 
 function Read-Settings {
@@ -47,13 +91,6 @@ function Read-Settings {
     if ($null -eq $value) { return $null }
     return $value
   } catch { return $null }
-}
-
-function Invoke-Icacls([string]$Path) {
-  if (-not (Test-Path -LiteralPath $Path)) { return }
-  $grant = "{0}:{1}" -f $env:USERNAME, "M"
-  $output = @(& icacls.exe $Path /inheritance:r /grant:r $grant 2>&1)
-  if ($LASTEXITCODE -ne 0) { throw "icacls failed for '$Path': $($output -join ' ')" }
 }
 
 function Get-StoreCertificates([string]$StoreName) {
@@ -214,6 +251,16 @@ function Invoke-Inspect {
   if (-not (Test-LeafUsable $leaf)) { return [ordered]@{ state = "invalid"; reason = "叶子证书缺少 localhost SAN 或已过期" } }
   $rootThumbprint = [string]$settings.rootThumbprint
   if ([string]::IsNullOrWhiteSpace($rootThumbprint)) { return [ordered]@{ state = "invalid"; reason = "certificate-settings.json 缺少 rootThumbprint" } }
+  try {
+    $exportedRoot = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($rootCerPath)
+    try {
+      if ($exportedRoot.Thumbprint -ne $rootThumbprint) {
+        return [ordered]@{ state = "invalid"; reason = "导出的根证书指纹与 certificate-settings.json 不一致" }
+      }
+    } finally { $exportedRoot.Dispose() }
+  } catch {
+    return [ordered]@{ state = "invalid"; reason = "无法读取导出的根证书：$($_.Exception.Message)" }
+  }
   $root = @($bundle.others) | Where-Object { $_.Thumbprint -eq $rootThumbprint } | Select-Object -First 1
   if (-not $root) { return [ordered]@{ state = "invalid"; reason = "localhost.pfx 不含记录的根证书，证书链不完整" } }
   if ($root.Subject -ne $RootSubject) { return [ordered]@{ state = "invalid"; reason = "根证书 Subject 不是 $RootSubject" } }
@@ -317,7 +364,7 @@ try {
   if ($ExpectedSettingsSha256 -and ((Get-FileSha256 $SettingsPath) -ne $ExpectedSettingsSha256)) { throw "certificate-settings.json 在配置期间已变化" }
 
   New-Item -ItemType Directory -Path $CertDir -Force | Out-Null
-  $settingsParent = Split-Path -Parent $SettingsPath
+  $settingsParent = Split-Path -Parent ([System.IO.Path]::GetFullPath($SettingsPath))
   if ($settingsParent) { New-Item -ItemType Directory -Path $settingsParent -Force | Out-Null }
   if (-not $runBackupRoot) { throw "BackupRoot 不能为空" }
   New-Item -ItemType Directory -Path $runBackupRoot -Force | Out-Null
@@ -327,13 +374,11 @@ try {
     $path = [string]$pair[1]
     $existed = Test-Path -LiteralPath $path -PathType Leaf
     $backupPath = ""
-    $sddl = ""
     if ($existed) {
       $backupPath = Join-Path $runBackupRoot ("{0}-{1}" -f $name, (Split-Path -Leaf $path))
-      Copy-Item -LiteralPath $path -Destination $backupPath -Force
-      $sddl = (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::All)
+      Copy-PrivateFile $path $backupPath
     }
-    $fileBackups[$name] = [ordered]@{ path = $path; existed = $existed; backupPath = $backupPath; sddl = $sddl }
+    $fileBackups[$name] = [ordered]@{ path = $path; existed = $existed; backupPath = $backupPath; touched = $false }
   }
 
   $settings = Read-Settings
@@ -431,22 +476,25 @@ try {
   $pfxCollection = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
   $pfxCollection.Add($leaf) | Out-Null
   $pfxCollection.Add((New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(, $root.RawData))) | Out-Null
-  [System.IO.File]::WriteAllBytes($pfxTemp, $pfxCollection.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pkcs12, $passphrase))
+  Write-PrivateBytes $pfxTemp ($pfxCollection.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pkcs12, $passphrase))
   $null = Get-PfxData -FilePath $pfxTemp -Password $securePassphrase
 
   $operation = "replace localhost.pfx"
-  if (Test-Path -LiteralPath $pfxPath) { Invoke-Icacls $pfxPath; Remove-Item -LiteralPath $pfxPath -Force }
+  if (Test-Path -LiteralPath $pfxPath) { Remove-Item -LiteralPath $pfxPath -Force }
+  $fileBackups["pfx"].touched = $true
   Move-Item -LiteralPath $pfxTemp -Destination $pfxPath
 
   $operation = "export root certificate"
   $cerTemp = Join-Path $CertDir ("connector-suite-dsh-{0}-{1}.cer.tmp" -f $RunId, [guid]::NewGuid().ToString("N"))
   $temporaryFiles += $cerTemp
-  Export-Certificate -Cert $root -FilePath $cerTemp -Force | Out-Null
-  if (Test-Path -LiteralPath $rootCerPath) { Invoke-Icacls $rootCerPath; Remove-Item -LiteralPath $rootCerPath -Force }
+  $cerBytes = $root.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
+  Write-PrivateBytes $cerTemp $cerBytes
+  if (Test-Path -LiteralPath $rootCerPath) { Remove-Item -LiteralPath $rootCerPath -Force }
+  $fileBackups["rootCer"].touched = $true
   Move-Item -LiteralPath $cerTemp -Destination $rootCerPath
 
   $operation = "write certificate settings"
-  $settingsTemp = Join-Path $CertDir ("connector-suite-dsh-{0}-{1}.json.tmp" -f $RunId, [guid]::NewGuid().ToString("N"))
+  $settingsTemp = Join-Path $settingsParent ("connector-suite-dsh-{0}-{1}.json.tmp" -f $RunId, [guid]::NewGuid().ToString("N"))
   $temporaryFiles += $settingsTemp
   $payload = [ordered]@{
     pfxPath = $pfxPath
@@ -456,14 +504,10 @@ try {
     rootSubject = $RootSubject
     leafSubject = $LeafSubject
   }
-  Write-Utf8NoBom -Path $settingsTemp -Text (($payload | ConvertTo-Json -Depth 6) + "`n")
-  if (Test-Path -LiteralPath $SettingsPath) { Invoke-Icacls $SettingsPath; Remove-Item -LiteralPath $SettingsPath -Force }
+  Write-PrivateBytes $settingsTemp ([System.Text.Encoding]::UTF8.GetBytes((($payload | ConvertTo-Json -Depth 6) + "`n")))
+  if (Test-Path -LiteralPath $SettingsPath) { Remove-Item -LiteralPath $SettingsPath -Force }
+  $fileBackups["settings"].touched = $true
   Move-Item -LiteralPath $settingsTemp -Destination $SettingsPath
-
-  $operation = "tighten ACL"
-  Invoke-Icacls $pfxPath
-  Invoke-Icacls $rootCerPath
-  Invoke-Icacls $SettingsPath
 
   $operation = "verify result"
   $verified = Invoke-Inspect
@@ -507,16 +551,13 @@ try {
     }
     foreach ($name in @("settings", "rootCer", "pfx")) {
       $info = $fileBackups[$name]
-      if (-not $info) { continue }
+      if (-not $info -or -not $info.touched) { continue }
       try {
         if ($info.existed) {
           if (Test-Path -LiteralPath $info.path) { Remove-Item -LiteralPath $info.path -Force -ErrorAction SilentlyContinue }
-          Copy-Item -LiteralPath $info.backupPath -Destination $info.path -Force
-          if ($info.sddl) {
-            $acl = Get-Acl -LiteralPath $info.path
-            $acl.SetSecurityDescriptorSddlForm([string]$info.sddl)
-            Set-Acl -LiteralPath $info.path -AclObject $acl
-          }
+          # Rollback writes under a fresh private DACL too; an unsafe original ACL
+          # must not be reintroduced to sensitive content.
+          Copy-PrivateFile $info.backupPath $info.path
         } elseif (Test-Path -LiteralPath $info.path) {
           Remove-Item -LiteralPath $info.path -Force -ErrorAction SilentlyContinue
         }
