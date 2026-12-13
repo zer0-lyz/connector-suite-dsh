@@ -2,24 +2,42 @@
 
 给在 Windows 上做适配的 agent。**动手前先读完这份文档**，它记录了哪些代码是 macOS 专属、哪些是对外契约不能动、以及哪些事我没验证过需要你自己在实机上确认。
 
-## 起点
+## 当前交接状态（先读）
+
+**Windows 尚未实现完整适配，也未实机验证；不得宣称 Windows 可用。** 本交接对应 `main` 上 v0.2.1 的本次提交；原文的 `v0.2.0-macos`/`11afbb6` 是历史基线，不包含本次全部保护实现。旧行号只对应历史版本，定位请搜索函数名。
+
+### 证据等级与边界
+
+- **macOS 宿主实测基线**：已有 WPS 表格/文字、Microsoft Excel/Word 的基本读写和回读验证，范围仅为宿主内存中的写入/回读；**未验证保存、关闭后重新打开及持久化**。这不等于全部工具、文件类型或版本均已验收。本次交接未重新运行宿主实测；记录具体宿主版本、文档、操作及结果后才能扩大结论。
+- **WPS 结构保护**：macOS 真实 WPS Writer 宿主已复测行数不匹配时默认拒绝和显式允许结构变更；未验证保存重开。`assets/wps-addin/main.js` 的 `wpsConnectorWppReplaceTableValues` 对列数不一致报 `TABLE_COLUMN_MISMATCH`；行数不一致默认报 `TABLE_ROW_MISMATCH`，只有 `allowStructuralChanges: true` 才增删行。此保护特指表格替换的行列结构，不是所有 WPS 操作的通用保护。`test/wps-wpp-structural-fallback.test.mjs` 另以 VM 模拟表格验证拒绝、显式允许增行及末尾标记处理；自动测试不代替真实宿主持久化验证。
+- **Excel 覆盖保护**：macOS 真实 Excel 宿主已复测占用的 `formulaRanges` 在未确认时被拒绝，未验证保存重开。`assets/office-addin/taskpane.js` 的 `excelWriteRange`/`excelWriteBlocks` 在未显式确认时检查目标非空，包括主区域及独立 `formulaRanges`；单次支持 `previewOnly`，覆盖需 `overwriteConfirmed: true`，批量可按块或请求确认。`test/excel-write-overwrite-regression.test.mjs` 用模拟 Office API 检查公式区域覆盖、尺寸不匹配以及失败块不泄漏到后续块。这不是其他 Excel 操作、并发编辑或事务回滚的全局保证；确认前须核对预览和目标，写后回读。
+- **自动测试结果与环境分别报告**：本次 macOS `node --test` 已报告 122 通过、0 失败、0 跳过；它是自动测试结果，不是 Windows 实测。Windows 重跑时记录实际 Node、系统、通过/失败/跳过数；尤其 macOS 专用 setup 测试在 Windows 跳过。自动测试不能代替 Windows 真实安装、读写、安全和持久化验证。
+
+### Windows 开发和验证清单
+
+1. 先确定 Windows 的 Office sideload、WPS 注册、宿主版本与信任流程，核实真实路径和权限；不要从 macOS 目录类推。设计隔离的专属证书与注册，保留旧版加载项及数据，备份共享配置并验证失败恢复。
+2. 适配 `setup.js` 平台守卫、证书生成及信任、Office 清单和 WPS 注册；补 Windows 路径的盘符大小写、UNC、分隔符、符号链接/junction、路径穿越和旧目录隔离测试。不得为了通过测试放宽证书目录与 XML 校验，保持拒绝 DTD/实体及外部资源。
+3. 明确 OpenSSL 获取、签名及供应链，证书仅在用户知情授权下安装到适当信任范围；避免默认管理员权限、系统全局信任和泄露私钥。确认端口占用、TLS 重载、卸载和证书撤销流程；共享 WPS 注册文件的跨进程并发修改仍有风险。
+4. 适配并验证剪贴板、运行态路径及既有绑定迁移；保护会话绑定、令牌与来源校验，禁止把测试凭证、真实文档内容写入日志或仓库。备份和临时证书必须隔离、可清理。
+5. 新增 Windows 自动化：真实证书生成/校验与隔离信任模拟、注册和清单的成功/失败/回滚、XML 恶意输入、路径逃逸、覆盖保护和 WPS 结构保护；保留 macOS 回归。模拟测试与需要真实证书库、Office/WPS 的测试单列，不能对真实机器静默安装根证书。
+6. Windows 实机使用可丢弃的文档和干净用户环境：分别安装、信任、重启、打开 WPS 表格/文字及 Excel/Word，绑定指定文档；分别读取、写入、保存、关闭重开后回读；测试多文档路由、另存及离线恢复。WPS 表格替换分别测同尺寸、列数不匹配、行数不匹配默认拒绝和授权后增删；Excel 分别测空区域、占用主区域、占用 `formulaRanges`、预览、明确确认、批处理失败隔离。逐项记录宿主版本、步骤、预期、实际、失败与未测项，勿在生产文件测试。
+7. 回交接时附变更清单、命令与测试输出、跳过原因、四宿主真实证据、安全/安装风险和未完成项；只有逐项实测通过才能限定范围描述已验证，绝不将自动化通过视为 Windows 整体可用。
+
+## 历史起点（以下为旧基线，行号及结果需重新核对）
 
 | 项 | 值 |
 |---|---|
 | macOS 已验证基线 | tag `v0.2.0-macos`（提交 `11afbb6`） |
 | 仓库 | `https://github.com/zer0-lyz/connector-suite-dsh.git`（私有） |
-| 包 | `@local/connector-suite-dsh` v0.2.0，ESM，无第三方依赖 |
+| 包 | 历史基线 `@local/connector-suite-dsh` v0.2.0；当前交接目标 v0.2.1，版本以实际 `package.json` 为准 |
 | 运行时 | Node ≥ 20（开发机实测 v24.14.0），DSH ≥ 0.2.0 |
-| 测试基线 | `node --test` → 107 通过 / 0 失败 |
+| 历史测试基线 | 旧版本曾记录 `node --test` → 107 通过 / 0 失败；不适用于当前工作区 |
 
-macOS 侧已完成实机验证：装插件 → 一键配置 → WPS/Office 打开加载项 → 绑定文档 → 读写回读。
+历史交接记录了 macOS 安装、配置、打开加载项及绑定；已知基本读写实测仅覆盖内存写入和回读，保存后重开持久化未验证。
 
-## 分支约定
+## 分支约定（历史建议，需先与维护者确认）
 
-- `main` — 集成主干，macOS 已验证。不要在这里直接改 macOS 已验证的行为。
-- `windows` — 你在这里开发，从 `v0.2.0-macos` 拉出。
-- 平台差异走平台分支隔离。适配完成后向 `main` 提 PR。
-- `v0.2.0-macos` 是只读基线标签，不要移动或删除。
+原交接建议从 `v0.2.0-macos` 建 `windows` 分支并向 `main` 提 PR；该标签不包含 v0.2.1 的保护修复，应从包含本交接文档的 v0.2.1 提交或更新后的主干建分支，并先确认工作区状态。不要移动或删除历史标签，也不要未经核对覆盖 macOS 已验证行为。
 
 ## 必须改的：平台层
 
@@ -144,7 +162,7 @@ test('full setup uses real OpenSSL and isolated simulated keychain, ...', { skip
 ```bash
 node --test
 ```
-**用裸命令，期望 107 通过 / 0 失败。**
+使用裸命令并记录实际通过、失败、跳过数量；旧版 107 个测试不是当前数量或 Windows 验收标准。
 
 两个坑：
 - `node --test 'test/*.test.mjs' 'test/*.test.js'` 只跑 103 个，会漏掉根目录的 `deepseekCatalog.test.js`（4 个测试）。
@@ -153,7 +171,7 @@ node --test
 ### 必补
 
 - Windows 侧的等价集成测试（替代被跳过的 `setup-full-integration.test.mjs`），覆盖真实证书生成 + 信任 + 清单写入 + WPS 注册的完整链路。
-- 补完后 macOS 侧回归必须仍然 107 全绿。
+- 补完后运行当前完整 macOS 回归，记录实际总数和跳过数，不以历史 107 作为固定总数。
 
 ### 实机验证（不做完不算完成）
 
@@ -164,7 +182,7 @@ node --test
 在 `windows` 分支开发，完成后向 `main` 提 PR。PR 描述里写清：
 
 1. 改了哪些平台层（对照上面 A–H 逐条）
-2. macOS 侧回归是否仍 107 全绿（贴命令输出）
+2. macOS 侧当前完整回归结果（贴命令输出及通过、失败、跳过数）
 3. Windows 实机验证覆盖了哪些环节、哪些还没验证
 4. 上面「我没验证过的」6 条各自的实机结论
 

@@ -239,7 +239,7 @@ export function waitForCommand(command, timeoutMs = config.commandTimeoutMs) {
       command.status = 'timed_out';
       command.timedOutAt = nowIso();
       command.error = { code: 'COMMAND_TIMEOUT', message: `Command timed out after ${effective}ms.` };
-      // 让出在途位，否则这个会话会一直卡在 busy。
+      // 已派发的命令可能仍在宿主执行，必须等回传后才释放在途位。
       reject(command.error);
     }, effective);
     command.resolve = (result) => { clearTimeout(timer); resolve(result); };
@@ -299,6 +299,7 @@ export function registerSession(store, body = {}, options = {}) {
     clientVersion: body.clientVersion || previous?.clientVersion || '',
     clientBuild: body.clientBuild || previous?.clientBuild || '',
     queue: previous?.queue || [],
+    inFlightCommandId: previous?.inFlightCommandId || '',
     binding: previous?.binding || null,
     clientId: body.clientId || previous?.clientId || '',
     commandPollSeen: false,
@@ -453,13 +454,17 @@ export function takeNextCommand(store, session) {
   if (sessionInFlightCommand(store, session, { ignoreGrace: true })) {
     return { command: null, busy: true };
   }
-  const commandId = session.queue.shift();
-  if (!commandId) return { command: null };
-  const command = store.commands.get(commandId);
-  command.status = 'delivered';
-  command.deliveredAt = nowIso();
-  session.inFlightCommandId = command.commandId;
-  return { command: { commandId, toolName: command.toolName, input: command.input } };
+  while (session.queue.length) {
+    const commandId = session.queue.shift();
+    const command = store.commands.get(commandId);
+    // 排队期间可能已超时、取消或被清理，绝不能再交给加载项执行。
+    if (!command || command.status !== 'queued' || command.cancelRequested) continue;
+    command.status = 'delivered';
+    command.deliveredAt = nowIso();
+    session.inFlightCommandId = command.commandId;
+    return { command: { commandId, toolName: command.toolName, input: command.input } };
+  }
+  return { command: null };
 }
 
 /** 加载项回传命令结果。 */

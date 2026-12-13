@@ -3446,7 +3446,7 @@ function wpsConnectorWppReplaceTableValues(input = {}) {
   if (size.columnCount !== columnCount) {
     wpsConnectorFail("TABLE_COLUMN_MISMATCH", "目标 WPS 文字表格列数与源数据列数不一致。", { tableIndex: input.tableIndex, targetColumnCount: size.columnCount, sourceColumnCount: columnCount });
   }
-  const allowStructuralChanges = input.allowStructuralChanges !== false;
+  const allowStructuralChanges = input.allowStructuralChanges === true;
   if (size.rowCount !== values.length) {
     if (!allowStructuralChanges) wpsConnectorFail("TABLE_ROW_MISMATCH", "目标 WPS 文字表格行数与源数据行数不一致。", { tableIndex: input.tableIndex, targetRowCount: size.rowCount, sourceRowCount: values.length });
     if (size.rowCount < values.length) {
@@ -3505,18 +3505,22 @@ function wpsConnectorWppCellRangeForText(cell) {
   const range = wpsConnectorSafeGet(cell, "Range");
   if (!range) wpsConnectorFail("HOST_UNSUPPORTED", "WPS Writer cell range is not available.");
   let editRange = null;
+  let rangeCreatedWithoutCellMarker = false;
   try { editRange = typeof range.Duplicate === "function" ? range.Duplicate() : range.Duplicate; } catch {}
   if (!editRange) {
     const app = wpsConnectorApp();
     const document = app.ActiveDocument;
     const start = Number(wpsConnectorSafeGet(range, "Start"));
     const end = Number(wpsConnectorSafeGet(range, "End"));
-    if (document?.Range && Number.isFinite(start) && Number.isFinite(end)) editRange = document.Range(start, Math.max(start, end - 1));
+    if (document?.Range && Number.isFinite(start) && Number.isFinite(end)) {
+      editRange = document.Range(start, Math.max(start, end - 1));
+      rangeCreatedWithoutCellMarker = Boolean(editRange);
+    }
   }
   if (!editRange) editRange = range;
   const start = Number(wpsConnectorSafeGet(editRange, "Start"));
   const end = Number(wpsConnectorSafeGet(editRange, "End"));
-  if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
+  if (!rangeCreatedWithoutCellMarker && Number.isFinite(start) && Number.isFinite(end) && end > start) {
     try { editRange.End = end - 1; } catch {}
   }
   return editRange;

@@ -31,6 +31,15 @@ const LEGACY_OFFICE_BASE_URLS = [
  * 按主目录算出所有目标位置。
  * 主目录可以覆盖（测试时指向临时目录），这样真实写入逻辑也能离线验证。
  */
+function resolveWpsPaths(home) {
+  home ||= homedir();
+  return {
+    home,
+    wpsJsaddons: join(home, 'Library/Containers/com.kingsoft.wpsoffice.mac/Data/.kingsoft/wps/jsaddons'),
+    wpsBackupRoot: join(home, 'Library/Application Support/Connector Suite/backups/wps-jsaddons'),
+  };
+}
+
 export function resolvePaths(home) {
   const explicitHome = home !== undefined;
   home ||= homedir();
@@ -262,7 +271,12 @@ export async function installOfficeManifest({ manifestText, officeBaseUrl = DEFA
     const target = join(dir, OFFICE_FILE);
     const files = existsSync(dir) ? await readdir(dir) : [];
     for (const file of files.filter((f) => f.toLowerCase().endsWith('.xml'))) {
-      const existing = await readFile(join(dir, file), 'utf8');
+      const existingPath = join(dir, file);
+      try {
+        const st = await lstat(existingPath);
+        if (st.isSymbolicLink() || !st.isFile()) return { ok: false, reason: `拒绝读取符号链接或非普通文件：${existingPath}`, written: [] };
+      } catch (error) { if (error?.code !== 'ENOENT') throw error; else continue; }
+      const existing = await readFile(existingPath, 'utf8');
       const id = ADDIN_ID_RE.exec(existing)?.[1]?.trim();
       if (file !== OFFICE_FILE && id?.toLowerCase() === OFFICE_ID) return { ok: false, reason: `独立加载项 Id 已被其他清单占用：${file}` };
       if (file === OFFICE_FILE && id?.toLowerCase() !== OFFICE_ID) return { ok: false, reason: `目标清单不属于本插件：${file}` };
@@ -346,18 +360,28 @@ async function validWpsXml(text) {
   });
 }
 async function readOptional(path) {
-  try { return await readFile(path, 'utf8'); }
-  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  try {
+    const st = await lstat(path);
+    if (st.isSymbolicLink() || !st.isFile()) throw new Error(`拒绝读取符号链接或非普通文件：${path}`);
+    return await readFile(path, 'utf8');
+  } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
 async function atomicWpsWrite(dir, path, text) {
+  await mkdir(dir, { recursive: true });
+  let mode = 0o600;
+  try {
+    const st = await lstat(path);
+    if (st.isSymbolicLink() || !st.isFile()) throw new Error(`拒绝替换符号链接或非普通文件：${path}`);
+    mode = st.mode & 0o7777;
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
   const temp = join(dir, `.connector-suite-${basename(path)}-${process.pid}-${Math.random().toString(36).slice(2)}.tmp`);
-  try { await writeFile(temp, text, { flag: 'wx' }); await rename(temp, path); }
+  try { await writeFile(temp, text, { flag: 'wx', mode }); await chmod(temp, mode); await rename(temp, path); }
   finally { await unlink(temp).catch(() => {}); }
 }
 
 // 写入前先完整解析和备份；无法判断所有权或格式损坏时保留原文并停止。
 export async function installWpsAddin({ wpsAddinUrl, home, testHooks, dryRun = false }) {
-  const p = resolvePaths(home);
+  const p = resolveWpsPaths(home);
   const dir = p.wpsJsaddons;
   const base = normalizeWpsUrl(wpsAddinUrl);
   if (!base) return { ok: false, reason: 'WPS 加载项地址为空' };
@@ -476,11 +500,11 @@ async function runSetupUnlocked(opts = {}) {
   }
   const steps = [];
   const manual = [];
-  const paths = resolvePaths(opts.home);
+  const paths = opts.scope === 'wps' ? resolveWpsPaths(opts.home) : resolvePaths(opts.home);
 
   // WPS-only 必须在任何证书或 Office 检查前返回。
   if (opts.scope === 'wps') {
-    const p = resolvePaths(opts.home);
+    const p = paths;
     if (dryRun) {
       const r = await installWpsAddin({ home: opts.home, wpsAddinUrl, dryRun: true });
       steps.push({ step: 'WPS 加载项', changed: false, ok: r.ok, note: r.ok ? `预检通过：${p.wpsJsaddons}` : r.reason });
@@ -565,7 +589,7 @@ export function runSetup(opts = {}) {
 
 /** 只检查当前状态，不做任何写入。给状态工具用。 */
 export async function inspectSetup(opts = {}) {
-  const p = resolvePaths(opts.home);
+  const p = opts.scope === 'wps' ? resolveWpsPaths(opts.home) : resolvePaths(opts.home);
   const wpsPublish = join(p.wpsJsaddons, 'publish.xml');
   const wpsAuth = join(p.wpsJsaddons, 'authaddin.json');
   let wpsRegistered = false;
@@ -587,16 +611,17 @@ export async function inspectSetup(opts = {}) {
         return entries.length === 1;
       }));
       if (wpsRegistered && existsSync(wpsAuth)) {
-        const data = JSON.parse(await readFile(wpsAuth, 'utf8'));
-        for (const section of ['et', 'wps']) {
-          const sec = data?.[section];
-          if (!sec || typeof sec !== 'object') continue;
-          const namelist = String(sec.namelist || '').split(';');
-          // 键名由 WPS 决定，只能在段内按「名称 + 地址」找到本插件的条目。
-          wpsLoaded[section] = Object.entries(sec).some(([key, item]) => key !== 'namelist'
-            && item && typeof item === 'object' && item.name === WPS_DEFS[section].name
-            && item.path === base && item.enable === true && namelist.includes(key));
-        }
+        try {
+          const data = JSON.parse(await readOptional(wpsAuth));
+          for (const section of ['et', 'wps']) {
+            const sec = data?.[section];
+            if (!sec || typeof sec !== 'object') continue;
+            const namelist = String(sec.namelist || '').split(';');
+            wpsLoaded[section] = Object.entries(sec).some(([key, item]) => key !== 'namelist'
+              && item && typeof item === 'object' && item.name === WPS_DEFS[section].name
+              && item.path === base && item.enable === true && namelist.includes(key));
+          }
+        } catch { /* cache damage must not invalidate publish.xml registration */ }
       }
     } catch { wpsRegistered = false; }
   }

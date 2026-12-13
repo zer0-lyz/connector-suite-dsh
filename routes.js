@@ -33,6 +33,17 @@ export const ROUTE_PREFIX = '/api/connector';
 
 // 原版 bridge 的面板地址。面板发请求时带的 origin 就是它。
 const ADDIN_ORIGIN = 'http://127.0.0.1:3891';
+const TRUSTED_HANDSHAKE_ORIGINS = new Set([
+  'http://127.0.0.1:3891', 'http://localhost:3891',
+  'http://127.0.0.1:40260', 'http://localhost:40260',
+  'https://localhost:40261',
+]);
+
+function isLoopbackHostHeader(value, port) {
+  const host = String(value || '').toLowerCase();
+  return new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]).has(host);
+}
+
 
 // 插件自己的版本号。加载项的"检查更新"面板要显示它，
 // 取 package.json 的 version，改版本号时不用再来这里改一遍。
@@ -91,8 +102,32 @@ function requestToken(request) {
 }
 
 /** 读请求体；空体返回空对象，坏 JSON 抛 400。 */
+const MAX_JSON_BODY_BYTES = 1024 * 1024;
+
 async function readJson(request) {
-  const text = await request.text();
+  const declaredLength = Number(request.headers.get('content-length'));
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_JSON_BODY_BYTES) {
+    throw { code: 'BODY_TOO_LARGE', status: 413, message: 'JSON 请求体超过大小限制' };
+  }
+  if (!request.body) return {};
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_JSON_BODY_BYTES) {
+        await reader.cancel();
+        throw { code: 'BODY_TOO_LARGE', status: 413, message: 'JSON 请求体超过大小限制' };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const text = new TextDecoder().decode(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))));
   if (!text.trim()) return {};
   try { return JSON.parse(text); } catch { throw { code: 'BAD_JSON', status: 400, message: '请求内容不是合法的 JSON' }; }
 }
@@ -220,8 +255,11 @@ export async function handleConnectorFetch(request, { admit, origin, dshContext 
   const path = normalizePath(rawPath);
   const method = (request.method || 'GET').toUpperCase();
 
-  // 浏览器跨站请求一律拒绝（放在最前面，不给任何接口开口子）
-  if (request.headers.get('sec-fetch-site') === 'cross-site') {
+  // 浏览器跨站请求一律拒绝（放在最前面，不给任何接口开口子）。
+  // 无 Origin 的原生客户端/旧测试兼容；一旦浏览器提供 Origin，握手只信任本机加载项。
+  const requestOrigin = request.headers.get('origin');
+  if (request.headers.get('sec-fetch-site') === 'cross-site'
+      || (path === '/api/handshake' && method === 'GET' && requestOrigin && !TRUSTED_HANDSHAKE_ORIGINS.has(requestOrigin))) {
     return json(403, { ok: false, error: { code: 'FORBIDDEN', message: '不接受跨站请求', details: {} } });
   }
   if (method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -288,7 +326,8 @@ export async function handleConnectorFetch(request, { admit, origin, dshContext 
     return json(200, { ok: true, pong: true, via: origin ? 'dsh' : 'fixed-port' });
   }
   if (path === '/api/echo' && method === 'POST') {
-    return json(200, { ok: true, echo: await readJson(request) });
+    try { return json(200, { ok: true, echo: await readJson(request) }); }
+    catch (error) { return sendError(error); }
   }
 
   try {
@@ -679,6 +718,11 @@ export async function runTool(toolName, input = {}, { identity } = {}) {
 function createRequestListener(host, port, paneHandler = null, dshContext = null) {
   return async (req, res) => {
     try {
+      if (!isLoopbackHostHeader(req.headers.host, port)) {
+        res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: { code: 'FORBIDDEN', message: '仅接受本机 Host', details: {} } }));
+        return;
+      }
       const url = new URL(req.url || '/', `http://${host}:${port}`);
       const headers = new Headers();
       for (const [key, value] of Object.entries(req.headers)) {

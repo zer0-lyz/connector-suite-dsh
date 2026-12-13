@@ -851,11 +851,35 @@ function writeFormulaRanges(sheet, formulaRanges = []) {
   return written;
 }
 
-async function previewWriteRange(range, input) {
+async function previewWriteRange(range, input, sheet) {
   range.load(["address", "values", "formulas", "text", "rowCount", "columnCount"]);
+  const formulaTargets = [];
+  if (sheet && Array.isArray(input.formulaRanges)) {
+    for (const item of input.formulaRanges) {
+      if (!item?.address || !Array.isArray(item.formulas)) continue;
+      const target = sheet.getRange(item.address);
+      target.load(["address", "rowCount", "columnCount"]);
+      const cells = collectFormulaCells(item.formulas).map((cell) => {
+        const targetCell = target.getCell(cell.rowIndex, cell.columnIndex);
+        targetCell.load(["values", "formulas", "text", "rowCount", "columnCount"]);
+        return { ...cell, targetCell };
+      });
+      formulaTargets.push({ target, cells });
+    }
+  }
   await range.context.sync();
   if (input.values) assertMatrixFits("values", input.values, range, input);
   if (input.formulas) assertMatrixFits("formulas", input.formulas, range, input);
+  for (const { target, cells } of formulaTargets) {
+    for (const cell of cells) {
+      if (cell.rowIndex >= target.rowCount || cell.columnIndex >= target.columnCount) {
+        const error = new Error(`formulaRanges cell exceeds target range ${target.address}.`);
+        error.code = "RANGE_SIZE_MISMATCH";
+        throw error;
+      }
+    }
+  }
+  const formulaRangeNonEmptyCellCount = formulaTargets.reduce((sum, item) => sum + item.cells.reduce((n, cell) => n + countNonEmptyCells(cell.targetCell), 0), 0);
   const preview = {
     address: range.address,
     rowCount: range.rowCount,
@@ -865,9 +889,10 @@ async function previewWriteRange(range, input) {
     formulasSize: matrixSize(input.formulas),
     formulaCellCount: collectFormulaCells(input.formulas).length,
     formulaRangeCount: Array.isArray(input.formulaRanges) ? input.formulaRanges.length : 0,
+    formulaRangeNonEmptyCellCount,
     previewOnly: Boolean(input.previewOnly),
   };
-  preview.willOverwrite = preview.nonEmptyCellCount > 0;
+  preview.willOverwrite = preview.nonEmptyCellCount > 0 || formulaRangeNonEmptyCellCount > 0;
   return preview;
 }
 
@@ -907,7 +932,7 @@ async function excelWriteRange(input) {
       ? context.workbook.worksheets.getItem(input.sheetName)
       : context.workbook.worksheets.getActiveWorksheet();
     const range = sheet.getRange(input.address);
-    const preview = await previewWriteRange(range, input);
+    const preview = await previewWriteRange(range, input, sheet);
     if (input.previewOnly) {
       return {
         host: "Excel",
@@ -917,7 +942,7 @@ async function excelWriteRange(input) {
       };
     }
     if (preview.willOverwrite && input.overwriteConfirmed !== true) {
-      throw new Error(`Target range contains ${preview.nonEmptyCellCount} non-empty cells. Set overwriteConfirmed=true to write.`);
+      throw new Error(`Target ranges contain non-empty cells (${preview.nonEmptyCellCount} in the main range, ${preview.formulaRangeNonEmptyCellCount} in formulaRanges). Set overwriteConfirmed=true to write.`);
     }
     if (input.values) range.values = input.values;
     if (input.numberFormats) range.numberFormat = input.numberFormats;
@@ -2202,268 +2227,71 @@ async function verifyExcelWriteRanges(context, verifyRanges = []) {
   });
 }
 
-async function excelWriteBlocksConfirmedFast(input = {}) {
-  return Excel.run(async (context) => {
-    const blocks = Array.isArray(input.blocks) ? input.blocks : [];
-    const allConfirmed = blocks.every((block) => block?.overwriteConfirmed === true || input.overwriteConfirmed === true);
-    const fastPath = allConfirmed ? "confirmed-batch" : "safe-batch";
-    const results = [];
-    const entries = [];
-    for (let index = 0; index < blocks.length; index += 1) {
-      const block = blocks[index] || {};
-      const result = {
-        index,
-        type: "block",
-        sheetName: block.sheetName || "active",
-        address: block.address || "",
-        ok: false,
-        written: false,
-        formatted: false,
-        dataValidationSet: false,
-        commented: false,
-      };
-      try {
-        const sheet = block.sheetName
-          ? context.workbook.worksheets.getItem(block.sheetName)
-          : context.workbook.worksheets.getActiveWorksheet();
-        const range = sheet.getRange(block.address);
-        sheet.load("name");
-        range.load(["address", "rowCount", "columnCount"]);
-        const confirmed = block.overwriteConfirmed === true || input.overwriteConfirmed === true;
-        if (!confirmed) range.load(["values", "formulas", "text"]);
-        entries.push({ block, result, sheet, range, confirmed });
-      } catch (error) {
-        result.error = { code: error.code || "BLOCK_FAILED", message: formatOfficeError(error), details: error.details || null };
-        results.push(result);
-        if (input.continueOnError !== true) return { host: "Excel", blockCount: blocks.length, processedBlockCount: results.length, blocksOk: false, fastPath, results };
-      }
-    }
-
-    try {
-      await context.sync();
-    } catch (error) {
-      const details = { code: error.code || "BATCH_PREPARE_FAILED", message: formatOfficeError(error), details: error.details || null };
-      for (const entry of entries) {
-        entry.result.error = details;
-        results.push(entry.result);
-      }
-      return { host: "Excel", blockCount: blocks.length, processedBlockCount: results.length, blocksOk: false, fastPath, results };
-    }
-
-    for (const entry of entries) {
-      const { block, result, sheet, range, confirmed } = entry;
-      try {
-        if (!confirmed) {
-          const nonEmptyCellCount = countNonEmptyCells(range);
-          if (nonEmptyCellCount > 0) {
-            const error = new Error(`Target range contains ${nonEmptyCellCount} non-empty cells. Set overwriteConfirmed=true to write.`);
-            error.code = "TARGET_RANGE_NOT_EMPTY";
-            error.details = { sheetName: block.sheetName || "", address: block.address, nonEmptyCellCount };
-            throw error;
-          }
-        }
-        if (block.values) {
-          assertMatrixFits("values", block.values, range, block);
-          range.values = block.values;
-          result.written = true;
-        }
-        if (block.numberFormats) range.numberFormat = block.numberFormats;
-        if (block.formulas) assertMatrixFits("formulas", block.formulas, range, block);
-        const formulaCellsWritten = writeFormulaCells(range, block.formulas);
-        const formulaRangesWritten = writeFormulaRanges(sheet, block.formulaRanges);
-        if (formulaCellsWritten || formulaRangesWritten) result.written = true;
-        if (block.format) {
-          applyExcelFormatToRange(range, sheet, block.format);
-          result.formatted = true;
-        }
-        if (block.autofitColumns === true) {
-          range.format.autofitColumns();
-          result.autofitColumns = true;
-        }
-        if (block.autofitRows === true) {
-          range.format.autofitRows();
-          result.autofitRows = true;
-        }
-        if (block.dataValidation) {
-          if (!range.dataValidation) throw new Error("Excel data validation API is unavailable in this Office host.");
-          if (block.dataValidation.clear) {
-            range.dataValidation.clear();
-          } else {
-            if (block.dataValidation.rule) range.dataValidation.rule = block.dataValidation.rule;
-            if (block.dataValidation.prompt) range.dataValidation.prompt = block.dataValidation.prompt;
-            if (block.dataValidation.errorAlert) range.dataValidation.errorAlert = block.dataValidation.errorAlert;
-            if (typeof block.dataValidation.ignoreBlanks === "boolean") range.dataValidation.ignoreBlanks = block.dataValidation.ignoreBlanks;
-          }
-          result.dataValidationSet = !block.dataValidation.clear;
-          result.dataValidationCleared = Boolean(block.dataValidation.clear);
-          rememberExcelDataValidation(sheet.name, range.address, block.dataValidation);
-        }
-        if (block.comment) {
-          if (!context.workbook.comments || typeof context.workbook.comments.add !== "function") throw new Error("Excel comments API is unavailable in this Office host.");
-          const commentText = typeof block.comment === "string" ? block.comment : block.comment.text || "";
-          context.workbook.comments.add(range.address, commentText);
-          result.commented = true;
-        }
-        result.ok = true;
-        result.sheetName = sheet.name;
-        result.address = range.address;
-        result.rowCount = range.rowCount;
-        result.columnCount = range.columnCount;
-        result.formulaCellsWritten = formulaCellsWritten;
-        result.formulaRangesWritten = formulaRangesWritten;
-      } catch (error) {
-        result.ok = false;
-        result.error = { code: error.code || "BLOCK_FAILED", message: formatOfficeError(error), details: error.details || null };
-        if (input.continueOnError !== true) {
-          results.push(result);
-          break;
-        }
-      }
-      results.push(result);
-    }
-
-    let verification = null;
-    if (results.some((result) => result.ok)) {
-      try {
-        await context.sync();
-      } catch (error) {
-        const details = { code: error.code || "BATCH_COMMIT_FAILED", message: formatOfficeError(error), details: error.details || null };
-        for (const result of results) {
-          if (result.ok) {
-            result.ok = false;
-            result.error = details;
-          }
-        }
-      }
-      if (Array.isArray(input.verifyRanges) && input.verifyRanges.length > 0 && results.some((result) => result.ok)) {
-        try {
-          verification = { ok: true, ranges: await verifyExcelWriteRanges(context, input.verifyRanges) };
-        } catch (error) {
-          verification = {
-            ok: false,
-            ranges: [],
-            error: { code: error.code || "VERIFICATION_FAILED", message: formatOfficeError(error), details: error.details || null },
-          };
-        }
-      }
-    }
-    const blocksOk = results.length === blocks.length
-      && results.every((item) => item.ok)
-      && verification?.ok !== false;
-    return {
-      host: "Excel",
-      blockCount: blocks.length,
-      processedBlockCount: results.length,
-      blocksOk,
-      fastPath,
-      results,
-      ...(verification ? { verification } : {}),
-    };
-  });
-}
-
 async function excelWriteBlocks(input = {}) {
   const blocks = Array.isArray(input.blocks) ? input.blocks : [];
-  if (blocks.length > 0 && blocks.every((block) => block?.address)) return excelWriteBlocksConfirmedFast(input);
-  return Excel.run(async (context) => {
-    if (blocks.length === 0) throw new Error("blocks is required and must contain at least one block.");
-    const results = [];
-    for (let index = 0; index < blocks.length; index += 1) {
-      const block = blocks[index] || {};
-      const result = {
-        index,
-        type: "block",
-        sheetName: block.sheetName || "active",
-        address: block.address || "",
-        ok: false,
-        written: false,
-        formatted: false,
-        dataValidationSet: false,
-        commented: false,
-      };
-      try {
+  if (blocks.length === 0) throw new Error("blocks is required and must contain at least one block.");
+  const results = [];
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index] || {};
+    const result = { index, type: "block", sheetName: block.sheetName || "active", address: block.address || "", ok: false, written: false, formatted: false, dataValidationSet: false, commented: false };
+    try {
+      await Excel.run(async (context) => {
         if (!block.address) throw new Error("block.address is required.");
-        const sheet = block.sheetName
-          ? context.workbook.worksheets.getItem(block.sheetName)
-          : context.workbook.worksheets.getActiveWorksheet();
-        sheet.load("name");
+        const sheet = block.sheetName ? context.workbook.worksheets.getItem(block.sheetName) : context.workbook.worksheets.getActiveWorksheet();
         const range = sheet.getRange(block.address);
-        const preview = await previewWriteRange(range, {
-          ...block,
-          sheetName: block.sheetName,
-          overwriteConfirmed: block.overwriteConfirmed ?? input.overwriteConfirmed,
-        });
-        if (preview.willOverwrite && block.overwriteConfirmed !== true && input.overwriteConfirmed !== true) {
-          const error = new Error(`Target range contains ${preview.nonEmptyCellCount} non-empty cells. Set overwriteConfirmed=true to write.`);
+        sheet.load("name");
+        const confirmed = block.overwriteConfirmed === true || input.overwriteConfirmed === true;
+        const preview = await previewWriteRange(range, block, confirmed ? null : sheet);
+        if (!confirmed && preview.willOverwrite) {
+          const error = new Error(`Target ranges contain non-empty cells (${preview.nonEmptyCellCount} in the main range, ${preview.formulaRangeNonEmptyCellCount} in formulaRanges). Set overwriteConfirmed=true to write.`);
           error.code = "TARGET_RANGE_NOT_EMPTY";
-          error.details = { sheetName: block.sheetName || "", address: block.address, nonEmptyCellCount: preview.nonEmptyCellCount };
+          error.details = { sheetName: block.sheetName || "", address: block.address, nonEmptyCellCount: preview.nonEmptyCellCount, formulaRangeNonEmptyCellCount: preview.formulaRangeNonEmptyCellCount };
           throw error;
         }
-        if (block.values) {
-          range.values = block.values;
-          result.written = true;
-        }
+        if (block.dataValidation && !range.dataValidation) throw new Error("Excel data validation API is unavailable in this Office host.");
+        if (block.comment && (!context.workbook.comments || typeof context.workbook.comments.add !== "function")) throw new Error("Excel comments API is unavailable in this Office host.");
+        if (block.values) range.values = block.values;
         if (block.numberFormats) range.numberFormat = block.numberFormats;
         const formulaCellsWritten = writeFormulaCells(range, block.formulas);
         const formulaRangesWritten = writeFormulaRanges(sheet, block.formulaRanges);
-        if (formulaCellsWritten || formulaRangesWritten) result.written = true;
-        if (block.format) {
-          applyExcelFormatToRange(range, sheet, block.format);
-          result.formatted = true;
-        }
+        if (block.format) applyExcelFormatToRange(range, sheet, block.format);
+        if (block.autofitColumns === true) range.format.autofitColumns();
+        if (block.autofitRows === true) range.format.autofitRows();
         if (block.dataValidation) {
-          if (!range.dataValidation) throw new Error("Excel data validation API is unavailable in this Office host.");
-          if (block.dataValidation.clear) {
-            range.dataValidation.clear();
-          } else {
+          if (block.dataValidation.clear) range.dataValidation.clear();
+          else {
             if (block.dataValidation.rule) range.dataValidation.rule = block.dataValidation.rule;
             if (block.dataValidation.prompt) range.dataValidation.prompt = block.dataValidation.prompt;
             if (block.dataValidation.errorAlert) range.dataValidation.errorAlert = block.dataValidation.errorAlert;
             if (typeof block.dataValidation.ignoreBlanks === "boolean") range.dataValidation.ignoreBlanks = block.dataValidation.ignoreBlanks;
           }
-          result.dataValidationSet = !block.dataValidation.clear;
-          result.dataValidationCleared = Boolean(block.dataValidation.clear);
         }
         if (block.comment) {
-          if (!context.workbook.comments || typeof context.workbook.comments.add !== "function") {
-            throw new Error("Excel comments API is unavailable in this Office host.");
-          }
-          range.load("address");
-          await context.sync();
           const commentText = typeof block.comment === "string" ? block.comment : block.comment.text || "";
           context.workbook.comments.add(range.address, commentText);
-          result.commented = true;
         }
-        range.load(["address", "rowCount", "columnCount"]);
         await context.sync();
         if (block.dataValidation) rememberExcelDataValidation(sheet.name, range.address, block.dataValidation);
-        result.ok = true;
-        result.sheetName = sheet.name;
-        result.address = range.address;
-        result.rowCount = range.rowCount;
-        result.columnCount = range.columnCount;
-        result.formulaCellsWritten = formulaCellsWritten;
-        result.formulaRangesWritten = formulaRangesWritten;
-        results.push(result);
-      } catch (error) {
-        result.ok = false;
-        result.error = {
-          code: error.code || "BLOCK_FAILED",
-          message: formatOfficeError(error),
-          details: error.details || null,
-        };
-        results.push(result);
-        if (input.continueOnError !== true) break;
-      }
+        Object.assign(result, { ok: true, sheetName: sheet.name, address: range.address, rowCount: range.rowCount, columnCount: range.columnCount, written: Boolean(block.values || formulaCellsWritten || formulaRangesWritten), formatted: Boolean(block.format), dataValidationSet: Boolean(block.dataValidation && !block.dataValidation.clear), commented: Boolean(block.comment), formulaCellsWritten, formulaRangesWritten });
+        if (block.dataValidation) result.dataValidationCleared = Boolean(block.dataValidation.clear);
+        if (block.autofitColumns === true) result.autofitColumns = true;
+        if (block.autofitRows === true) result.autofitRows = true;
+      });
+    } catch (error) {
+      result.error = { code: error.code || "BLOCK_FAILED", message: formatOfficeError(error), details: error.details || null };
     }
-    return {
-      host: "Excel",
-      blockCount: blocks.length,
-      processedBlockCount: results.length,
-      blocksOk: results.every((item) => item.ok),
-      results,
-    };
-  });
+    results.push(result);
+    if (!result.ok && input.continueOnError !== true) break;
+  }
+  let verification = null;
+  if (results.some((result) => result.ok) && Array.isArray(input.verifyRanges) && input.verifyRanges.length) {
+    try {
+      verification = { ok: true, ranges: await Excel.run((context) => verifyExcelWriteRanges(context, input.verifyRanges)) };
+    } catch (error) {
+      verification = { ok: false, ranges: [], error: { code: error.code || "VERIFICATION_FAILED", message: formatOfficeError(error), details: error.details || null } };
+    }
+  }
+  return { host: "Excel", blockCount: blocks.length, processedBlockCount: results.length, blocksOk: results.length === blocks.length && results.every((item) => item.ok) && verification?.ok !== false, results, ...(verification ? { verification } : {}) };
 }
 
 async function wordReadSelection() {
