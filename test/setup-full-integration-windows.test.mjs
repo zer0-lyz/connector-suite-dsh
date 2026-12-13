@@ -1,6 +1,6 @@
 // Run on Windows: node --test test/setup-full-integration-windows.test.mjs
-// 真实证书流程：PowerShell 在 Cert:\CurrentUser\My 里生成根/叶子证书，并把根写进 Cert:\CurrentUser\Root。
-// 文件、注册表全部落在隔离的临时 home 里；证书存储是真实的，所以收尾必须按指纹只删本次新建的那几张。
+// 安全禁用：真实证书存储是共享的，runSetup 未暴露创建条目的逐存储精确清单。
+// 在可安全证明创建归属并报告清理失败之前，不得运行真实证书流程。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, rm, readdir } from 'node:fs/promises';
@@ -9,19 +9,11 @@ import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { runSetup, inspectSetup, resolvePaths, wpsItemKey, pruneOfficeRegistrySandbox } from '../setup.js';
 
-const IS_WINDOWS = process.platform === 'win32';
 
 function runPowerShell(scriptPath, args = []) {
   return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, ...args], {
     encoding: 'utf8', windowsHide: true, timeout: 180000, maxBuffer: 8 * 1024 * 1024,
   });
-}
-
-/** 列出当前用户证书存储里的全部指纹，用来在收尾时只删本次新建的证书。 */
-function listThumbprints(scriptPath) {
-  const out = runPowerShell(scriptPath, ['-Mode', 'list']);
-  const line = out.trim().split(/\r?\n/).map((s) => s.trim()).filter(Boolean).pop() || '[]';
-  return JSON.parse(line);
 }
 
 /**
@@ -34,18 +26,14 @@ async function writePs1(path, text) {
   await writeFile(path, `\uFEFF${text}`, 'utf8');
 }
 
-test('Windows 全流程：真实证书 + 隔离 home + 沙箱注册表，旧版字节不变且幂等', { skip: !IS_WINDOWS }, async (t) => {
+test('Windows 全流程：真实证书 + 隔离 home + 沙箱注册表，旧版字节不变且幂等', { skip: '安全阻碍：runSetup 未返回精确创建的证书及存储清单，无法安全清理共享证书存储' }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'connector-suite-dsh-win-full-'));
   const home = join(root, 'home');
   const scripts = join(root, 'scripts');
   await mkdir(home, { recursive: true });
   await mkdir(scripts, { recursive: true });
 
-  const listScript = join(scripts, 'list.ps1');
-  // 读证书存储一律走 .NET X509Store，不走 Get-ChildItem Cert:\。
-  // 实测：Certificate provider 的 `… | Select-Object -First 1` 早终止管道会假阴性（证书明明在 Root 里，
-  // 管道却取到 $null），同一进程里 .NET 读取稳定正确（root=38 my=13 连续多轮一致）。
-  // 所以 list/prune 完全不碰 provider；只有 verify 要用 Get-PfxData（PKI 模块），按清单全路径兜底导入。
+  // verify 使用 .NET X509Store 和 Get-PfxData；共享存储的读取不证明创建归属。
   const modulePathFix = `# PSModulePath 缺系统模块目录时 PKI 模块不可见，Get-PfxData 会直接找不到命令。
 $dirs = @()
 if ($env:SystemRoot) { $dirs += (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\Modules') }
@@ -80,29 +68,6 @@ foreach ($name in $moduleNames) {
   try { return @($store.Certificates) } finally { $store.Close() }
 }
 `;
-  await writePs1(listScript, `param([string]$Mode = 'list')
-$ErrorActionPreference = 'Stop'
-${netStore}$all = @()
-foreach ($store in @('My','Root')) {
-  $all += @(Get-StoreCertificates $store | ForEach-Object { [string]$_.Thumbprint })
-}
-[Console]::Out.Write(($all | Sort-Object -Unique | ConvertTo-Json -Compress))
-`);
-  const pruneScript = join(scripts, 'prune.ps1');
-  await writePs1(pruneScript, `param([string]$Thumbprints)
-$ErrorActionPreference = 'Stop'
-foreach ($tp in ($Thumbprints -split ';' | Where-Object { $_ })) {
-  $store = New-Object System.Security.Cryptography.X509Certificates.X509Store -ArgumentList @('My', 'CurrentUser')
-  $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-  try {
-    foreach ($certificate in @($store.Certificates | Where-Object { $_.Thumbprint -eq $tp })) { $store.Remove($certificate) }
-  } finally { $store.Close() }
-  # 从 CurrentUser\Root 删证书在无人值守下会弹"安全警告"并报 "UI is not allowed"，直接删注册表键才有效（真机实测）。
-  $key = "HKCU:\\Software\\Microsoft\\SystemCertificates\\Root\\Certificates\\$tp"
-  if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue }
-}
-[Console]::Out.Write('done')
-`);
   const verifyScript = join(scripts, 'verify.ps1');
   // 参数名必须与 $cfg 区分开：PowerShell 变量不区分大小写，参数叫 $Settings 会被 $settings = … 覆盖成路径字符串。
   await writePs1(verifyScript, `param([string]$PfxPath, [string]$SettingsPath)
@@ -129,13 +94,7 @@ $result = [ordered]@{
 [Console]::Out.Write(($result | ConvertTo-Json -Compress -Depth 6))
 `);
 
-  const beforeThumbprints = new Set(listThumbprints(listScript));
   t.after(async () => {
-    // 只删本次新建的证书：按指纹差集，绝不按 Subject 删（会误删旧版 Office Connector 的证书）。
-    try {
-      const created = listThumbprints(listScript).filter((tp) => !beforeThumbprints.has(tp));
-      if (created.length) runPowerShell(pruneScript, ['-Thumbprints', created.join(';')]);
-    } catch { /* 收尾失败不能盖掉断言失败 */ }
     await pruneOfficeRegistrySandbox(home);
     await rm(root, { recursive: true, force: true });
   });

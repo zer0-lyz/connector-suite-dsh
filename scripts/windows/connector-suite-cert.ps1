@@ -168,64 +168,6 @@ function Test-IssuedBy([object]$Leaf, [object]$Root) {
   } catch { return $false }
 }
 
-$script:TrustInterop = $null
-
-function Get-TrustInterop {
-  if ($null -ne $script:TrustInterop) { return $script:TrustInterop }
-  $code = @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class ConnectorSuiteTrust {
-  public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
-  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc lpEnumFunc, IntPtr lParam);
-  [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hParent, EnumProc lpEnumFunc, IntPtr lParam);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder sb, int max);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hWnd, StringBuilder sb, int max);
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-  // 找到属于指定进程、类名为 #32770 的顶层对话框（"安全警告"）。
-  public static IntPtr FindDialog(uint pid) {
-    IntPtr found = IntPtr.Zero;
-    EnumWindows(delegate(IntPtr h, IntPtr l) {
-      uint p; GetWindowThreadProcessId(h, out p);
-      if (p != pid) return true;
-      var cn = new StringBuilder(256); GetClassNameW(h, cn, 256);
-      if (cn.ToString() != "#32770") return true;
-      found = h; return false;
-    }, IntPtr.Zero);
-    return found;
-  }
-
-  // 在对话框里找"是(&Y) / Yes"按钮；按钮文案随系统语言变化，所以按肯定/否定词判断。
-  public static IntPtr FindYesButton(IntPtr dialog) {
-    IntPtr found = IntPtr.Zero;
-    EnumChildWindows(dialog, delegate(IntPtr h, IntPtr l) {
-      var cn = new StringBuilder(256); GetClassNameW(h, cn, 256);
-      if (cn.ToString() != "Button") return true;
-      var t = new StringBuilder(512); GetWindowTextW(h, t, 512);
-      string text = t.ToString();
-      if (text.IndexOf("&N", StringComparison.OrdinalIgnoreCase) >= 0) return true;
-      if (text.IndexOf("\u5426", StringComparison.Ordinal) >= 0) return true; // 否
-      if (text.IndexOf("No", StringComparison.OrdinalIgnoreCase) >= 0 && text.IndexOf("&Y", StringComparison.OrdinalIgnoreCase) < 0) return true;
-      if (text.IndexOf("&Y", StringComparison.OrdinalIgnoreCase) >= 0
-        || text.StartsWith("\u662f", StringComparison.Ordinal) // 是
-        || text.StartsWith("Yes", StringComparison.OrdinalIgnoreCase)) {
-        found = h; return false;
-      }
-      return true;
-    }, IntPtr.Zero);
-    return found;
-  }
-}
-'@
-  Add-Type -TypeDefinition $code -Language CSharp
-  $script:TrustInterop = [ConnectorSuiteTrust]
-  return $script:TrustInterop
-}
-
 function Remove-FromCurrentUserRoot([string]$Thumbprint) {
   # Remove-Item Cert:\CurrentUser\Root\<tp> 在无人值守下会报
   # "The operation is on user root store and UI is not allowed."，
@@ -246,54 +188,9 @@ function Remove-FromCurrentUserStore([string]$StoreName, [string]$Thumbprint) {
 }
 
 function Add-ToCurrentUserRoot([object]$Certificate) {
-  $temp = Join-Path $env:TEMP ("connector-suite-dsh-root-{0}.cer" -f [guid]::NewGuid().ToString("N"))
-  $child = $null
-  try {
-    Export-Certificate -Cert $Certificate -FilePath $temp -Force | Out-Null
-    # 往 CurrentUser\Root 写证书一定会弹"安全警告"，在同一进程里做会把整条配置流程挂死
-    # （实测 X509Store.Add 与 Import-Certificate 都会卡在对话框上）。
-    # 所以把写入放进隐藏的子进程，父进程轮询对话框并替用户点"是"；
-    # 点了之后证书进 Root，实测可行。点不到就超时杀子进程并如实报错，不留半成品。
-    $childScript = @'
-$ErrorActionPreference = 'Stop'
-$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('__CER__')
-$store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','CurrentUser')
-$store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-try { $store.Add($cert) } finally { $store.Close() }
-'@
-    $childScript = $childScript.Replace('__CER__', $temp.Replace("'", "''"))
-    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($childScript))
-    $child = Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -PassThru `
-      -ArgumentList @("-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", $encoded)
-
-    $interop = Get-TrustInterop
-    $deadline = (Get-Date).AddSeconds(40)
-    while (-not $child.HasExited) {
-      if ((Get-Date) -ge $deadline) { break }
-      $dialog = [ConnectorSuiteTrust]::FindDialog([uint32]$child.Id)
-      if ($dialog -ne [IntPtr]::Zero) {
-        $button = [ConnectorSuiteTrust]::FindYesButton($dialog)
-        if ($button -ne [IntPtr]::Zero) {
-          [void][ConnectorSuiteTrust]::SetForegroundWindow($dialog)
-          Start-Sleep -Milliseconds 150
-          [void][ConnectorSuiteTrust]::PostMessageW($button, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
-          Start-Sleep -Milliseconds 400
-        }
-      }
-      Start-Sleep -Milliseconds 250
-    }
-
-    if (-not $child.HasExited) {
-      try { $child.Kill() } catch { }
-      throw "写入 CurrentUser\Root 超时：系统信任对话框未能自动确认，需要用户手动信任"
-    }
-    if ($child.ExitCode -ne 0) {
-      throw "写入 CurrentUser\Root 失败：子进程退出码 $($child.ExitCode)"
-    }
-  } finally {
-    if ($child -and -not $child.HasExited) { try { $child.Kill() } catch { } }
-    if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
-  }
+  # 不代替用户操作 Windows 根证书信任提示，也不在后台尝试写入根存储。
+  # Ensure 会继续导出根证书供用户自行核验并决定是否手动信任。
+  throw "需要用户手动核验证书指纹并通过 Windows 证书管理器决定是否信任该根证书；脚本不会代为确认"
 }
 
 function Invoke-Inspect {

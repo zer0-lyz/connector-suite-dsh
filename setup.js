@@ -194,7 +194,7 @@ async function readOfficeRegistryValue(registryKey) {
     `$path = ${psQuote(registryKey)}`,
     `$name = ${psQuote(OFFICE_ID)}`,
     '$exists = $false; $value = $null',
-    'try { $item = Get-ItemProperty -Path $path -Name $name -ErrorAction Stop; $exists = $true; $value = [string]$item.$name } catch { $exists = $false }',
+    'if (Test-Path -LiteralPath $path) { $key = Get-Item -LiteralPath $path -ErrorAction Stop; if ($key.GetValueNames() -contains $name) { $exists = $true; if ($key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::String) { throw "注册表值类型不是 REG_SZ，拒绝操作" }; $value = [string]$key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } }',
     '$json = [ordered]@{ exists = $exists; value = $value } | ConvertTo-Json -Compress',
     '[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))',
   ]);
@@ -202,20 +202,37 @@ async function readOfficeRegistryValue(registryKey) {
   return { exists: r.exists === true, value: r.exists === true ? String(r.value ?? '') : null };
 }
 
-/** 写注册表并回读校验。 */
-async function writeOfficeRegistryValue(registryKey, manifestPath) {
-  const r = await runWindowsRegistryScript([
+/** 仅当清单仍是本次内容时尝试回滚；检查与修改不原子，仍有竞态。 */
+export async function rollbackOfficeManifestIfUnchanged(item, installedText) {
+  const current = await lstat(item.target);
+  if (current.isSymbolicLink() || !current.isFile() || await readFile(item.target, 'utf8') !== installedText) {
+    throw new Error('Office 清单已被其他操作修改，跳过回滚');
+  }
+  if (item.before !== null) await atomicWpsWrite(item.dir, item.target, item.before);
+  else await unlink(item.target);
+}
+
+/** 写前复查原值；复查与写入不是原子操作，不能消除两者之间的竞态。 */
+export async function writeOfficeRegistryValue(registryKey, manifestPath, previous, run = runWindowsRegistryScript) {
+  const r = await run([
     `$path = ${psQuote(registryKey)}`,
     `$name = ${psQuote(OFFICE_ID)}`,
     `$value = ${psQuote(manifestPath)}`,
-    'if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }',
-    'New-ItemProperty -Path $path -Name $name -Value $value -PropertyType String -Force | Out-Null',
-    '$item = Get-ItemProperty -Path $path -Name $name -ErrorAction Stop',
-    '$after = [string]$item.$name',
-    '$json = [ordered]@{ ok = ($after -eq $value); value = $after } | ConvertTo-Json -Compress',
+    `$expectedExists = ${previous === null ? '$false' : '$true'}`,
+    `$expected = ${psQuote(previous ?? '')}`,
+    '$exists = $false; $current = $null',
+    'if (Test-Path -LiteralPath $path) { $key = Get-Item -LiteralPath $path -ErrorAction Stop; if ($key.GetValueNames() -contains $name) { $exists = $true; if ($key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::String) { throw "注册表值类型不是 REG_SZ，拒绝操作" }; $current = [string]$key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } }',
+    'if (($exists -ne $expectedExists) -or ($exists -and -not [string]::Equals($current, $expected, [StringComparison]::Ordinal))) { $result = [ordered]@{ ok = $false; conflict = $true; reason = "注册表在写入前已变化，拒绝覆盖" } } else {',
+    '  if (-not (Test-Path -LiteralPath $path)) { New-Item -Path $path -Force | Out-Null }',
+    '  New-ItemProperty -Path $path -Name $name -Value $value -PropertyType String -Force | Out-Null',
+    '  $after = [string](Get-ItemProperty -Path $path -Name $name -ErrorAction Stop).$name',
+    '  $result = [ordered]@{ ok = [string]::Equals($after, $value, [StringComparison]::Ordinal); value = $after }',
+    '}',
+    '$json = $result | ConvertTo-Json -Compress',
     '[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))',
   ]);
   if (r.invocationFailed) return { ok: false, reason: r.reason };
+  if (r.conflict) return { ok: false, conflict: true, reason: r.reason };
   if (r.ok !== true) return { ok: false, reason: `注册表回读与写入值不一致：${r.value}` };
   return { ok: true };
 }
@@ -227,27 +244,26 @@ const PS_OK_LINE = "[Console]::Out.Write([Convert]::ToBase64String([Text.Encodin
  * 回滚注册表：原本没有就删掉值，原本有就写回旧值。
  * 写完必须回读校验——这一步以前是"发出去就不管"，脚本解析失败时回滚会静默失效。
  */
-async function restoreOfficeRegistryValue(registryKey, previous) {
-  if (!IS_WINDOWS) return { ok: true };
-  const lines = [`$path = ${psQuote(registryKey)}`, `$name = ${psQuote(OFFICE_ID)}`];
-  if (previous === null) {
-    lines.push('Remove-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue');
-  } else {
-    lines.push(`New-ItemProperty -Path $path -Name $name -Value ${psQuote(previous)} -PropertyType String -Force | Out-Null`);
-  }
-  lines.push(PS_OK_LINE);
-  const r = await runWindowsRegistryScript(lines);
+export async function restoreOfficeRegistryValue(registryKey, previous, installed, run = runWindowsRegistryScript) {
+  // 只在当前值仍是本次写入值时恢复；检查和修改之间仍存在非原子竞态。
+  const r = await run([
+    `$path = ${psQuote(registryKey)}`, `$name = ${psQuote(OFFICE_ID)}`,
+    `$installed = ${psQuote(installed)}`, `$previous = ${psQuote(previous ?? '')}`,
+    `$previousExists = ${previous === null ? '$false' : '$true'}`,
+    '$exists = $false; $current = $null',
+    'if (Test-Path -LiteralPath $path) { $key = Get-Item -LiteralPath $path -ErrorAction Stop; if ($key.GetValueNames() -contains $name) { $exists = $true; if ($key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::String) { throw "注册表值类型不是 REG_SZ，拒绝回滚" }; $current = [string]$key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } }',
+    'if (($exists -eq $previousExists) -and (-not $exists -or [string]::Equals($current, $previous, [StringComparison]::Ordinal))) { $result = [ordered]@{ ok = $true; unchanged = $true } }',
+    'elseif (-not $exists -or -not [string]::Equals($current, $installed, [StringComparison]::Ordinal)) { $result = [ordered]@{ ok = $false; conflict = $true; reason = "注册表已被其他操作修改，跳过回滚" } }',
+    'else {',
+    previous === null ? '  Remove-ItemProperty -LiteralPath $path -Name $name -ErrorAction Stop' : '  New-ItemProperty -Path $path -Name $name -Value $previous -PropertyType String -Force | Out-Null',
+    '  $key = Get-Item -LiteralPath $path -ErrorAction Stop; $exists = $key.GetValueNames() -contains $name; $current = if ($exists) { [string]$key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } else { $null }',
+    '  $result = [ordered]@{ ok = (($exists -eq $previousExists) -and (-not $exists -or [string]::Equals($current, $previous, [StringComparison]::Ordinal))); reason = "注册表回滚后状态不符" }',
+    '}',
+    '$json = $result | ConvertTo-Json -Compress',
+    '[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))',
+  ]);
   if (r.invocationFailed) return { ok: false, reason: r.reason };
-  const after = await readOfficeRegistryValue(registryKey);
-  if (after?.error) return { ok: false, reason: after.error };
-  const expectedExists = previous !== null;
-  if (after.exists !== expectedExists) {
-    return { ok: false, reason: `注册表回滚后状态不符：期望${expectedExists ? '保留' : '删除'}，实际${after.exists ? '存在' : '不存在'}` };
-  }
-  if (expectedExists && !samePath(resolve(String(after.value)), resolve(previous))) {
-    return { ok: false, reason: `注册表回滚后值不符：${after.value}` };
-  }
-  return { ok: true };
+  return r.ok === true ? { ok: true } : { ok: false, reason: r.reason || '注册表回滚失败', conflict: r.conflict === true };
 }
 
 /**
@@ -500,7 +516,7 @@ async function trustCertDarwin(home) {
 async function ensureCertMaterialWindows(home) {
   const paths = resolvePaths(home);
   const before = await inspectCertWindows(home);
-  if (before.state === 'ready' || before.state === 'untrusted') return { generated: false, state: before.state, reason: before.reason };
+  if (before.state === 'ready' || before.state === 'untrusted') return { generated: false, state: before.state, reason: before.reason, rootThumbprint: before.rootThumbprint ?? null };
   const preCheck = await verifyOwnedCertDir(paths.certDir);
   if (!preCheck.ok) return { generated: false, state: 'error', reason: preCheck.reason };
   // 备份根不能落在旧版目录里，也不能落在证书目录里（否则备份会把证书自己备份进去）。
@@ -644,8 +660,7 @@ export async function installOfficeManifest({ manifestText, officeBaseUrl = DEFA
     const rollbackErrors = [];
     for (const prev of applied.reverse()) {
       try {
-        if (prev.before !== null) await atomicWpsWrite(prev.dir, prev.target, prev.before);
-        else await unlink(prev.target);
+        await rollbackOfficeManifestIfUnchanged(prev, text);
         rolledBack.push(prev.target);
       } catch (err) {
         rollbackErrors.push({ target: prev.target, reason: err.message });
@@ -687,10 +702,11 @@ export async function installOfficeManifest({ manifestText, officeBaseUrl = DEFA
     // 测试钩子可以替换写入本身，用来验证"注册表写失败 → 清单回滚 + 注册表还原"这条路径。
     const reg = testHooks?.writeRegistry
       ? await testHooks.writeRegistry({ registryKey, manifestPath, previous })
-      : await writeOfficeRegistryValue(registryKey, manifestPath);
+      : await writeOfficeRegistryValue(registryKey, manifestPath, previous);
     if (!reg?.ok) {
       const rb = await rollbackOfficeManifests();
-      const restored = await restoreOfficeRegistryValue(registryKey, previous);
+      // 写前冲突意味着本次没有写注册表，不能对他人的值执行回滚。
+      const restored = reg?.conflict ? { ok: false, reason: '写前检测到冲突，未尝试回滚' } : await restoreOfficeRegistryValue(registryKey, previous, manifestPath);
       return {
         ok: false,
         reason: `注册表写入失败：${reg?.reason || '未知错误'}${restored.ok ? '（注册表已还原）' : `（注册表还原失败：${restored.reason}）`}`,
@@ -705,7 +721,7 @@ export async function installOfficeManifest({ manifestText, officeBaseUrl = DEFA
       : await readOfficeRegistryValue(registryKey);
     if (after?.error || after?.exists !== true || !samePath(resolve(String(after.value)), manifestPath)) {
       const rb = await rollbackOfficeManifests();
-      const restored = await restoreOfficeRegistryValue(registryKey, previous);
+      const restored = await restoreOfficeRegistryValue(registryKey, previous, manifestPath);
       return {
         ok: false,
         reason: `注册表回读校验失败：${after?.error || after?.value || '值缺失'}${restored.ok ? '（注册表已还原）' : `（注册表还原失败：${restored.reason}）`}`,
@@ -852,8 +868,10 @@ export async function installWpsAddin({ wpsAddinUrl, home, testHooks, dryRun = f
       delete sec[key];
     }
     if (keptKey !== null) {
-      const current = String(sec.namelist || '').split(';').filter(Boolean);
-      if (!current.includes(keptKey)) sec.namelist = [...current, keptKey].join(';');
+      const current = String(sec.namelist || '').split(';').filter(Boolean).filter((k) => !removed.has(k));
+      if (removed.size || !current.includes(keptKey)) {
+        sec.namelist = (current.includes(keptKey) ? current : [...current, keptKey]).join(';');
+      }
       continue;
     }
     const key = wpsItemKey(def.name, base);
@@ -916,6 +934,16 @@ export async function installWpsAddin({ wpsAddinUrl, home, testHooks, dryRun = f
  * @param opts.manifestText   Office 加载项清单内容
  * @param opts.dryRun         只检查不写入
  */
+export function untrustedCertificateGuidance(certPath, material, platform = process.platform) {
+  const thumbprint = material.rootThumbprint;
+  return [
+    `请先核验独立根证书 SHA-1 指纹：${thumbprint || '未能获取，请勿盲目信任并先核验'}；证书文件：${certPath}`,
+    ...(platform === 'darwin' ? ['可在 macOS 钥匙串访问的证书信息中查看 SHA-256 指纹，并与通过独立可信渠道取得的预期指纹比对；自行查看指纹本身不能证明证书可信。'] : []),
+    '手动信任核验后的根证书后，请重新运行完整配置。',
+    ...(material.generated ? ['证书已生成，请重启 DSH 或插件以重新加载 HTTPS 监听。'] : []),
+  ];
+}
+
 async function runSetupUnlocked(opts = {}) {
   // 平台分派：macOS 走 openssl + 钥匙串 + wef 目录；Windows 走 PowerShell 证书 + 注册表；
   // 其它平台没有可用的信任与注册路径，明确拒绝，不做任何写入。
@@ -977,7 +1005,7 @@ async function runSetupUnlocked(opts = {}) {
         steps.push({ step: '证书', changed: true, state: 'ready', note: IS_WINDOWS ? '已在 CurrentUser\\Root 中信任' : '已在登录钥匙串中信任' });
       } else {
         steps.push({ step: '证书', changed: material.generated, ok: false, state: 'untrusted', note: trust.reason });
-        manual.push(`请检查并手动信任独立根证书：${join(paths.certDir, rootCertFileName())}`);
+        manual.push(...untrustedCertificateGuidance(join(paths.certDir, rootCertFileName()), material));
         if (IS_WINDOWS && trust.needsManual) {
           manual.push('双击根证书文件 →「安装证书」→「当前用户」→「将所有证书放入下列存储」→「受信任的根证书颁发机构」');
         }
