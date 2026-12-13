@@ -42,8 +42,8 @@ test('单层前缀与无前缀的同一文档得到同一个状态键', () => {
 
 test('已保存文档（绝对路径 / 网址）行为不变', () => {
   assert.deepEqual(
-    trustedDocumentIdentity({ host: 'wpp', sessionId: 'S', documentKey: '/Users/lin/a.docx', documentIdentity: { fullPath: '/Users/lin/a.docx' } }),
-    { host: 'wpp', documentKey: '/Users/lin/a.docx', sessionId: 'S' },
+    trustedDocumentIdentity({ host: 'wpp', sessionId: 'S', documentKey: '/Users/example-user/a.docx', documentIdentity: { fullPath: '/Users/example-user/a.docx' } }),
+    { host: 'wpp', documentKey: '/Users/example-user/a.docx', sessionId: 'S' },
   );
   assert.deepEqual(
     trustedDocumentIdentity({ host: 'word', sessionId: 'S', documentKey: 'https://x/y.docx', documentIdentity: { url: 'https://x/y.docx' } }),
@@ -73,12 +73,12 @@ test('不可靠身份仍然被拒绝', () => {
 test('带宿主前缀的已保存路径不会被误剥', () => {
   // 前缀只应剥掉形如 et::/wpp:: 的宿主段，路径本身保持原样。
   assert.equal(
-    trustedDocumentIdentity({ host: 'et', sessionId: 'S', documentKey: 'et::/Users/lin/a.xlsx' })?.documentKey,
-    '/Users/lin/a.xlsx',
+    trustedDocumentIdentity({ host: 'et', sessionId: 'S', documentKey: 'et::/Users/example-user/a.xlsx' })?.documentKey,
+    '/Users/example-user/a.xlsx',
   );
   // 路径中含 "::" 的普通文件名不应被截断（只剥开头的宿主段）。
   assert.equal(
-    trustedDocumentIdentity({ host: 'et', sessionId: 'S', documentKey: '/Users/lin/a::b.xlsx' })?.documentKey,
-    '/Users/lin/a::b.xlsx',
+    trustedDocumentIdentity({ host: 'et', sessionId: 'S', documentKey: '/Users/example-user/a::b.xlsx' })?.documentKey,
+    '/Users/example-user/a::b.xlsx',
   );
 });
