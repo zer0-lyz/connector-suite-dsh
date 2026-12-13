@@ -3128,7 +3128,7 @@ function wpsConnectorWppInsertTextAtParagraph(input = {}, position = "after") {
   const native = position === "before" ? Number(wpsConnectorSafeGet(range, "Start")) : Number(wpsConnectorSafeGet(range, "End"));
   const insertRange = wpsConnectorApp().ActiveDocument.Range(native, native);
   const text = String(input.text);
-  try { insertRange.InsertBefore(position === "before" ? text + "\\r" : "\\r" + text); } catch (error) { wpsConnectorFail("PARAGRAPH_INSERT_FAILED", "WPS Writer failed to insert text around paragraph.", { index: paragraphIndex, position, hostMessage: error.message }); }
+  try { insertRange.InsertBefore(position === "before" ? text + "\r" : "\r" + text); } catch (error) { wpsConnectorFail("PARAGRAPH_INSERT_FAILED", "WPS Writer failed to insert text around paragraph.", { index: paragraphIndex, position, hostMessage: error.message }); }
   return { host: "wpp", applied: true, exactMatch: true, affectedParagraphIndex: paragraphIndex, position, affectedRange: wpsConnectorWppRangeDetails(insertRange), resolvedTextPreview: text.slice(0, 500), hostAcceptedFields: ["text"], hostRejectedFields: [] };
 }
 function wpsConnectorWppInsertTableAtParagraph(input = {}, position = "after") {
