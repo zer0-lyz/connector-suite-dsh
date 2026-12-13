@@ -10,7 +10,11 @@
 //
 // 安全性质：任何 <!DOCTYPE / <!ENTITY 声明一律判为无效（与 macOS 上的 xmllint --nonet 一致）。
 
-const NAME_RE = /^[A-Za-z_:][A-Za-z0-9_.:-]*$/;
+// XML 1.0 Fifth Edition NameStartChar / NameChar (code point ranges).
+const NAME_START = ':A-Z_a-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD\\u{10000}-\\u{EFFFF}';
+const NAME_RE = new RegExp(`^[${NAME_START}][${NAME_START}\\-.0-9\\u00B7\\u0300-\\u036F\\u203F-\\u2040]*$`, 'u');
+const XML_CHARS_RE = /^[\u0009\u000A\u000D\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]*$/u;
+const XML_DECL_RE = /^<\?xml[\t\n\r ]+version[\t\n\r ]*=[\t\n\r ]*(['"])1\.0\1(?:[\t\n\r ]+encoding[\t\n\r ]*=[\t\n\r ]*(['"])[A-Za-z][A-Za-z0-9._-]*\2)?(?:[\t\n\r ]+standalone[\t\n\r ]*=[\t\n\r ]*(['"])(?:yes|no)\3)?[\t\n\r ]*\?>/;
 const PREDEFINED_ENTITIES = new Set(['amp', 'lt', 'gt', 'quot', 'apos']);
 const WHITESPACE = new Set([' ', '\t', '\n', '\r']);
 
@@ -28,8 +32,7 @@ function entitiesAreValid(text) {
       const dec = /^#([0-9]+)$/.exec(name);
       if (!hex && !dec) return false;
       const code = hex ? Number.parseInt(hex[1], 16) : Number.parseInt(dec[1], 10);
-      if (!Number.isInteger(code) || code <= 0 || code > 0x10FFFF) return false;
-      if (code >= 0xD800 && code <= 0xDFFF) return false;
+      if (!Number.isInteger(code) || code > 0x10FFFF || !XML_CHARS_RE.test(String.fromCodePoint(code))) return false;
     } else if (!PREDEFINED_ENTITIES.has(name)) {
       return false;
     }
@@ -39,7 +42,7 @@ function entitiesAreValid(text) {
 
 /** 元素内容：不允许出现 "]]>"，实体引用必须合法。根元素之外只允许空白。 */
 function contentIsValid(text, insideRoot) {
-  if (!insideRoot) return /^\s*$/.test(text);
+  if (!insideRoot) return /^[ \t\n\r]*$/.test(text);
   if (text.includes(']]>')) return false;
   return entitiesAreValid(text);
 }
@@ -56,6 +59,7 @@ function parseStartTag(source, start) {
   if (!NAME_RE.test(name)) return null;
   const attributes = new Set();
   for (;;) {
+    const whitespaceStart = i;
     while (i < source.length && WHITESPACE.has(source[i])) i += 1;
     if (i >= source.length) return null;
     const char = source[i];
@@ -64,6 +68,8 @@ function parseStartTag(source, start) {
       if (source[i + 1] !== '>') return null;
       return { name, selfClosing: true, end: i + 2 };
     }
+    // 每个属性前都必须有 XML 空白（包括前一个属性之后）。
+    if (i === whitespaceStart) return null;
     // 属性名
     const attrStart = i;
     while (i < source.length && !WHITESPACE.has(source[i]) && source[i] !== '=' && source[i] !== '>' && source[i] !== '/') i += 1;
@@ -103,13 +109,16 @@ function parseEndTag(source, start) {
 /** 判断一段文本是否是良构的 XML（不含 DTD / 实体声明）。 */
 export function isWellFormedXml(text) {
   const source = String(text ?? '');
-  if (!source) return false;
-  // DTD 与实体声明一律拒绝：读取外部资源、实体展开都不该出现在这个配置文件里。
-  if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(source)) return false;
+  if (!source || !XML_CHARS_RE.test(source)) return false;
 
   const stack = [];
   let rootCount = 0;
-  let i = 0;
+  let i = source.startsWith('\uFEFF') ? 1 : 0;
+  if (source.startsWith('<?xml', i) && WHITESPACE.has(source[i + 5])) {
+    const declaration = XML_DECL_RE.exec(source.slice(i));
+    if (!declaration) return false;
+    i += declaration[0].length;
+  }
   while (i < source.length) {
     const lt = source.indexOf('<', i);
     if (lt === -1) {
@@ -121,7 +130,7 @@ export function isWellFormedXml(text) {
 
     if (source.startsWith('<!--', lt)) {
       const end = source.indexOf('-->', lt + 4);
-      if (end === -1) return false;
+      if (end === -1 || source.slice(lt + 4, end).includes('--') || (end > lt + 4 && source[end - 1] === '-')) return false;
       i = end + 3;
       continue;
     }
@@ -135,9 +144,14 @@ export function isWellFormedXml(text) {
     if (source.startsWith('<?', lt)) {
       const end = source.indexOf('?>', lt + 2);
       if (end === -1) return false;
+      const body = source.slice(lt + 2, end);
+      const separator = body.search(/[ \t\r\n]/);
+      const target = separator === -1 ? body : body.slice(0, separator);
+      if (!NAME_RE.test(target) || target.toLowerCase() === 'xml') return false;
       i = end + 2;
       continue;
     }
+    // DTD、实体声明及其他标记声明均不允许。
     if (source.startsWith('<!', lt)) return false;
     if (source.startsWith('</', lt)) {
       const tag = parseEndTag(source, lt);

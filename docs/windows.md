@@ -3,7 +3,7 @@
 本文档记录 `connector-suite-dsh` 在 Windows 上的平台适配做法、实机验证结论与已知限制。
 基线是 macOS 已验证的 tag `v0.2.0-macos`（提交 `11afbb6`），适配在 `windows` 分支上开发。
 
-**本文档里的「实机验证过」全部来自本机 Windows 11（非管理员、Developer Mode 未开、Node v26.14.0）的真实运行输出，不是读代码推断。** 凡是没验证到的，在文末「未验证 / 已知限制」里单独列出。
+**历史验证说明**：本文的实机和 CI 成功记录来自早期版本，不能视为当前版本的验证结果。Windows Office/WPS 加载项端到端验收尚未完成。真实证书 Windows 集成测试因不安全已跳过，仍需补充安全测试。
 
 ## 一、环境事实
 
@@ -68,7 +68,7 @@ function isSameOrInside(child, parent) {
 - 证书物料**只用 PFX**，不导 PEM。`localhost.pfx` + `connector-suite-dsh-root-ca.cer` + `certificate-settings.json`（含 PFX 口令）。
 - 证书**由 PowerShell 生成**（`New-SelfSignedCertificate` → `Cert:\CurrentUser\My`），Node 只负责编排、校验、回滚。脚本是 `scripts/windows/connector-suite-cert.ps1`，支持 `-Action Inspect|Ensure|Trust`。
 - 信任写 `Cert:\CurrentUser\Root`，**不需要管理员**。
-- **往 CurrentUser\Root 写证书必定弹「安全警告」，同进程内做会卡死整条配置流程。** 所以信任写入放在隐藏子进程里，父进程用 `Add-Type` 的 `ConnectorSuiteTrust`（`EnumWindows` / `FindYesButton` / `PostMessageW 0x00F5`）轮询替用户点「是」，40 秒超时杀子进程。
+- Windows 根证书信任可能触发系统安全警告。**自动点击警告的逻辑已删除**；用户须自行核验根证书指纹，确认可信后手动信任，不应自动代用户确认。手动信任后，重新运行完整配置，并重启 DSH。
 - `trustCert` 失败只记 `trustError`，不回滚已生成的证书材料；`Ensure` 整体失败时按本次记录的指纹删掉新建证书（Root 走删注册表键 `HKCU:\Software\Microsoft\SystemCertificates\Root\Certificates\<thumbprint>`，因为无人值守时 `Remove-Item Cert:\CurrentUser\Root` 会报 "The operation is on user root store and UI is not allowed."），并按备份 + SDDL 还原文件，输出 `cleanupStatus: restored|failed`。
 
 ### D. XML 校验：不依赖 xmllint
@@ -103,7 +103,7 @@ macOS 分支（`pbpaste` / `pbcopy`）**逐字保留**。Windows 用 `powershell
 
 ### H. 测试
 
-- 新增 `test/setup-full-integration-windows.test.mjs`：真实证书生成 + 信任 + 清单写入 + WPS 注册的完整链路，用隔离 home + 沙箱注册表，旧版字节不变且幂等。
+- `test/setup-full-integration-windows.test.mjs` 原覆盖真实证书生成、信任、清单写入和 WPS 注册；该真实证书 Windows 集成测试因不安全已跳过，需补充安全测试，不能用早期结果证明当前链路通过。
 - 新增 `test/setup-office-registry-windows.test.mjs`：Office 注册表写入与回读。
 - 新增 `test/windows-cert-script-encoding.test.mjs`：证书脚本带 UTF-8 BOM，且能被 Windows PowerShell 解析。
 - `test/state-isolation.test.mjs`、`test/setup.test.mjs`、`test/setup-wps-isolation.test.js` 同步调整。
@@ -114,9 +114,9 @@ macOS 分支（`pbpaste` / `pbcopy`）**逐字保留**。Windows 用 `powershell
 |---|---|---|
 | 1 | Office sideload 目录 | `%LOCALAPPDATA%\Microsoft\Office\16.0\Wef\` 确实存在，Office 16.0.20625.20174 x64。**但单靠目录不够**：Office 是读 `HKCU\SOFTWARE\Microsoft\Office\16.0\Wef\Developer`，「值名 = 清单 `<Id>`、值 = 清单绝对路径」。所以本插件把清单放在自己的 `%LOCALAPPDATA%\connector-suite-dsh\addin\connector-suite-dsh.xml`，再用注册表指向它——不写 `Wef` 目录本身。注册表实测已有本插件的 `d3b27f09-502e-4677-a0e9-906c2b135de5` 与旧版的 `4A8F2D9A-…` 两条并存。 |
 | 2 | WPS 注册目录与格式 | `%APPDATA%\kingsoft\wps\jsaddons`，与 macOS **同构**：`publish.xml`（`<jsplugins>/<jspluginonline>`）+ `authaddin.json`（`et` / `wps` 两段，每段有 `namelist` 用 `;` 分隔键名）。WPS 自己还会维护 `jsaddinblockhost.ini`。旧版条目 `wps_connector_*_v7` 指向 `http://127.0.0.1:3891`，本插件条目指向 `http://127.0.0.1:40260`。 |
-| 3 | 证书信任命令与是否提权 | 写 `Cert:\CurrentUser\Root` 可行，**不需要管理员**。但必须放隐藏子进程 + 父进程替点「安全警告」的「是」，同进程内会卡死。 |
+| 3 | 证书信任命令与是否提权 | 历史版本曾验证写 `Cert:\CurrentUser\Root` 不需要管理员；自动点击安全警告的逻辑已删除，当前须由用户核验指纹并手动信任。 |
 | 4 | `openssl` 是否可得 | **不在 PATH 上**。所以证书改由 PowerShell 生成，物料用 PFX。 |
-| 5 | 加载项信任是否要手动点一次 | 证书信任那一步会自动替用户点「是」（见 C）。**Office/WPS 侧加载项本身是否还需要用户在界面手动确认一次，没有验证到**（见文末）。 |
+| 5 | 加载项信任是否要手动点一次 | 根证书须由用户核验指纹后手动信任（见 C）。**Office/WPS 侧加载项本身是否还需要用户在界面手动确认一次，没有验证到**（见文末）。 |
 | 6 | `homedir()` 与环境变量 | `os.homedir()` = `C:\Users\10326`；`LOCALAPPDATA` = `C:\Users\10326\AppData\Local`；`APPDATA` = `C:\Users\10326\AppData\Roaming`；`process.platform` = `win32`；`path.sep` = `\`。符合预期。 |
 
 ### 额外实机事实
@@ -144,14 +144,14 @@ node --test          # 裸命令；必须用裸命令，glob 形式会漏掉根�
 | GitHub Actions `macos-latest`，Node 20 / 22（run 49088999712） | 143 | 129 | **0** | 14 |
 | GitHub Actions `windows-latest`，Node 20 / 22（run 49088999712） | 143 | 141 | **0** | 2 |
 
-> **CI 全绿**：run [49088999712](https://github.com/zer0-lyz/connector-suite-dsh/actions/runs/49088999712)（`98fd720`）四个 job 全部 `success`，0 fail。这是 macOS 代码路径第一次在 macOS 真机上执行通过，也是 Windows 路径第一次在 CI 上跑通。
+> **历史 CI 结果，仅适用于旧版本**：run [49088999712](https://github.com/zer0-lyz/connector-suite-dsh/actions/runs/49088999712)（`98fd720`）四个 job 当时全部 `success`，不能证明当前版本通过，也不构成 Windows Office/WPS 端到端验收。
 > macOS 的 skipped 比本机 Windows 多（14 vs 2），是因为 Windows 专属用例在 macOS 上整体跳过；Windows 的 skipped 少（2 vs 本机 3），是因为 runner 是管理员、符号链接能创建。
 
 对照：`node --test test/*.test.mjs test/*.test.js` 只跑 135 个（漏掉根目录 `deepseekCatalog.test.js` 的 4 个）。
 
 3 条 skipped 及其原因：
 
-1. `test/setup-full-integration.test.mjs` —— macOS 专属（`skip: process.platform !== 'darwin'`）。它就是交接文档 H 段说的覆盖盲区，已由 `test/setup-full-integration-windows.test.mjs` 补上——该测试在 Windows 上**真的运行**（真实证书 + 隔离 home + 沙箱注册表）。
+1. `test/setup-full-integration.test.mjs` —— macOS 专属（`skip: process.platform !== 'darwin'`）。历史版本曾运行 Windows 真实证书测试；该测试现因不安全已跳过，尚需补充安全测试。
 2. `WPS symlink config is refused and not modified` —— Windows 非管理员建不出文件符号链接（EPERM），未在 Windows 验证。
 3. `WPS replacement retains existing POSIX mode` —— Windows 不保留 POSIX 权限位，未在 Windows 验证。
 
@@ -173,7 +173,7 @@ node --test          # 裸命令；必须用裸命令，glob 形式会漏掉根�
 另外三条实测结论（写脚本时容易踩）：
 
 - `Get-ChildItem Cert:\… | Select-Object -First 1` 这类**早终止管道**在 Certificate provider 上会假阴性（证书明明在 Root 里，管道却取到 `$null`），同一进程里 .NET `X509Store` 读取稳定正确（实测 root=38 / my=13 连续多轮一致）。所以读路径一律走 .NET。
-- 往 `Cert:\CurrentUser\Root` 写证书必弹"安全警告"，同进程内做会卡死整条流程；改成隐藏子进程写入 + 父进程替用户点"是"。回滚删根走注册表键 `HKCU:\Software\Microsoft\SystemCertificates\Root\Certificates\<指纹>`（`Remove-Item Cert:\CurrentUser\Root` 无人值守报 `The operation is on user root store and UI is not allowed.`）。
+- 历史版本曾用隐藏子进程写入并自动点击根证书安全警告；该自动点击逻辑已删除。用户须核验指纹并手动信任。回滚删根曾使用注册表键 `HKCU:\Software\Microsoft\SystemCertificates\Root\Certificates\<指纹>`（`Remove-Item Cert:\CurrentUser\Root` 无人值守报 `The operation is on user root store and UI is not allowed.`）。
 - `PSModulePath` 不全时，**`Get-Command` 会骗人**：它能列出 `ConvertTo-SecureString`，真正调用才报 `CouldNotAutoloadMatchingModule`。判断模块可用必须显式 `Import-Module` 并捕获失败，不能用 `Get-Command` 探测。
 
 ## 五、未验证 / 已知限制
