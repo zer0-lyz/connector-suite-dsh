@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-  [ValidateSet("Inspect", "Ensure", "Trust")]
+  [ValidateSet("Inspect", "Ensure", "Trust", "Probe")]
   [string]$Action = "Inspect",
   [Parameter(Mandatory = $true)][string]$CertDir,
   [Parameter(Mandatory = $true)][string]$SettingsPath,
@@ -56,10 +56,31 @@ function Invoke-Icacls([string]$Path) {
   if ($LASTEXITCODE -ne 0) { throw "icacls failed for '$Path': $($output -join ' ')" }
 }
 
-function Get-CertificateBySubject([string]$StorePath, [string]$Subject, [int]$MinimumDays) {
-  Get-ChildItem -Path $StorePath -ErrorAction SilentlyContinue | Where-Object {
+function Get-StoreCertificates([string]$StoreName) {
+  # 读证书存储一律走 .NET X509Store，不用 Get-ChildItem Cert:\。
+  # 实测 Certificate provider 在刚被 Import-Module 自举进来之后，带
+  # `Select-Object -First 1` 的早终止管道会假阴性：证书明明在 Root 里
+  # （同一进程里 .NET 读得到、完整枚举也读得到），管道却取到 $null，
+  # 于是 rootTrusted 被误判成 false、Invoke-Inspect 把已就绪的证书报成 untrusted。
+  # X509Store 连续多次读取结果一致（实测 root=38 my=13 hit=1），所以读路径全部改这里。
+  $store = New-Object System.Security.Cryptography.X509Certificates.X509Store -ArgumentList @($StoreName, "CurrentUser")
+  $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
+  try { return @($store.Certificates) } finally { $store.Close() }
+}
+
+function Find-InStore([string]$StoreName, [string]$Thumbprint) {
+  if ([string]::IsNullOrWhiteSpace($Thumbprint)) { return $null }
+  $hit = @(Get-StoreCertificates $StoreName | Where-Object { $_.Thumbprint -eq $Thumbprint })
+  if ($hit.Count -eq 0) { return $null }
+  return $hit[0]
+}
+
+function Get-CertificateBySubject([string]$StoreName, [string]$Subject, [int]$MinimumDays) {
+  $matches = @(Get-StoreCertificates $StoreName | Where-Object {
     $_.Subject -eq $Subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays($MinimumDays)
-  } | Sort-Object NotAfter -Descending | Select-Object -First 1
+  } | Sort-Object NotAfter -Descending)
+  if ($matches.Count -eq 0) { return $null }
+  return $matches[0]
 }
 
 function Test-LeafUsable([object]$Certificate) {
@@ -213,6 +234,17 @@ function Remove-FromCurrentUserRoot([string]$Thumbprint) {
   if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Force -ErrorAction Stop }
 }
 
+function Remove-FromCurrentUserStore([string]$StoreName, [string]$Thumbprint) {
+  # 回滚也走 .NET，不依赖 Cert: provider（provider 读路径已证实会假阴性）。
+  $store = New-Object System.Security.Cryptography.X509Certificates.X509Store -ArgumentList @($StoreName, "CurrentUser")
+  $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+  try {
+    $hit = @($store.Certificates | Where-Object { $_.Thumbprint -eq $Thumbprint })
+    if ($hit.Count -eq 0) { return }
+    foreach ($certificate in $hit) { $store.Remove($certificate) }
+  } finally { $store.Close() }
+}
+
 function Add-ToCurrentUserRoot([object]$Certificate) {
   $temp = Join-Path $env:TEMP ("connector-suite-dsh-root-{0}.cer" -f [guid]::NewGuid().ToString("N"))
   $child = $null
@@ -291,7 +323,7 @@ function Invoke-Inspect {
   if (-not (Test-IssuedBy $leaf $root)) { return [ordered]@{ state = "invalid"; reason = "叶子证书不是由本插件根证书签发的" } }
   if ($root.NotAfter -le (Get-Date).AddDays(1)) { return [ordered]@{ state = "invalid"; reason = "根证书已过期或 24 小时内过期" } }
 
-  $trusted = Get-ChildItem "Cert:\CurrentUser\Root" -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $rootThumbprint } | Select-Object -First 1
+  $trusted = Find-InStore "Root" $rootThumbprint
   if ($trusted) {
     return [ordered]@{ state = "ready"; reason = ""; rootThumbprint = $rootThumbprint; leafThumbprint = $leaf.Thumbprint }
   }
@@ -303,9 +335,9 @@ function Invoke-Trust {
   if (-not $settings) { return [ordered]@{ ok = $false; method = $null; reason = "certificate-settings.json 不存在"; needsAdmin = $false } }
   $rootThumbprint = [string]$settings.rootThumbprint
   if ([string]::IsNullOrWhiteSpace($rootThumbprint)) { return [ordered]@{ ok = $false; method = $null; reason = "certificate-settings.json 缺少 rootThumbprint"; needsAdmin = $false } }
-  $root = Get-ChildItem "Cert:\CurrentUser\My" -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $rootThumbprint } | Select-Object -First 1
+  $root = Find-InStore "My" $rootThumbprint
   if (-not $root) { return [ordered]@{ ok = $false; method = $null; reason = "CurrentUser\My 里找不到本插件根证书"; needsAdmin = $false } }
-  $already = Get-ChildItem "Cert:\CurrentUser\Root" -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $rootThumbprint } | Select-Object -First 1
+  $already = Find-InStore "Root" $rootThumbprint
   if (-not $already) {
     try {
       Add-ToCurrentUserRoot $root
@@ -319,9 +351,39 @@ function Invoke-Trust {
       }
     }
   }
-  $after = Get-ChildItem "Cert:\CurrentUser\Root" -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $rootThumbprint } | Select-Object -First 1
+  $after = Find-InStore "Root" $rootThumbprint
   if ($after) { return [ordered]@{ ok = $true; method = "current-user-root"; reason = ""; needsAdmin = $false } }
   return [ordered]@{ ok = $false; method = $null; reason = "写入 CurrentUser\Root 失败"; needsAdmin = $true }
+}
+
+function Initialize-CertificateProvider {
+  # Cert: 驱动器由 Microsoft.PowerShell.Security 模块的 Certificate provider 提供。
+  # 当 PSModulePath 里缺 $PSHOME\Modules（例如被 pwsh 7 的目录覆盖）时，New-SelfSignedCertificate
+  # 这些 cmdlet 还在，但 provider 没注册，于是报 "Cannot find drive. A drive with the name 'Cert'
+  # does not exist."——很容易误判成证书功能缺失。这里把系统模块目录补回 PSModulePath 并按全路径
+  # 导入该模块；只导入 PKI 无效（实测）。
+  if (Get-PSDrive -Name Cert -ErrorAction SilentlyContinue) { return }
+
+  $candidates = @()
+  if ($env:SystemRoot) { $candidates += (Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\Modules") }
+  if ($PSHOME) { $candidates += (Join-Path $PSHOME "Modules") }
+  foreach ($dir in $candidates) {
+    if (-not (Test-Path -LiteralPath $dir)) { continue }
+    if (($env:PSModulePath -split ";") -contains $dir) { continue }
+    $env:PSModulePath = "$dir;$env:PSModulePath"
+  }
+
+  try { Import-Module -Name "Microsoft.PowerShell.Security" -ErrorAction Stop } catch { }
+  if (Get-PSDrive -Name Cert -ErrorAction SilentlyContinue) { return }
+
+  foreach ($dir in $candidates) {
+    $manifest = Join-Path $dir "Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1"
+    if (-not (Test-Path -LiteralPath $manifest)) { continue }
+    try { Import-Module -Name $manifest -ErrorAction Stop } catch { }
+    if (Get-PSDrive -Name Cert -ErrorAction SilentlyContinue) { return }
+  }
+
+  throw "Cert: 驱动器不可用：PSModulePath 缺少系统模块目录（$($env:PSModulePath)），且无法导入 Microsoft.PowerShell.Security"
 }
 
 $operation = $Action
@@ -330,6 +392,19 @@ $fileBackups = [ordered]@{}
 $temporaryFiles = @()
 
 try {
+  Initialize-CertificateProvider
+
+  if ($Action -eq "Probe") {
+    # 只验证 Certificate provider 可用，不创建、不删除任何证书，也不读任何文件。
+    # 供回归测试钉住"PSModulePath 不全也能跑"，不参与业务流程。
+    # certDrive 必须真的问一次驱动器：New-SelfSignedCertificate / Export-Certificate 仍然需要
+    # Certificate provider（读存储已改走 .NET X509Store），所以这里不能写死 true。
+    $certDrive = [bool](Get-PSDrive -Name Cert -ErrorAction SilentlyContinue)
+    $count = (Get-StoreCertificates "My").Count
+    Emit ([ordered]@{ ok = $true; certDrive = $certDrive; myCount = $count })
+    exit 0
+  }
+
   if ($Action -eq "Inspect") {
     Emit (Invoke-Inspect)
     exit 0
@@ -376,11 +451,10 @@ try {
   $operation = "locate root certificate"
   $root = $null
   if ($settings -and $settings.rootThumbprint) {
-    $root = Get-ChildItem "Cert:\CurrentUser\My" -ErrorAction SilentlyContinue | Where-Object {
-      $_.Thumbprint -eq [string]$settings.rootThumbprint -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(60)
-    } | Select-Object -First 1
+    $candidate = Find-InStore "My" ([string]$settings.rootThumbprint)
+    if ($candidate -and $candidate.HasPrivateKey -and $candidate.NotAfter -gt (Get-Date).AddDays(60)) { $root = $candidate }
   }
-  if (-not $root) { $root = Get-CertificateBySubject "Cert:\CurrentUser\My" $RootSubject 60 }
+  if (-not $root) { $root = Get-CertificateBySubject "My" $RootSubject 60 }
   if (-not $root) {
     $operation = "create root certificate"
     $root = New-SelfSignedCertificate `
@@ -398,7 +472,7 @@ try {
   }
 
   $operation = "trust root certificate"
-  $trustedRoot = Get-ChildItem "Cert:\CurrentUser\Root" -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $root.Thumbprint } | Select-Object -First 1
+  $trustedRoot = Find-InStore "Root" $root.Thumbprint
   $trustError = ""
   if (-not $trustedRoot) {
     try {
@@ -415,7 +489,7 @@ try {
   # 不能只按 Subject 取第一张就完事：机器上可能有多张 CN=localhost（历史根签的、别的根签的）。
   # 必须取"真的由本次选中的根签发"的那张，否则导出的 PFX 里链的是另一张根。
   $leaf = $null
-  foreach ($candidate in @(Get-ChildItem "Cert:\CurrentUser\My" -ErrorAction SilentlyContinue | Where-Object {
+  foreach ($candidate in @(Get-StoreCertificates "My" | Where-Object {
       $_.Subject -eq $LeafSubject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(30)
     } | Sort-Object NotAfter -Descending)) {
     # 不能写成 `if (Test-LeafUsable $candidate -and (Test-IssuedBy ...))`：
@@ -528,8 +602,7 @@ try {
         if ([string]$certificate.store -eq "Root") {
           Remove-FromCurrentUserRoot ([string]$certificate.thumbprint)
         } else {
-          $certificatePath = "Cert:\CurrentUser\{0}\{1}" -f $certificate.store, $certificate.thumbprint
-          if (Test-Path -LiteralPath $certificatePath) { Remove-Item -LiteralPath $certificatePath -Force -ErrorAction Stop }
+          Remove-FromCurrentUserStore ([string]$certificate.store) ([string]$certificate.thumbprint)
         }
       } catch {
         $cleanupErrors += "certificate '$($certificate.store)\$($certificate.thumbprint)': $($_.Exception.Message)"

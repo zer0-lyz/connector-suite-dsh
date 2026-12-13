@@ -24,6 +24,16 @@ function listThumbprints(scriptPath) {
   return JSON.parse(line);
 }
 
+/**
+ * 写生成的 .ps1 必须带 UTF-8 BOM。
+ * Windows PowerShell 5.1 读无 BOM 文件时按系统 ANSI 代码页（中文机器是 GBK）解码，
+ * 中文注释的字节会错位并把紧随其后的换行一起吞掉——注释后面的那行代码被并进注释里，
+ * 于是 $trusted 这类变量根本没赋值（实测 rootTrusted 恒为 false，dbgRootTotal=0）。
+ */
+async function writePs1(path, text) {
+  await writeFile(path, `\uFEFF${text}`, 'utf8');
+}
+
 test('Windows 全流程：真实证书 + 隔离 home + 沙箱注册表，旧版字节不变且幂等', { skip: !IS_WINDOWS }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'connector-suite-dsh-win-full-'));
   const home = join(root, 'home');
@@ -32,21 +42,59 @@ test('Windows 全流程：真实证书 + 隔离 home + 沙箱注册表，旧版�
   await mkdir(scripts, { recursive: true });
 
   const listScript = join(scripts, 'list.ps1');
-  await writeFile(listScript, `param([string]$Mode = 'list')
+  // 读证书存储一律走 .NET X509Store，不走 Get-ChildItem Cert:\。
+  // 实测：Certificate provider 的 `… | Select-Object -First 1` 早终止管道会假阴性（证书明明在 Root 里，
+  // 管道却取到 $null），同一进程里 .NET 读取稳定正确（root=38 my=13 连续多轮一致）。
+  // 所以 list/prune 完全不碰 provider；只有 verify 要用 Get-PfxData（PKI 模块），按清单全路径兜底导入。
+  const modulePathFix = `# PSModulePath 缺系统模块目录时 PKI 模块不可见，Get-PfxData 会直接找不到命令。
+$dirs = @()
+if ($env:SystemRoot) { $dirs += (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\Modules') }
+if ($PSHOME) { $dirs += (Join-Path $PSHOME 'Modules') }
+foreach ($d in $dirs) {
+  if ((Test-Path -LiteralPath $d) -and (($env:PSModulePath -split ';') -notcontains $d)) { $env:PSModulePath = "$d;$env:PSModulePath" }
+}
+`;
+  const pkiImport = `if (-not (Get-Command Get-PfxData -ErrorAction SilentlyContinue)) {
+  # 先按名字导入；名字导入失败时（模块目录刚补进 PSModulePath，模块缓存可能还没刷新）
+  # 退回到清单全路径导入。两条路都必须成功，否则 Get-PfxData 会报"无法识别命令"。
+  $imported = $false
+  try { Import-Module -Name 'PKI' -ErrorAction Stop; $imported = $true } catch { }
+  if (-not $imported) {
+    foreach ($d in $dirs) {
+      $manifest = Join-Path $d 'PKI\\PKI.psd1'
+      if (-not (Test-Path -LiteralPath $manifest)) { continue }
+      Import-Module -Name $manifest -ErrorAction Stop
+      $imported = $true
+      break
+    }
+  }
+  if (-not $imported) { throw "PKI 模块不可用：PSModulePath=$env:PSModulePath" }
+}
+`;
+  const netStore = `function Get-StoreCertificates([string]$StoreName) {
+  $store = New-Object System.Security.Cryptography.X509Certificates.X509Store -ArgumentList @($StoreName, 'CurrentUser')
+  $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
+  try { return @($store.Certificates) } finally { $store.Close() }
+}
+`;
+  await writePs1(listScript, `param([string]$Mode = 'list')
 $ErrorActionPreference = 'Stop'
-$all = @()
+${netStore}$all = @()
 foreach ($store in @('My','Root')) {
-  $all += @(Get-ChildItem "Cert:\\CurrentUser\\$store" -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Thumbprint })
+  $all += @(Get-StoreCertificates $store | ForEach-Object { [string]$_.Thumbprint })
 }
 [Console]::Out.Write(($all | Sort-Object -Unique | ConvertTo-Json -Compress))
 `);
   const pruneScript = join(scripts, 'prune.ps1');
-  await writeFile(pruneScript, `param([string]$Thumbprints)
+  await writePs1(pruneScript, `param([string]$Thumbprints)
 $ErrorActionPreference = 'Stop'
 foreach ($tp in ($Thumbprints -split ';' | Where-Object { $_ })) {
-  $my = "Cert:\\CurrentUser\\My\\$tp"
-  if (Test-Path -LiteralPath $my) { Remove-Item -LiteralPath $my -Force -ErrorAction SilentlyContinue }
-  # Remove-Item Cert:\\CurrentUser\\Root 在无人值守下会报 "UI is not allowed"，直接删注册表键才有效（真机实测）。
+  $store = New-Object System.Security.Cryptography.X509Certificates.X509Store -ArgumentList @('My', 'CurrentUser')
+  $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+  try {
+    foreach ($certificate in @($store.Certificates | Where-Object { $_.Thumbprint -eq $tp })) { $store.Remove($certificate) }
+  } finally { $store.Close() }
+  # 从 CurrentUser\Root 删证书在无人值守下会弹"安全警告"并报 "UI is not allowed"，直接删注册表键才有效（真机实测）。
   $key = "HKCU:\\Software\\Microsoft\\SystemCertificates\\Root\\Certificates\\$tp"
   if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue }
 }
@@ -54,14 +102,15 @@ foreach ($tp in ($Thumbprints -split ';' | Where-Object { $_ })) {
 `);
   const verifyScript = join(scripts, 'verify.ps1');
   // 参数名必须与 $cfg 区分开：PowerShell 变量不区分大小写，参数叫 $Settings 会被 $settings = … 覆盖成路径字符串。
-  await writeFile(verifyScript, `param([string]$PfxPath, [string]$SettingsPath)
+  await writePs1(verifyScript, `param([string]$PfxPath, [string]$SettingsPath)
 $ErrorActionPreference = 'Stop'
-$cfg = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+${modulePathFix}${pkiImport}${netStore}$cfg = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $secure = ConvertTo-SecureString -String ([string]$cfg.pfxPassphrase) -AsPlainText -Force
 $data = Get-PfxData -FilePath $PfxPath -Password $secure
 $leaf = @($data.EndEntityCertificates) | Select-Object -First 1
 $rootCert = @($data.OtherCertificates) | Where-Object { $_.Thumbprint -eq [string]$cfg.rootThumbprint } | Select-Object -First 1
-$trusted = Get-ChildItem 'Cert:\\CurrentUser\\Root' -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq [string]$cfg.rootThumbprint } | Select-Object -First 1
+# rootTrusted 必须用 .NET X509Store 读：provider 早终止管道会把已信任的根误判成 false。
+$trusted = @(Get-StoreCertificates 'Root' | Where-Object { $_.Thumbprint -eq [string]$cfg.rootThumbprint })
 $names = @()
 if ($leaf.DnsNameList) { $names += @($leaf.DnsNameList | ForEach-Object { if ($_.Unicode) { [string]$_.Unicode } else { [string]$_ } }) }
 $result = [ordered]@{
@@ -72,7 +121,7 @@ $result = [ordered]@{
   leafSan = @($names)
   rootSubject = [string]$rootCert.Subject
   rootThumbprint = [string]$rootCert.Thumbprint
-  rootTrusted = [bool]$trusted
+  rootTrusted = ($trusted.Count -gt 0)
 }
 [Console]::Out.Write(($result | ConvertTo-Json -Compress -Depth 6))
 `);
@@ -131,7 +180,7 @@ $result = [ordered]@{
   assert.equal(verified.rootSubject, 'CN=Connector Suite DSH Local Root CA');
   assert.equal(verified.leafIssuer, verified.rootSubject, '叶子必须由本插件根证书签发');
   assert.ok(verified.leafSan.includes('localhost'), JSON.stringify(verified.leafSan));
-  assert.equal(verified.rootTrusted, true, '根证书必须已写进 Cert:\\CurrentUser\\Root');
+  assert.equal(verified.rootTrusted, true, `根证书必须已写进 Cert:\\CurrentUser\\Root：${JSON.stringify(verified)} / step0=${JSON.stringify(first.steps[0])}`);
   assert.equal(verified.rootThumbprint, settings.rootThumbprint);
   assert.equal(verified.leafThumbprint, settings.leafThumbprint);
   assert.ok(new Date(verified.leafNotAfter).getTime() > Date.now(), '叶子证书不应已过期');
