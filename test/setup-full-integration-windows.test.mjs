@@ -54,21 +54,24 @@ foreach ($d in $dirs) {
   if ((Test-Path -LiteralPath $d) -and (($env:PSModulePath -split ';') -notcontains $d)) { $env:PSModulePath = "$d;$env:PSModulePath" }
 }
 `;
-  const pkiImport = `if (-not (Get-Command Get-PfxData -ErrorAction SilentlyContinue)) {
-  # 先按名字导入；名字导入失败时（模块目录刚补进 PSModulePath，模块缓存可能还没刷新）
-  # 退回到清单全路径导入。两条路都必须成功，否则 Get-PfxData 会报"无法识别命令"。
-  $imported = $false
-  try { Import-Module -Name 'PKI' -ErrorAction Stop; $imported = $true } catch { }
-  if (-not $imported) {
+  // verify.ps1 用到两个模块：PKI（Get-PfxData）与 Microsoft.PowerShell.Security（ConvertTo-SecureString）。
+  // CI 的 PSModulePath 不全时，这两个模块都不可见——而且 ConvertTo-SecureString 是"命令能找到、
+  // 模块加载不了"（FullyQualifiedErrorId: CouldNotAutoloadMatchingModule），所以不能用 Get-Command 探测，
+  // 必须显式 Import-Module 并在失败时抛错。按名导入失败再按 .psd1 全路径导入（与生产脚本同一套自举）。
+  const pkiImport = `$moduleNames = @('Microsoft.PowerShell.Security', 'PKI')
+foreach ($name in $moduleNames) {
+  $loaded = $false
+  try { Import-Module -Name $name -ErrorAction Stop; $loaded = $true } catch { }
+  if (-not $loaded) {
     foreach ($d in $dirs) {
-      $manifest = Join-Path $d 'PKI\\PKI.psd1'
+      $manifest = Join-Path $d "$name\\$name.psd1"
       if (-not (Test-Path -LiteralPath $manifest)) { continue }
       Import-Module -Name $manifest -ErrorAction Stop
-      $imported = $true
+      $loaded = $true
       break
     }
   }
-  if (-not $imported) { throw "PKI 模块不可用：PSModulePath=$env:PSModulePath" }
+  if (-not $loaded) { throw "模块 $name 不可用：PSModulePath=$env:PSModulePath" }
 }
 `;
   const netStore = `function Get-StoreCertificates([string]$StoreName) {
