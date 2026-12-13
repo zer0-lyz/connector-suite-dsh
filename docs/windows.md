@@ -141,10 +141,11 @@ node --test          # 裸命令；必须用裸命令，glob 形式会漏掉根�
 |---|---|---|---|---|
 | `v0.2.0-macos`（基线，直接在 Windows 上跑） | 95 | 83 | **11** | 1 |
 | 合入 `main` 后本机 Windows，Node v26.14.0 | 143 | **140** | **0** | 3 |
-| GitHub Actions `macos-latest`，Node 20 / 22（首次推送的 CI 跑） | 141 | 129 | **0** | 12 |
-| GitHub Actions `windows-latest`，Node 20 / 22 | — | — | 见下方「CI 首跑」 | — |
+| GitHub Actions `macos-latest`，Node 20 / 22（run 49088999712） | 143 | 129 | **0** | 14 |
+| GitHub Actions `windows-latest`，Node 20 / 22（run 49088999712） | 143 | 141 | **0** | 2 |
 
-> Windows 两行的 CI 数字留空，是因为**修复后还没重新推送**——下表记录的是首次 CI 跑（run 49073982015）的真实结果与两条根因。修复后本机已全绿（143 / 140 / 0 / 3），CI 数字需等下一次推送后回填。
+> **CI 全绿**：run [49088999712](https://github.com/zer0-lyz/connector-suite-dsh/actions/runs/49088999712)（`98fd720`）四个 job 全部 `success`，0 fail。这是 macOS 代码路径第一次在 macOS 真机上执行通过，也是 Windows 路径第一次在 CI 上跑通。
+> macOS 的 skipped 比本机 Windows 多（14 vs 2），是因为 Windows 专属用例在 macOS 上整体跳过；Windows 的 skipped 少（2 vs 本机 3），是因为 runner 是管理员、符号链接能创建。
 
 对照：`node --test test/*.test.mjs test/*.test.js` 只跑 135 个（漏掉根目录 `deepseekCatalog.test.js` 的 4 个）。
 
@@ -156,25 +157,29 @@ node --test          # 裸命令；必须用裸命令，glob 形式会漏掉根�
 
 基线在 Windows 上失败的 11 项，正是交接文档 A–H 各段对应的平台层；适配后全部转绿。
 
-### CI 首跑暴露并已修复的两个问题
+### CI 首跑暴露并已修复的三个问题
 
-第一次推 `main` 后 CI 的 Windows 两个 job 各挂 1 项（`Windows 全流程：真实证书 + 隔离 home + 沙箱注册表，旧版字节不变且幂等`），本地全绿、CI 挂，根因有两条，都不在业务逻辑里：
+第一次推 `main` 后 CI 的 Windows 两个 job 各挂 1 项（`Windows 全流程：真实证书 + 隔离 home + 沙箱注册表，旧版字节不变且幂等`），本地全绿、CI 挂。根因有三条，都不在业务逻辑里，而是「脚本运行环境的隐含前提」在 CI 上不成立：
 
 1. **CI 环境 `PSModulePath` 不含系统模块目录**，证书脚本里的 `Get-ChildItem Cert:\…` 直接报 `Cannot find drive. A drive with the name 'Cert' does not exist.`
    修法：读证书存储全部改成 .NET `X509Store`（不依赖 Certificate provider），只有仍需 provider 的 `New-SelfSignedCertificate` / `Export-Certificate` 走 `Initialize-CertificateProvider` 自举——按系统目录补 `PSModulePath`，按名导入 `Microsoft.PowerShell.Security` 失败再按 `.psd1` 全路径导入。
    回归测试：`test/windows-cert-script-modulepath.test.mjs`（坏 `PSModulePath` 与正常环境各跑一次 `-Action Probe`，断言 `ok` / `certDrive` / `myCount`）。
 2. **测试生成的 `.ps1` 没写 BOM**，Windows PowerShell 5.1 按系统 ANSI 代码页（中文机器是 GBK）解码，中文注释的多字节序列错位后把紧随其后的换行吞掉，注释后那行代码被并进注释里，变量根本没赋值——表现是 `rootTrusted` 恒为 `false`，与真实证书状态无关。
    修法：`writePs1()` 统一写 UTF-8 BOM。仓库里的 `scripts/windows/connector-suite-cert.ps1` 本身由 `test/windows-cert-script-encoding.test.mjs` 钉死必须带 UTF-8 BOM 且能被 PowerShell 解析通过。
+3. **测试的 `verify.ps1` 只导入了 `PKI`，没导入 `Microsoft.PowerShell.Security`**（第 1 条修好、根证书创建一步转绿之后才暴露出来）。`ConvertTo-SecureString` 在 `PSModulePath` 不全时属于「命令能找到、模块加载不了」：
+   `The 'ConvertTo-SecureString' command was found in the module 'Microsoft.PowerShell.Security', but the module could not be loaded.`（`FullyQualifiedErrorId : CouldNotAutoloadMatchingModule`）
+   所以**不能用 `Get-Command` 探测**——它会返回命令已存在。修法：对 `Microsoft.PowerShell.Security` 与 `PKI` 统一走与生产脚本同一套自举（补 `PSModulePath` → 按名导入 → 按 `.psd1` 全路径导入 → 仍失败抛错）。
 
-另外两条实测结论（写脚本时容易踩）：
+另外三条实测结论（写脚本时容易踩）：
 
 - `Get-ChildItem Cert:\… | Select-Object -First 1` 这类**早终止管道**在 Certificate provider 上会假阴性（证书明明在 Root 里，管道却取到 `$null`），同一进程里 .NET `X509Store` 读取稳定正确（实测 root=38 / my=13 连续多轮一致）。所以读路径一律走 .NET。
 - 往 `Cert:\CurrentUser\Root` 写证书必弹"安全警告"，同进程内做会卡死整条流程；改成隐藏子进程写入 + 父进程替用户点"是"。回滚删根走注册表键 `HKCU:\Software\Microsoft\SystemCertificates\Root\Certificates\<指纹>`（`Remove-Item Cert:\CurrentUser\Root` 无人值守报 `The operation is on user root store and UI is not allowed.`）。
+- `PSModulePath` 不全时，**`Get-Command` 会骗人**：它能列出 `ConvertTo-SecureString`，真正调用才报 `CouldNotAutoloadMatchingModule`。判断模块可用必须显式 `Import-Module` 并捕获失败，不能用 `Get-Command` 探测。
 
 ## 五、未验证 / 已知限制
 
 1. **Office/WPS 加载项在宿主界面里是否还需要用户手动点一次确认**——没有验证到。已验证的是：清单文件已就位、注册表条目已写入、HTTPS 侧 `/api/health` 与 `/addin/taskpane.html` 都能 200、且 Office 已加载过旧版清单（`Wef\…\Manifests\4a8f2d9a-…_0.2.3.0`）。**本插件的 `d3b27f09-…` 清单在 Office 真正打开加载项后是否出现在 `Wef\…\Manifests` 下，还没有观察到**。
-2. ~~**macOS 侧回归没有在 macOS 真机上跑过**~~ —— **已解决**：CI 的 `macos-latest` 两个 job（Node 20 / 22）全绿，这是 macOS 代码路径第一次在 macOS 真机上执行通过。
+2. ~~**macOS 侧回归没有在 macOS 真机上跑过**~~ —— **已解决**：CI 的 `macos-latest` 两个 job（Node 20 / 22）全绿（run 49088999712，143 / 129 / 0 / 14），这是 macOS 代码路径第一次在 macOS 真机上执行通过。
 3. **非管理员机器上无法构造文件/目录符号链接**（EPERM），相关用例只验证了 junction。
 4. `openssl` 不在 PATH 上，所以 macOS 那套 openssl 证书链路在 Windows 上完全不走；反过来说，Windows 的 PowerShell 证书链路在 macOS 上也不走。
 
