@@ -6,7 +6,18 @@ import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { canonicalDocumentKey, documentKeyFor, normalizeHost, normalizeText } from './sessionStore.js';
 
-const runtimeRoot = process.env.WPS_CONNECTOR_RUNTIME_ROOT || join(homedir(), '.local/share/connector-suite-dsh/runtime');
+// 默认目录：macOS / Linux 沿用 ~/.local/share；Windows 用 %LOCALAPPDATA%，
+// 环境变量缺失时回退到 <homedir>/AppData/Local。WPS_CONNECTOR_RUNTIME_ROOT 优先级最高。
+function defaultRuntimeRoot() {
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA;
+    if (localAppData) return join(localAppData, 'connector-suite-dsh', 'runtime');
+    return join(homedir(), 'AppData', 'Local', 'connector-suite-dsh', 'runtime');
+  }
+  return join(homedir(), '.local/share/connector-suite-dsh/runtime');
+}
+
+const runtimeRoot = process.env.WPS_CONNECTOR_RUNTIME_ROOT || defaultRuntimeRoot();
 export const bindingsPath = process.env.WPS_CONNECTOR_BINDINGS_PATH || join(runtimeRoot, 'project-bindings.local.json');
 const agentProviderStatePath = process.env.WPS_CONNECTOR_AGENT_PROVIDER_STATE_PATH || join(runtimeRoot, 'agent-provider-state.local.json');
 

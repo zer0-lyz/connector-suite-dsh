@@ -27,6 +27,8 @@
     "clipboard.js",
     "setup.js",
     "setupTool.js",
+    "xmlValidate.js",
+    "scripts/windows/connector-suite-cert.ps1",
     "statusTool.js",
     "assets/icon.svg",
     "assets/office/manifest.xml",

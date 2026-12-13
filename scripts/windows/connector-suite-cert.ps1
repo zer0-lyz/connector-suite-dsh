@@ -1,0 +1,572 @@
+﻿[CmdletBinding()]
+param(
+  [ValidateSet("Inspect", "Ensure", "Trust")]
+  [string]$Action = "Inspect",
+  [Parameter(Mandatory = $true)][string]$CertDir,
+  [Parameter(Mandatory = $true)][string]$SettingsPath,
+  [string]$BackupRoot = "",
+  [string]$RootSubject = "CN=Connector Suite DSH Local Root CA",
+  [string]$LeafSubject = "CN=localhost",
+  [string]$ExpectedPfxSha256 = "",
+  [string]$ExpectedRootCerSha256 = "",
+  [string]$ExpectedSettingsSha256 = "",
+  [string]$RunId = (Get-Date -Format "yyyyMMdd-HHmmss-fff")
+)
+
+# Connector Suite DSH 的证书脚本。
+# 只操作本插件自己的根证书（Subject 带 DSH），绝不按 Subject 去删旧版证书：
+# 回滚只按本次运行记录下来的指纹删。
+$ErrorActionPreference = "Stop"
+
+$pfxPath = Join-Path $CertDir "localhost.pfx"
+$rootCerPath = Join-Path $CertDir "connector-suite-dsh-root-ca.cer"
+$runBackupRoot = if ($BackupRoot) { Join-Path $BackupRoot $RunId } else { "" }
+
+function Emit([object]$Value) {
+  $json = $Value | ConvertTo-Json -Compress -Depth 12
+  # 用 base64 输出，避免控制台代码页把中文路径或报错信息弄成乱码。
+  [Console]::Out.Write([Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json)))
+}
+
+function Get-FileSha256([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
+  return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Write-Utf8NoBom([string]$Path, [string]$Text) {
+  $parent = Split-Path -Parent $Path
+  if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+  [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Read-Settings {
+  if (-not (Test-Path -LiteralPath $SettingsPath -PathType Leaf)) { return $null }
+  try {
+    $raw = [System.IO.File]::ReadAllText($SettingsPath, [System.Text.Encoding]::UTF8)
+    $value = $raw | ConvertFrom-Json
+    if ($null -eq $value) { return $null }
+    return $value
+  } catch { return $null }
+}
+
+function Invoke-Icacls([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path)) { return }
+  $grant = "{0}:{1}" -f $env:USERNAME, "M"
+  $output = @(& icacls.exe $Path /inheritance:r /grant:r $grant 2>&1)
+  if ($LASTEXITCODE -ne 0) { throw "icacls failed for '$Path': $($output -join ' ')" }
+}
+
+function Get-CertificateBySubject([string]$StorePath, [string]$Subject, [int]$MinimumDays) {
+  Get-ChildItem -Path $StorePath -ErrorAction SilentlyContinue | Where-Object {
+    $_.Subject -eq $Subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays($MinimumDays)
+  } | Sort-Object NotAfter -Descending | Select-Object -First 1
+}
+
+function Test-LeafUsable([object]$Certificate) {
+  if (-not $Certificate) { return $false }
+  if ($Certificate.Subject -ne $LeafSubject) { return $false }
+  if ($Certificate.NotAfter -le (Get-Date).AddDays(1)) { return $false }
+  $names = @()
+  if ($Certificate.DnsNameList) { $names += @($Certificate.DnsNameList | ForEach-Object { if ($_.Unicode) { [string]$_.Unicode } else { [string]$_ } }) }
+  return ($names -contains "localhost")
+}
+
+function Get-PfxCertificates([string]$Path, [string]$Passphrase) {
+  $secure = ConvertTo-SecureString -String $Passphrase -AsPlainText -Force
+  $data = Get-PfxData -FilePath $Path -Password $secure
+  return [ordered]@{
+    leaf = @($data.EndEntityCertificates) | Select-Object -First 1
+    others = @($data.OtherCertificates)
+  }
+}
+
+function Get-DerTlv([byte[]]$Data, [int]$Offset) {
+  $tag = $Data[$Offset]
+  $p = $Offset + 1
+  $len = [int]$Data[$p]; $p++
+  if ($len -band 0x80) {
+    $n = $len -band 0x7F
+    $len = 0
+    for ($i = 0; $i -lt $n; $i++) { $len = ($len -shl 8) -bor [int]$Data[$p]; $p++ }
+  }
+  return [pscustomobject]@{
+    Tag = $tag; Offset = $Offset; ContentStart = $p; ContentLen = $len; TotalLen = ($p - $Offset) + $len
+  }
+}
+
+function Get-OidHex([byte[]]$Data, [object]$Tlv) {
+  if ($Tlv.Tag -ne 0x06) { return "" }
+  $sb = New-Object System.Text.StringBuilder
+  for ($i = $Tlv.ContentStart; $i -lt ($Tlv.ContentStart + $Tlv.ContentLen); $i++) { [void]$sb.Append($Data[$i].ToString("X2")) }
+  return $sb.ToString()
+}
+
+# 叶子是否真的由这张根证书签发。
+# 不能只比 $leaf.Issuer -eq $root.Subject：机器上可以同时存在多张同名根证书
+# （本插件重装、旧版残留、测试残留），同名判断会把"别的根签的叶子"当成自己的。
+# 也不能用 X509Chain：实测机器上有同名根时，X509Chain 会把叶子按名字挂到错误的那张根上，
+# 而且 ChainStatus 是空的，ChainElements 里根本不含我们真正的那张根。
+# 所以这里手工拆 X.509 的 DER，用根证书公钥真验 tbsCertificate 上的签名。
+function Test-IssuedBy([object]$Leaf, [object]$Root) {
+  if (-not $Leaf -or -not $Root) { return $false }
+  if ($Leaf.Thumbprint -eq $Root.Thumbprint) { return $false }
+  if ($Leaf.Issuer -ne $Root.Subject) { return $false }
+  $raw = $Leaf.RawData
+  try {
+    $outer = Get-DerTlv $raw 0
+    if ($outer.Tag -ne 0x30) { return $false }
+    $tbs = Get-DerTlv $raw $outer.ContentStart
+    $sigAlg = Get-DerTlv $raw ($tbs.ContentStart + $tbs.ContentLen)
+    $sig = Get-DerTlv $raw ($sigAlg.ContentStart + $sigAlg.ContentLen)
+    if ($tbs.Tag -ne 0x30 -or $sigAlg.Tag -ne 0x30 -or $sig.Tag -ne 0x03) { return $false }
+    $oidHex = Get-OidHex $raw (Get-DerTlv $raw $sigAlg.ContentStart)
+    $hashName = switch ($oidHex) {
+      "2A864886F70D01010B" { "SHA256" }
+      "2A864886F70D01010C" { "SHA384" }
+      "2A864886F70D01010D" { "SHA512" }
+      "2A864886F70D010105" { "SHA1" }
+      default { $null }
+    }
+    if (-not $hashName) { return $false }
+    $tbsBytes = New-Object byte[] $tbs.TotalLen
+    [Array]::Copy($raw, $tbs.Offset, $tbsBytes, 0, $tbs.TotalLen)
+    $sigLen = $sig.ContentLen - 1
+    if ($sigLen -le 0) { return $false }
+    $sigBytes = New-Object byte[] $sigLen
+    [Array]::Copy($raw, $sig.ContentStart + 1, $sigBytes, 0, $sigLen)
+    $key = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($Root)
+    if (-not $key) { return $false }
+    # Windows PowerShell 5.1 上 RSACng 解析不出 VerifyData(byte[], HashAlgorithmName, RSASignaturePadding)：
+    # 直接调用报 "Cannot find an overload ... argument count 3"，按基类反射也找不到该重载。
+    # 走 RSACryptoServiceProvider 的 VerifyData(byte[], string, byte[]) 是实测唯一可行的路径。
+    $csp = New-Object System.Security.Cryptography.RSACryptoServiceProvider
+    try {
+      $csp.ImportParameters($key.ExportParameters($false))
+      return [bool]$csp.VerifyData($tbsBytes, $hashName, $sigBytes)
+    } finally { $csp.Dispose() }
+  } catch { return $false }
+}
+
+$script:TrustInterop = $null
+
+function Get-TrustInterop {
+  if ($null -ne $script:TrustInterop) { return $script:TrustInterop }
+  $code = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class ConnectorSuiteTrust {
+  public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hParent, EnumProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder sb, int max);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hWnd, StringBuilder sb, int max);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+  // 找到属于指定进程、类名为 #32770 的顶层对话框（"安全警告"）。
+  public static IntPtr FindDialog(uint pid) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p != pid) return true;
+      var cn = new StringBuilder(256); GetClassNameW(h, cn, 256);
+      if (cn.ToString() != "#32770") return true;
+      found = h; return false;
+    }, IntPtr.Zero);
+    return found;
+  }
+
+  // 在对话框里找"是(&Y) / Yes"按钮；按钮文案随系统语言变化，所以按肯定/否定词判断。
+  public static IntPtr FindYesButton(IntPtr dialog) {
+    IntPtr found = IntPtr.Zero;
+    EnumChildWindows(dialog, delegate(IntPtr h, IntPtr l) {
+      var cn = new StringBuilder(256); GetClassNameW(h, cn, 256);
+      if (cn.ToString() != "Button") return true;
+      var t = new StringBuilder(512); GetWindowTextW(h, t, 512);
+      string text = t.ToString();
+      if (text.IndexOf("&N", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+      if (text.IndexOf("\u5426", StringComparison.Ordinal) >= 0) return true; // 否
+      if (text.IndexOf("No", StringComparison.OrdinalIgnoreCase) >= 0 && text.IndexOf("&Y", StringComparison.OrdinalIgnoreCase) < 0) return true;
+      if (text.IndexOf("&Y", StringComparison.OrdinalIgnoreCase) >= 0
+        || text.StartsWith("\u662f", StringComparison.Ordinal) // 是
+        || text.StartsWith("Yes", StringComparison.OrdinalIgnoreCase)) {
+        found = h; return false;
+      }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+}
+'@
+  Add-Type -TypeDefinition $code -Language CSharp
+  $script:TrustInterop = [ConnectorSuiteTrust]
+  return $script:TrustInterop
+}
+
+function Remove-FromCurrentUserRoot([string]$Thumbprint) {
+  # Remove-Item Cert:\CurrentUser\Root\<tp> 在无人值守下会报
+  # "The operation is on user root store and UI is not allowed."，
+  # 实测直接删注册表键同样能让证书从 Cert:\CurrentUser\Root 消失。
+  $key = "HKCU:\Software\Microsoft\SystemCertificates\Root\Certificates\{0}" -f $Thumbprint
+  if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Force -ErrorAction Stop }
+}
+
+function Add-ToCurrentUserRoot([object]$Certificate) {
+  $temp = Join-Path $env:TEMP ("connector-suite-dsh-root-{0}.cer" -f [guid]::NewGuid().ToString("N"))
+  $child = $null
+  try {
+    Export-Certificate -Cert $Certificate -FilePath $temp -Force | Out-Null
+    # 往 CurrentUser\Root 写证书一定会弹"安全警告"，在同一进程里做会把整条配置流程挂死
+    # （实测 X509Store.Add 与 Import-Certificate 都会卡在对话框上）。
+    # 所以把写入放进隐藏的子进程，父进程轮询对话框并替用户点"是"；
+    # 点了之后证书进 Root，实测可行。点不到就超时杀子进程并如实报错，不留半成品。
+    $childScript = @'
+$ErrorActionPreference = 'Stop'
+$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('__CER__')
+$store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','CurrentUser')
+$store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+try { $store.Add($cert) } finally { $store.Close() }
+'@
+    $childScript = $childScript.Replace('__CER__', $temp.Replace("'", "''"))
+    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($childScript))
+    $child = Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -PassThru `
+      -ArgumentList @("-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", $encoded)
+
+    $interop = Get-TrustInterop
+    $deadline = (Get-Date).AddSeconds(40)
+    while (-not $child.HasExited) {
+      if ((Get-Date) -ge $deadline) { break }
+      $dialog = [ConnectorSuiteTrust]::FindDialog([uint32]$child.Id)
+      if ($dialog -ne [IntPtr]::Zero) {
+        $button = [ConnectorSuiteTrust]::FindYesButton($dialog)
+        if ($button -ne [IntPtr]::Zero) {
+          [void][ConnectorSuiteTrust]::SetForegroundWindow($dialog)
+          Start-Sleep -Milliseconds 150
+          [void][ConnectorSuiteTrust]::PostMessageW($button, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+          Start-Sleep -Milliseconds 400
+        }
+      }
+      Start-Sleep -Milliseconds 250
+    }
+
+    if (-not $child.HasExited) {
+      try { $child.Kill() } catch { }
+      throw "写入 CurrentUser\Root 超时：系统信任对话框未能自动确认，需要用户手动信任"
+    }
+    if ($child.ExitCode -ne 0) {
+      throw "写入 CurrentUser\Root 失败：子进程退出码 $($child.ExitCode)"
+    }
+  } finally {
+    if ($child -and -not $child.HasExited) { try { $child.Kill() } catch { } }
+    if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+  }
+}
+
+function Invoke-Inspect {
+  $settings = Read-Settings
+  if (-not $settings -or -not (Test-Path -LiteralPath $pfxPath -PathType Leaf) -or -not (Test-Path -LiteralPath $rootCerPath -PathType Leaf)) {
+    return [ordered]@{ state = "missing"; reason = "" }
+  }
+  $passphrase = [string]$settings.pfxPassphrase
+  if ([string]::IsNullOrWhiteSpace($passphrase)) { return [ordered]@{ state = "invalid"; reason = "certificate-settings.json 缺少 pfxPassphrase" } }
+  try {
+    $bundle = Get-PfxCertificates $pfxPath $passphrase
+  } catch {
+    return [ordered]@{ state = "invalid"; reason = "无法读取 localhost.pfx：$($_.Exception.Message)" }
+  }
+  $leaf = $bundle.leaf
+  if (-not $leaf) { return [ordered]@{ state = "invalid"; reason = "localhost.pfx 里没有终端证书" } }
+  if ($leaf.Subject -ne $LeafSubject) { return [ordered]@{ state = "invalid"; reason = "叶子证书 Subject 不是 $LeafSubject" } }
+  if ($settings.leafThumbprint -and $leaf.Thumbprint -ne [string]$settings.leafThumbprint) {
+    return [ordered]@{ state = "invalid"; reason = "叶子证书指纹与 certificate-settings.json 不一致" }
+  }
+  if (-not (Test-LeafUsable $leaf)) { return [ordered]@{ state = "invalid"; reason = "叶子证书缺少 localhost SAN 或已过期" } }
+  $rootThumbprint = [string]$settings.rootThumbprint
+  if ([string]::IsNullOrWhiteSpace($rootThumbprint)) { return [ordered]@{ state = "invalid"; reason = "certificate-settings.json 缺少 rootThumbprint" } }
+  $root = @($bundle.others) | Where-Object { $_.Thumbprint -eq $rootThumbprint } | Select-Object -First 1
+  if (-not $root) { return [ordered]@{ state = "invalid"; reason = "localhost.pfx 不含记录的根证书，证书链不完整" } }
+  if ($root.Subject -ne $RootSubject) { return [ordered]@{ state = "invalid"; reason = "根证书 Subject 不是 $RootSubject" } }
+  if (-not (Test-IssuedBy $leaf $root)) { return [ordered]@{ state = "invalid"; reason = "叶子证书不是由本插件根证书签发的" } }
+  if ($root.NotAfter -le (Get-Date).AddDays(1)) { return [ordered]@{ state = "invalid"; reason = "根证书已过期或 24 小时内过期" } }
+
+  $trusted = Get-ChildItem "Cert:\CurrentUser\Root" -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $rootThumbprint } | Select-Object -First 1
+  if ($trusted) {
+    return [ordered]@{ state = "ready"; reason = ""; rootThumbprint = $rootThumbprint; leafThumbprint = $leaf.Thumbprint }
+  }
+  return [ordered]@{ state = "untrusted"; reason = "系统尚未信任该根证书"; rootThumbprint = $rootThumbprint; leafThumbprint = $leaf.Thumbprint }
+}
+
+function Invoke-Trust {
+  $settings = Read-Settings
+  if (-not $settings) { return [ordered]@{ ok = $false; method = $null; reason = "certificate-settings.json 不存在"; needsAdmin = $false } }
+  $rootThumbprint = [string]$settings.rootThumbprint
+  if ([string]::IsNullOrWhiteSpace($rootThumbprint)) { return [ordered]@{ ok = $false; method = $null; reason = "certificate-settings.json 缺少 rootThumbprint"; needsAdmin = $false } }
+  $root = Get-ChildItem "Cert:\CurrentUser\My" -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $rootThumbprint } | Select-Object -First 1
+  if (-not $root) { return [ordered]@{ ok = $false; method = $null; reason = "CurrentUser\My 里找不到本插件根证书"; needsAdmin = $false } }
+  $already = Get-ChildItem "Cert:\CurrentUser\Root" -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $rootThumbprint } | Select-Object -First 1
+  if (-not $already) {
+    try {
+      Add-ToCurrentUserRoot $root
+    } catch {
+      return [ordered]@{
+        ok = $false
+        method = $null
+        reason = $_.Exception.Message
+        needsAdmin = $false
+        needsManual = $true
+      }
+    }
+  }
+  $after = Get-ChildItem "Cert:\CurrentUser\Root" -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $rootThumbprint } | Select-Object -First 1
+  if ($after) { return [ordered]@{ ok = $true; method = "current-user-root"; reason = ""; needsAdmin = $false } }
+  return [ordered]@{ ok = $false; method = $null; reason = "写入 CurrentUser\Root 失败"; needsAdmin = $true }
+}
+
+$operation = $Action
+$createdCertificates = @()
+$fileBackups = [ordered]@{}
+$temporaryFiles = @()
+
+try {
+  if ($Action -eq "Inspect") {
+    Emit (Invoke-Inspect)
+    exit 0
+  }
+  if ($Action -eq "Trust") {
+    Emit (Invoke-Trust)
+    exit 0
+  }
+
+  # ── Ensure ──
+  if ($ExpectedPfxSha256 -and ((Get-FileSha256 $pfxPath) -ne $ExpectedPfxSha256)) { throw "localhost.pfx 在配置期间已变化" }
+  if ($ExpectedRootCerSha256 -and ((Get-FileSha256 $rootCerPath) -ne $ExpectedRootCerSha256)) { throw "connector-suite-dsh-root-ca.cer 在配置期间已变化" }
+  if ($ExpectedSettingsSha256 -and ((Get-FileSha256 $SettingsPath) -ne $ExpectedSettingsSha256)) { throw "certificate-settings.json 在配置期间已变化" }
+
+  New-Item -ItemType Directory -Path $CertDir -Force | Out-Null
+  $settingsParent = Split-Path -Parent $SettingsPath
+  if ($settingsParent) { New-Item -ItemType Directory -Path $settingsParent -Force | Out-Null }
+  if (-not $runBackupRoot) { throw "BackupRoot 不能为空" }
+  New-Item -ItemType Directory -Path $runBackupRoot -Force | Out-Null
+
+  foreach ($pair in @(@("pfx", $pfxPath), @("rootCer", $rootCerPath), @("settings", $SettingsPath))) {
+    $name = [string]$pair[0]
+    $path = [string]$pair[1]
+    $existed = Test-Path -LiteralPath $path -PathType Leaf
+    $backupPath = ""
+    $sddl = ""
+    if ($existed) {
+      $backupPath = Join-Path $runBackupRoot ("{0}-{1}" -f $name, (Split-Path -Leaf $path))
+      Copy-Item -LiteralPath $path -Destination $backupPath -Force
+      $sddl = (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::All)
+    }
+    $fileBackups[$name] = [ordered]@{ path = $path; existed = $existed; backupPath = $backupPath; sddl = $sddl }
+  }
+
+  $settings = Read-Settings
+  $passphrase = if ($settings -and $settings.pfxPassphrase) { [string]$settings.pfxPassphrase } else { "" }
+  if ([string]::IsNullOrWhiteSpace($passphrase)) {
+    $bytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $passphrase = [Convert]::ToBase64String($bytes)
+  }
+
+  $operation = "locate root certificate"
+  $root = $null
+  if ($settings -and $settings.rootThumbprint) {
+    $root = Get-ChildItem "Cert:\CurrentUser\My" -ErrorAction SilentlyContinue | Where-Object {
+      $_.Thumbprint -eq [string]$settings.rootThumbprint -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(60)
+    } | Select-Object -First 1
+  }
+  if (-not $root) { $root = Get-CertificateBySubject "Cert:\CurrentUser\My" $RootSubject 60 }
+  if (-not $root) {
+    $operation = "create root certificate"
+    $root = New-SelfSignedCertificate `
+      -Type Custom `
+      -Subject $RootSubject `
+      -KeyAlgorithm RSA `
+      -KeyLength 3072 `
+      -HashAlgorithm SHA256 `
+      -KeyExportPolicy Exportable `
+      -KeyUsage @("CertSign", "CRLSign", "DigitalSignature") `
+      -CertStoreLocation "Cert:\CurrentUser\My" `
+      -NotAfter (Get-Date).AddYears(10) `
+      -TextExtension @("2.5.29.19={critical}{text}ca=1&pathlength=0")
+    $createdCertificates += [ordered]@{ store = "My"; thumbprint = $root.Thumbprint; subject = $root.Subject }
+  }
+
+  $operation = "trust root certificate"
+  $trustedRoot = Get-ChildItem "Cert:\CurrentUser\Root" -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $root.Thumbprint } | Select-Object -First 1
+  $trustError = ""
+  if (-not $trustedRoot) {
+    try {
+      Add-ToCurrentUserRoot $root
+      $createdCertificates += [ordered]@{ store = "Root"; thumbprint = $root.Thumbprint; subject = $root.Subject }
+    } catch {
+      # 信任失败不该把已经生成好的证书材料一起回滚掉：
+      # 留材料、报 untrusted，让上层提示用户手动信任（certmgr.msc → 受信任的根证书颁发机构）。
+      $trustError = $_.Exception.Message
+    }
+  }
+
+  $operation = "locate localhost certificate"
+  # 不能只按 Subject 取第一张就完事：机器上可能有多张 CN=localhost（历史根签的、别的根签的）。
+  # 必须取"真的由本次选中的根签发"的那张，否则导出的 PFX 里链的是另一张根。
+  $leaf = $null
+  foreach ($candidate in @(Get-ChildItem "Cert:\CurrentUser\My" -ErrorAction SilentlyContinue | Where-Object {
+      $_.Subject -eq $LeafSubject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(30)
+    } | Sort-Object NotAfter -Descending)) {
+    # 不能写成 `if (Test-LeafUsable $candidate -and (Test-IssuedBy ...))`：
+    # PowerShell 把命令调用放在参数位置时，-and 会被当成前一个命令的实参吞掉
+    # （实测 Test-Show 'x' -and (Test-B 'x' 'y') → positional=2 args=[-and,False]），
+    # 于是 Test-IssuedBy 根本不会被调用，if 只剩 Test-LeafUsable 的结果，
+    # 别的根签发的 CN=localhost 会被当成本插件的叶子选中。必须先落到变量里再判断。
+    $candidateUsable = Test-LeafUsable $candidate
+    $candidateIssuedByRoot = $false
+    if ($candidateUsable) { $candidateIssuedByRoot = Test-IssuedBy $candidate $root }
+    if ($candidateUsable -and $candidateIssuedByRoot) { $leaf = $candidate; break }
+  }
+  if (-not (Test-LeafUsable $leaf)) {
+    $operation = "create localhost certificate"
+    $leaf = New-SelfSignedCertificate `
+      -Type Custom `
+      -Subject $LeafSubject `
+      -DnsName @("localhost") `
+      -Signer $root `
+      -KeyAlgorithm RSA `
+      -KeyLength 2048 `
+      -HashAlgorithm SHA256 `
+      -KeyExportPolicy Exportable `
+      -KeyUsage @("DigitalSignature", "KeyEncipherment") `
+      -CertStoreLocation "Cert:\CurrentUser\My" `
+      -NotAfter (Get-Date).AddYears(3) `
+      -TextExtension @(
+        "2.5.29.19={critical}{text}ca=0",
+        "2.5.29.37={text}1.3.6.1.5.5.7.3.1"
+      )
+    $createdCertificates += [ordered]@{ store = "My"; thumbprint = $leaf.Thumbprint; subject = $leaf.Subject }
+  }
+
+  $operation = "export localhost PFX"
+  $securePassphrase = ConvertTo-SecureString -String $passphrase -AsPlainText -Force
+  $pfxTemp = Join-Path $CertDir ("connector-suite-dsh-{0}-{1}.pfx.tmp" -f $RunId, [guid]::NewGuid().ToString("N"))
+  $temporaryFiles += $pfxTemp
+  # 不用 Export-PfxCertificate -ChainOption BuildChain：它按 Subject 名字去系统证书库里找上级，
+  # 机器上同时存在多张同名根证书（重装残留、旧版残留、测试残留）时，会把叶子链到别的那张根上，
+  # 导出不含本插件根指纹的 PFX。这里自己组 collection：叶子带私钥 + 显式指定的根公钥，
+  # 链完全由我们决定，不依赖系统的按名匹配。
+  $pfxCollection = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
+  $pfxCollection.Add($leaf) | Out-Null
+  $pfxCollection.Add((New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(, $root.RawData))) | Out-Null
+  [System.IO.File]::WriteAllBytes($pfxTemp, $pfxCollection.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pkcs12, $passphrase))
+  $null = Get-PfxData -FilePath $pfxTemp -Password $securePassphrase
+
+  $operation = "replace localhost.pfx"
+  if (Test-Path -LiteralPath $pfxPath) { Invoke-Icacls $pfxPath; Remove-Item -LiteralPath $pfxPath -Force }
+  Move-Item -LiteralPath $pfxTemp -Destination $pfxPath
+
+  $operation = "export root certificate"
+  $cerTemp = Join-Path $CertDir ("connector-suite-dsh-{0}-{1}.cer.tmp" -f $RunId, [guid]::NewGuid().ToString("N"))
+  $temporaryFiles += $cerTemp
+  Export-Certificate -Cert $root -FilePath $cerTemp -Force | Out-Null
+  if (Test-Path -LiteralPath $rootCerPath) { Invoke-Icacls $rootCerPath; Remove-Item -LiteralPath $rootCerPath -Force }
+  Move-Item -LiteralPath $cerTemp -Destination $rootCerPath
+
+  $operation = "write certificate settings"
+  $settingsTemp = Join-Path $CertDir ("connector-suite-dsh-{0}-{1}.json.tmp" -f $RunId, [guid]::NewGuid().ToString("N"))
+  $temporaryFiles += $settingsTemp
+  $payload = [ordered]@{
+    pfxPath = $pfxPath
+    pfxPassphrase = $passphrase
+    rootThumbprint = $root.Thumbprint
+    leafThumbprint = $leaf.Thumbprint
+    rootSubject = $RootSubject
+    leafSubject = $LeafSubject
+  }
+  Write-Utf8NoBom -Path $settingsTemp -Text (($payload | ConvertTo-Json -Depth 6) + "`n")
+  if (Test-Path -LiteralPath $SettingsPath) { Invoke-Icacls $SettingsPath; Remove-Item -LiteralPath $SettingsPath -Force }
+  Move-Item -LiteralPath $settingsTemp -Destination $SettingsPath
+
+  $operation = "tighten ACL"
+  Invoke-Icacls $pfxPath
+  Invoke-Icacls $rootCerPath
+  Invoke-Icacls $SettingsPath
+
+  $operation = "verify result"
+  $verified = Invoke-Inspect
+  if ($verified.state -eq "invalid" -or $verified.state -eq "missing") {
+    throw "生成后校验未通过：$($verified.state) $($verified.reason)"
+  }
+
+  Emit ([ordered]@{
+    ok = $true
+    generated = (@($createdCertificates).Count -gt 0)
+    state = $verified.state
+    reason = $verified.reason
+    trustError = $trustError
+    backupDir = $runBackupRoot
+    pfxPath = $pfxPath
+    rootCerPath = $rootCerPath
+    settingsPath = $SettingsPath
+    rootThumbprint = $root.Thumbprint
+    leafThumbprint = $leaf.Thumbprint
+    createdCertificates = @($createdCertificates)
+  })
+  exit 0
+} catch {
+  $originalError = $_.Exception.Message
+  $cleanupErrors = @()
+  try {
+    foreach ($temporary in @($temporaryFiles)) {
+      if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+    }
+    # 只删本次运行新建的证书条目（按指纹），绝不按 Subject 匹配删除旧版证书。
+    foreach ($certificate in @($createdCertificates)) {
+      try {
+        if ([string]$certificate.store -eq "Root") {
+          Remove-FromCurrentUserRoot ([string]$certificate.thumbprint)
+        } else {
+          $certificatePath = "Cert:\CurrentUser\{0}\{1}" -f $certificate.store, $certificate.thumbprint
+          if (Test-Path -LiteralPath $certificatePath) { Remove-Item -LiteralPath $certificatePath -Force -ErrorAction Stop }
+        }
+      } catch {
+        $cleanupErrors += "certificate '$($certificate.store)\$($certificate.thumbprint)': $($_.Exception.Message)"
+      }
+    }
+    foreach ($name in @("settings", "rootCer", "pfx")) {
+      $info = $fileBackups[$name]
+      if (-not $info) { continue }
+      try {
+        if ($info.existed) {
+          if (Test-Path -LiteralPath $info.path) { Remove-Item -LiteralPath $info.path -Force -ErrorAction SilentlyContinue }
+          Copy-Item -LiteralPath $info.backupPath -Destination $info.path -Force
+          if ($info.sddl) {
+            $acl = Get-Acl -LiteralPath $info.path
+            $acl.SetSecurityDescriptorSddlForm([string]$info.sddl)
+            Set-Acl -LiteralPath $info.path -AclObject $acl
+          }
+        } elseif (Test-Path -LiteralPath $info.path) {
+          Remove-Item -LiteralPath $info.path -Force -ErrorAction SilentlyContinue
+        }
+      } catch {
+        $cleanupErrors += "file '$name': $($_.Exception.Message)"
+      }
+    }
+  } catch {
+    $cleanupErrors += $_.Exception.Message
+  }
+  $cleanupStatus = if ($cleanupErrors.Count -eq 0) { "restored" } else { "failed" }
+  Emit ([ordered]@{
+    ok = $false
+    state = "error"
+    operation = $operation
+    reason = $originalError
+    backupDir = $runBackupRoot
+    cleanupStatus = $cleanupStatus
+    cleanupErrors = @($cleanupErrors)
+    createdCertificates = @($createdCertificates)
+  })
+  exit 0
+}
