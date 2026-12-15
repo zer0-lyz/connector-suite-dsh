@@ -70,7 +70,7 @@ const call = (path, { method = 'POST', body = {}, admit, state } = {}) => handle
 
 console.log('路由清单');
 
-await test('面板接口清单固定为九条', () => {
+await test('面板接口清单固定为十条', () => {
   assert.deepEqual(PANE_ROUTES, [
     ['pane/status', ['GET']],
     ['pane/documents', ['POST']],
@@ -79,6 +79,7 @@ await test('面板接口清单固定为九条', () => {
     ['pane/unbind', ['POST']],
     ['pane/setup/check', ['GET']],
     ['pane/setup/run', ['POST']],
+    ['pane/setup/trust', ['POST']],
     ['pane/wps-setup/check', ['GET']],
     ['pane/wps-setup/run', ['POST']],
   ]);
@@ -324,7 +325,7 @@ await test('检查接口：清单存在但 HTTPS 未启动时不能报告就绪'
 await test('检查接口：证书存在但系统不认时 needsTrust 为 true', async () => {
   const res = await setupCall('/api/connector/pane/setup/check', {
     method: 'GET',
-    setup: { inspectSetup: async () => fakeStatus({ certificate: { state: 'untrusted', reason: '系统尚未信任该证书' } }) },
+    setup: { inspectSetup: async () => fakeStatus({ certificate: { state: 'untrusted', reason: '系统尚未信任该证书', rootThumbprint: 'AABBCCDDEEFF00112233445566778899AABBCCDD' } }) },
   });
   const body = await res.json();
   assert.equal(body.ready, false);
@@ -332,6 +333,18 @@ await test('检查接口：证书存在但系统不认时 needsTrust 为 true', 
   // untrusted 不等于证书坏了，面板要区分这两件事，给不同的说法
   assert.equal(body.certificate.needsTrust, true);
   assert.equal(body.certificate.reason, '系统尚未信任该证书');
+  // 面板要能把这个指纹原样显示给用户核验，再原样回传；没有它就不该给「信任根证书」按钮。
+  assert.equal(body.certificate.rootThumbprint, 'AABBCCDDEEFF00112233445566778899AABBCCDD');
+});
+
+await test('检查接口：拿不到根证书指纹时如实返回 null，不编造', async () => {
+  const res = await setupCall('/api/connector/pane/setup/check', {
+    method: 'GET',
+    setup: { inspectSetup: async () => fakeStatus({ certificate: { state: 'untrusted', reason: '没读到指纹' } }) },
+  });
+  const body = await res.json();
+  assert.equal(body.certificate.needsTrust, true);
+  assert.equal(body.certificate.rootThumbprint, null);
 });
 
 await test('检查接口：Office 只装了一半时 ready 为 false 并报出比例', async () => {
@@ -353,6 +366,26 @@ await test('检查接口：WPS 没注册时 ready 为 false', async () => {
   const body = await res.json();
   assert.equal(body.ready, false);
   assert.equal(body.wps.ok, false);
+});
+
+await test('检查接口：WPS 已注册但组件这次没加载时 needsRestart 为 true', async () => {
+  const res = await setupCall('/api/connector/pane/setup/check', {
+    method: 'GET',
+    setup: { inspectSetup: async () => fakeStatus({ wps: { registered: true, loaded: { wps: true, et: false } } }) },
+  });
+  const body = await res.json();
+  // 注册成立不等于这次启动真的加载了：面板要给「重启 WPS」这一步，而不是笼统报「已注册」。
+  assert.equal(body.wps.ok, true);
+  assert.equal(body.wps.needsRestart, true);
+});
+
+await test('检查接口：WPS 两个组件都加载了时 needsRestart 为 false', async () => {
+  const res = await setupCall('/api/connector/pane/setup/check', {
+    method: 'GET',
+    setup: { inspectSetup: async () => fakeStatus({ wps: { registered: true, loaded: { wps: true, et: true } } }) },
+  });
+  const body = await res.json();
+  assert.equal(body.wps.needsRestart, false);
 });
 
 await test('检查接口只读：不调用执行函数', async () => {
@@ -461,6 +494,174 @@ await test('配置接口同样过 DSH 安全检查', async () => {
   assert.equal(res.status, 403);
   const body = await res.json();
   assert.equal(body.error.code, 'FORBIDDEN');
+});
+
+console.log('HTTPS 监听重试');
+
+await test('执行接口：非 dryRun 之后在进程内重试 HTTPS 监听，并把结果带回来', async () => {
+  let retried = 0;
+  const res = await handlePaneFetch(
+    new Request('http://127.0.0.1/api/connector/pane/setup/run', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
+    }),
+    {
+      state: { fixedPort: 40260, httpsPort: 40261, retryHttps: async () => { retried += 1; return { ok: true, port: 40261 }; } },
+      setup: {
+        loadManifestText: async () => '<Id>ABC</Id>',
+        inspectSetup: async () => fakeStatus(),
+        runSetup: async () => ({ ok: true, steps: [{ step: '证书', changed: true, note: '已生成' }], manual: [] }),
+      },
+    },
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(retried, 1, '配置写完之后要重试一次监听，否则用户必须重启插件');
+  assert.deepEqual(body.httpsRetry, { ok: true, port: 40261 });
+});
+
+await test('执行接口：dryRun 不重试监听（预览不碰任何监听状态）', async () => {
+  let retried = 0;
+  await handlePaneFetch(
+    new Request('http://127.0.0.1/api/connector/pane/setup/run', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ dryRun: true }),
+    }),
+    {
+      state: { fixedPort: 40260, httpsPort: 40261, retryHttps: async () => { retried += 1; return { ok: true }; } },
+      setup: {
+        loadManifestText: async () => '<Id>ABC</Id>',
+        inspectSetup: async () => fakeStatus(),
+        runSetup: async () => ({ ok: true, dryRun: true, steps: [], manual: [] }),
+      },
+    },
+  );
+  assert.equal(retried, 0);
+});
+
+await test('执行接口：监听重试抛错不能把整份配置结果吃掉', async () => {
+  const res = await handlePaneFetch(
+    new Request('http://127.0.0.1/api/connector/pane/setup/run', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
+    }),
+    {
+      state: { fixedPort: 40260, httpsPort: 40261, retryHttps: async () => { throw new Error('EADDRINUSE'); } },
+      setup: {
+        loadManifestText: async () => '<Id>ABC</Id>',
+        inspectSetup: async () => fakeStatus(),
+        runSetup: async () => ({ ok: true, steps: [], manual: ['还差一步'] }),
+      },
+    },
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.httpsRetry.ok, false);
+  assert.match(body.httpsRetry.reason, /EADDRINUSE/);
+  // 配置本身写成了，结果和手工步骤必须还在，面板才说得出下一步。
+  assert.deepEqual(body.manual, ['还差一步']);
+});
+
+console.log('信任根证书');
+
+const trustCall = (body, { state, setup } = {}) => handlePaneFetch(
+  new Request('http://127.0.0.1/api/connector/pane/setup/trust', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  }),
+  { state: state || readyState(), setup },
+);
+
+await test('信任接口：指纹原样传给后端，并在信任后重试监听', async () => {
+  let seen = null;
+  let retried = 0;
+  const res = await trustCall(
+    { thumbprint: 'AABBCCDDEEFF00112233445566778899AABBCCDD' },
+    {
+      state: { fixedPort: 40260, httpsPort: null, retryHttps: async () => { retried += 1; return { ok: true, port: 40261 }; } },
+      setup: {
+        loadManifestText: async () => '<Id>ABC</Id>',
+        inspectSetup: async () => fakeStatus(),
+        trustRootCert: async (opts) => { seen = opts; return { ok: true, method: 'current-user-root', alreadyTrusted: false }; },
+      },
+    },
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(seen.thumbprint, 'AABBCCDDEEFF00112233445566778899AABBCCDD', '指纹必须原样回传，不能被面板或路由改写');
+  assert.equal(body.ok, true);
+  assert.equal(retried, 1, '信任之后证书链才完整，监听要重试一次');
+  assert.equal(body.summary.certificate.ok, true);
+});
+
+await test('信任接口：写失败时如实返回原因，且不重试监听', async () => {
+  let retried = 0;
+  const res = await trustCall(
+    { thumbprint: 'AABBCCDDEEFF00112233445566778899AABBCCDD' },
+    {
+      state: { fixedPort: 40260, httpsPort: 40261, retryHttps: async () => { retried += 1; return { ok: true }; } },
+      setup: {
+        loadManifestText: async () => '<Id>ABC</Id>',
+        inspectSetup: async () => fakeStatus({ certificate: { state: 'untrusted', reason: '没写成' } }),
+        trustRootCert: async () => ({ ok: false, reason: '写入 CurrentUser\\Root 失败', needsAdmin: false }),
+      },
+    },
+  );
+  const body = await res.json();
+  assert.equal(body.ok, false);
+  assert.match(body.reason, /CurrentUser/);
+  assert.equal(retried, 0, '没写成就别重试监听');
+  assert.equal(body.summary.certificate.needsTrust, true);
+});
+
+await test('信任接口：没给指纹就不许动根存储', async () => {
+  let called = false;
+  const res = await trustCall(
+    {},
+    {
+      setup: {
+        loadManifestText: async () => '<Id>ABC</Id>',
+        inspectSetup: async () => fakeStatus(),
+        trustRootCert: async () => { called = true; return { ok: true }; },
+      },
+    },
+  );
+  // 面板没给指纹时后端自己也该拒绝；这里只断言「路由没有替调用方补一个指纹」。
+  const body = await res.json();
+  assert.equal(typeof body.ok, 'boolean');
+  assert.equal(called, false, '路由不该自己生成指纹去信任');
+});
+
+await test('信任接口同样过 DSH 安全检查', async () => {
+  const res = await handlePaneFetch(
+    new Request('http://127.0.0.1/api/connector/pane/setup/trust', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ thumbprint: 'AABBCCDDEEFF00112233445566778899AABBCCDD' }),
+    }),
+    {
+      admit: () => 403,
+      state: {},
+      setup: {
+        loadManifestText: async () => '<Id>ABC</Id>',
+        inspectSetup: async () => fakeStatus(),
+        trustRootCert: async () => { throw new Error('不该被执行'); },
+      },
+    },
+  );
+  assert.equal(res.status, 403);
+  assert.equal((await res.json()).error.code, 'FORBIDDEN');
+});
+
+await test('信任接口：清单读不到也要能信任（信任与 Office 清单无关）', async () => {
+  const res = await trustCall(
+    { thumbprint: 'AABBCCDDEEFF00112233445566778899AABBCCDD' },
+    {
+      setup: {
+        loadManifestText: async () => { throw new Error('清单文件不存在'); },
+        inspectSetup: async () => fakeStatus(),
+        trustRootCert: async () => ({ ok: true, method: 'current-user-root', alreadyTrusted: true }),
+      },
+    },
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.alreadyTrusted, true);
 });
 
 console.log('WPS 专用配置');
