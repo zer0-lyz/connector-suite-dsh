@@ -14,7 +14,7 @@ test('DSH WPS identity and cache markers are distinct and consistent', async () 
   assert.match(ribbon, /id="btnShowDshConnectorPane"/);
   assert.doesNotMatch(ribbon, /id="wpsConnectorTab"/);
   assert.match(pane, /<title>Connector Suite DSH<\/title>/);
-  assert.match(main, /WPS_CONNECTOR_CLIENT_VERSION = "0\.2\.4"/);
+  assert.match(main, /WPS_CONNECTOR_CLIENT_VERSION = "0\.2\.6"/);
   for (const html of [pane, runtime]) {
     const versions = [...html.matchAll(/<script src="[^"?]+\?v=([^"]+)"/g)].map(m => m[1]);
     assert.ok(versions.length >= 2);
