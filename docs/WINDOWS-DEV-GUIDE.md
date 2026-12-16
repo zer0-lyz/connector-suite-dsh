@@ -33,7 +33,7 @@
 
 - **证书脚本必须带 UTF-8 BOM。** Windows PowerShell 5.1 用 `-File` 跑脚本时按 ANSI(GBK) 解码；脚本里有中文却没有 BOM，会把多字节序列解成乱码，其中碰巧出现的引号会让整份脚本解析失败，报出来的是「无法调用 Windows 证书脚本：…意外的标记 '}'」而不是任何业务错误。`test/windows-cert-script-encoding.test.mjs` 把 BOM 和「PowerShell 能解析」两条都钉死了，**用编辑工具重写这个 .ps1 时注意别把 BOM 抹掉**（实测本机前 3 字节为 `239,187,191`）。
 - **PowerShell 不认反斜杠转义双引号。** 脚本里写 `"{\"ok\":true}"` 会解析失败，于是「回滚」「收尾清理」变成"发了命令但什么都没做"，而且没人发现。JSON 一律用单引号包（`PS_OK_LINE`），并且**回滚/清理之后必须用独立进程回读注册表来断言，不信返回值**（`test/setup-office-registry-windows.test.mjs` 每条都这么做）。
-- **往 `Cert:\CurrentUser\Root` 写证书必弹"安全警告"。** 同进程内做（`X509Store.Add` 或 `Import-Certificate`）会把整条配置流程挂死。实现是：隐藏子进程里写入 + 父进程用 `Add-Type` 的 `ConnectorSuiteTrust`（`EnumWindows`/`FindYesButton`/`PostMessageW 0x00F5`）轮询替用户点"是"，40 秒超时杀子进程并如实报错。
+- **往 `Cert:\CurrentUser\Root` 写证书会弹"安全警告"。** 同进程内做（`X509Store.Add` 或 `Import-Certificate`）会把整条配置流程挂死；历史实现曾用隐藏子进程 + `ConnectorSuiteTrust` 自动点"是"，该逻辑已删除（`test/windows-cert-script-consent.test.mjs` 禁止恢复）。当前实现：脚本调用 `certutil.exe -user -addstore -f Root <rootCerPath>`（只写当前用户存储；新路径尚未在真实 Windows 上复跑，是否弹确认框以实机为准），写入前后核对指纹并用 .NET `X509Store` 回读；面板的「我已核验指纹」→「确认信任」路径额外要求调用方回传与 `certificate-settings.json` 一致的 SHA-1 指纹。
 - **`Remove-Item Cert:\CurrentUser\Root\<tp>` 在无人值守下会报** `The operation is on user root store and UI is not allowed.`。回滚改为直接删注册表键 `HKCU:\Software\Microsoft\SystemCertificates\Root\Certificates\<tp>`（真机实测有效）。**清理证书只能按指纹差集删，绝不能按 Subject 删**——会误删旧版 Office Connector 的证书。
 - **PS 5.1 的 `[System.Security.Cryptography.RSA]` 没有 `ExportPkcs8PrivateKey` / `ExportPkcs1PrivateKey`**，从 PFX 导 PKCS#8 PEM 走不通。这就是证书物料只用 PFX 的原因。
 - **脚本永远 `exit 0`，结果走 stdout 的 base64(JSON)**，避免控制台代码页把中文路径弄成乱码。调用侧取最后一行非空输出再 base64 解码。
@@ -91,7 +91,7 @@ node --test          # 裸命令，Windows / macOS 都用这个
 **没有验证的（不要在对外描述里当成已验证）**：
 
 1. **本插件清单在 Office 真正打开加载项后是否进入 `Wef\…\Manifests`** —— 全目录搜 `d3b27f09` 无结果，当时 Office 没运行。已验证的只是清单就位、注册表已写、HTTPS 侧 `/api/health` 与 `/addin/taskpane.html` 都 200。
-2. **Office/WPS 加载项本身是否还需要用户在界面手动点一次确认** —— 没验证到。证书信任那一步是自动替点的。
+2. **Office/WPS 加载项本身是否还需要用户在界面手动点一次确认** —— 没验证到。证书信任不再自动替点；Windows 上由 `certutil -user -addstore` 写入当前用户根存储（这条新路径尚未在真实 Windows 上复跑）。
 3. **macOS 侧没有在 macOS 真机上跑过回归** —— Windows 侧那台机器没有 macOS，只做了逐行文本比对，**没有执行验证**。合并后请在 macOS 上跑一次 `node --test` 再下结论。
 4. **非管理员机器上无法构造文件/目录符号链接**，只验证了 junction。
 5. `openssl` 不在 Windows 的 PATH 上，所以 macOS 那套 openssl 证书链路在 Windows 上完全不走；反过来说 Windows 的 PowerShell 证书链路在 macOS 上也不走。

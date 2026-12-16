@@ -168,7 +168,7 @@ async function mount({ setupPayload, statusPayload, calls = [] }) {
 }
 
 const THUMB = 'AABBCCDDEEFF00112233445566778899AABBCCDD';
-const statusPayload = { ok: true, version: '0.2.7', bridges: [] };
+const statusPayload = { ok: true, version: '0.2.8', bridges: [] };
 
 const untrustedSetup = (certificate) => ({
   ok: true,

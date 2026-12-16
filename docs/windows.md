@@ -66,9 +66,9 @@ function isSameOrInside(child, parent) {
 本机 `openssl` 不在 PATH 上，且 Windows PowerShell 5.1 的 `[System.Security.Cryptography.RSA]` 没有 `ExportPkcs8PrivateKey` / `ExportPkcs1PrivateKey`，从 PFX 导 PKCS#8 PEM 走不通。所以：
 
 - 证书物料**只用 PFX**，不导 PEM。`localhost.pfx` + `connector-suite-dsh-root-ca.cer` + `certificate-settings.json`（含 PFX 口令）。
-- 证书**由 PowerShell 生成**（`New-SelfSignedCertificate` → `Cert:\CurrentUser\My`），Node 只负责编排、校验、回滚。脚本是 `scripts/windows/connector-suite-cert.ps1`，支持 `-Action Inspect|Ensure|Trust`。
+- 证书**由 PowerShell 生成**（`New-SelfSignedCertificate` → `Cert:\CurrentUser\My`），Node 只负责编排、校验、回滚。脚本是 `scripts/windows/connector-suite-cert.ps1`，支持 `-Action Inspect|Ensure|Trust|TrustConfirmed|Probe`。
 - 信任写 `Cert:\CurrentUser\Root`，**不需要管理员**。
-- Windows 根证书信任可能触发系统安全警告。**自动点击警告的逻辑已删除**；用户须自行核验根证书指纹，确认可信后手动信任，不应自动代用户确认。手动信任后，重新运行完整配置，并重启 DSH。
+- Windows 上不再自动点击任何系统安全警告（历史 `ConnectorSuiteTrust` 逻辑已删除）。一键配置时由脚本调用 `certutil -user -addstore -f Root <导出根证书>` 写入当前用户根存储（该新路径尚未在真实 Windows 上复跑，是否弹确认框以实机为准），写完用 .NET `X509Store` 回读；面板另提供「我已核验指纹」→「确认信任」两步确认路径（`TrustConfirmed`，要求回传指纹与 `certificate-settings.json` 一致）。用户核验 SHA-1 指纹后确认，或按面板给出的 `certutil` 命令手动信任；信任后重新运行完整配置并重启 DSH。
 - `trustCert` 失败只记 `trustError`，不回滚已生成的证书材料；`Ensure` 整体失败时按本次记录的指纹删掉新建证书（Root 走删注册表键 `HKCU:\Software\Microsoft\SystemCertificates\Root\Certificates\<thumbprint>`，因为无人值守时 `Remove-Item Cert:\CurrentUser\Root` 会报 "The operation is on user root store and UI is not allowed."），并按备份 + SDDL 还原文件，输出 `cleanupStatus: restored|failed`。
 
 ### D. XML 校验：不依赖 xmllint
@@ -103,7 +103,7 @@ macOS 分支（`pbpaste` / `pbcopy`）**逐字保留**。Windows 用 `powershell
 
 ### H. 测试
 
-- `test/setup-full-integration-windows.test.mjs` 覆盖真实证书生成、信任、清单写入和 WPS 注册；该链路已在真实 Windows 宿主上验证通过。CI 里的自动化用例仍是隔离环境的模拟，不等于实机证据。
+- `test/setup-full-integration-windows.test.mjs` 覆盖真实证书生成、信任、清单写入和 WPS 注册；该文件当前整体 `skip`（真实证书存储共享，缺少逐条归属清理保证）。CI 里的自动化用例仍是隔离环境的模拟，不等于实机证据；`certutil -user -addstore` 这条信任路径尚未在真实 Windows 上重新跑过。
 - 新增 `test/setup-office-registry-windows.test.mjs`：Office 注册表写入与回读。
 - 新增 `test/windows-cert-script-encoding.test.mjs`：证书脚本带 UTF-8 BOM，且能被 Windows PowerShell 解析。
 - `test/state-isolation.test.mjs`、`test/setup.test.mjs`、`test/setup-wps-isolation.test.js` 同步调整。
@@ -114,9 +114,9 @@ macOS 分支（`pbpaste` / `pbcopy`）**逐字保留**。Windows 用 `powershell
 |---|---|---|
 | 1 | Office sideload 目录 | `%LOCALAPPDATA%\Microsoft\Office\16.0\Wef\` 确实存在，Office 16.0.20625.20174 x64。**但单靠目录不够**：Office 是读 `HKCU\SOFTWARE\Microsoft\Office\16.0\Wef\Developer`，「值名 = 清单 `<Id>`、值 = 清单绝对路径」。所以本插件把清单放在自己的 `%LOCALAPPDATA%\connector-suite-dsh\addin\connector-suite-dsh.xml`，再用注册表指向它——不写 `Wef` 目录本身。注册表实测已有本插件的 `d3b27f09-502e-4677-a0e9-906c2b135de5` 与旧版的 `4A8F2D9A-…` 两条并存。 |
 | 2 | WPS 注册目录与格式 | `%APPDATA%\kingsoft\wps\jsaddons`，与 macOS **同构**：`publish.xml`（`<jsplugins>/<jspluginonline>`）+ `authaddin.json`（`et` / `wps` 两段，每段有 `namelist` 用 `;` 分隔键名）。WPS 自己还会维护 `jsaddinblockhost.ini`。旧版条目 `wps_connector_*_v7` 指向 `http://127.0.0.1:3891`，本插件条目指向 `http://127.0.0.1:40260`。 |
-| 3 | 证书信任命令与是否提权 | 历史版本曾验证写 `Cert:\CurrentUser\Root` 不需要管理员；自动点击安全警告的逻辑已删除，当前须由用户核验指纹并手动信任。 |
+| 3 | 证书信任命令与是否提权 | 历史版本曾验证写 `Cert:\CurrentUser\Root` 不需要管理员；当前由脚本调用 `certutil -user -addstore -f Root` 写入当前用户根存储，面板提供核验指纹后的「确认信任」两步确认；该新路径尚未在真实 Windows 上重新验证。 |
 | 4 | `openssl` 是否可得 | **不在 PATH 上**。所以证书改由 PowerShell 生成，物料用 PFX。 |
-| 5 | 加载项信任是否要手动点一次 | 根证书须由用户核验指纹后手动信任（见 C）。**Office/WPS 侧加载项本身是否还需要用户在界面手动确认一次，没有验证到**（见文末）。 |
+| 5 | 加载项信任是否要手动点一次 | 根证书由用户核验指纹后确认信任（见 C）。**Office/WPS 侧加载项本身是否还需要用户在界面手动确认一次，没有验证到**（见文末）。 |
 | 6 | `homedir()` 与环境变量 | `os.homedir()` = `C:\Users\10326`；`LOCALAPPDATA` = `C:\Users\10326\AppData\Local`；`APPDATA` = `C:\Users\10326\AppData\Roaming`；`process.platform` = `win32`；`path.sep` = `\`。符合预期。 |
 
 ### 额外实机事实
@@ -173,7 +173,7 @@ node --test          # 裸命令；必须用裸命令，glob 形式会漏掉根�
 另外三条实测结论（写脚本时容易踩）：
 
 - `Get-ChildItem Cert:\… | Select-Object -First 1` 这类**早终止管道**在 Certificate provider 上会假阴性（证书明明在 Root 里，管道却取到 `$null`），同一进程里 .NET `X509Store` 读取稳定正确（实测 root=38 / my=13 连续多轮一致）。所以读路径一律走 .NET。
-- 历史版本曾用隐藏子进程写入并自动点击根证书安全警告；该自动点击逻辑已删除。用户须核验指纹并手动信任。回滚删根曾使用注册表键 `HKCU:\Software\Microsoft\SystemCertificates\Root\Certificates\<指纹>`（`Remove-Item Cert:\CurrentUser\Root` 无人值守报 `The operation is on user root store and UI is not allowed.`）。
+- 历史版本曾用隐藏子进程写入并自动点击根证书安全警告；该自动点击逻辑已删除。当前信任写入走 `certutil.exe -user -addstore -f Root <导出根证书>`（写当前用户根存储；新路径尚未在真实 Windows 上复跑），写入前后都核对指纹并用 .NET 回读；面板的「确认信任」路径要求用户先核验指纹。回滚删根曾使用注册表键 `HKCU:\Software\Microsoft\SystemCertificates\Root\Certificates\<指纹>`（`Remove-Item Cert:\CurrentUser\Root` 无人值守报 `The operation is on user root store and UI is not allowed.`）。
 - `PSModulePath` 不全时，**`Get-Command` 会骗人**：它能列出 `ConvertTo-SecureString`，真正调用才报 `CouldNotAutoloadMatchingModule`。判断模块可用必须显式 `Import-Module` 并捕获失败，不能用 `Get-Command` 探测。
 
 ## 五、未验证 / 已知限制
