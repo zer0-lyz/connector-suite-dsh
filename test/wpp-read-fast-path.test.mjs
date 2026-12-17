@@ -5,8 +5,10 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../assets/wps-addin/main.js', import.meta.url), 'utf8');
 
-function runtime({ texts = ['第一段', '第二段', '第三段'], contentText = null, count = null, format = {}, maths = null } = {}) {
+function runtime({ texts = ['第一段', '第二段', '第三段'], contentText = null, count = null, format = {}, maths = null, structure = {} } = {}) {
   const state = { contentTextReads: 0, itemCalls: 0, paragraphFormatGets: [] };
+  const counts = { tables: 0, omaths: 0, fields: 0, revisions: 0, ...structure };
+  const collection = (value) => (value === null ? undefined : { Count: value });
   const rawContent = contentText ?? texts.map((text) => text + '\r').join('');
   const ranges = texts.map((text, index) => {
     const pf = new Proxy(format, {
@@ -38,13 +40,15 @@ function runtime({ texts = ['第一段', '第二段', '第三段'], contentText 
   };
   const document = {
     Paragraphs: paragraphs,
-    Tables: { Count: 0 },
+    Tables: collection(counts.tables),
+    OMaths: collection(counts.omaths),
+    Fields: collection(counts.fields),
+    Revisions: collection(counts.revisions),
     Content: {
       get Text() { state.contentTextReads += 1; return rawContent; },
       Start: 0,
     },
     Range: (start = 0, end = rawContent.length) => ({ Text: rawContent.slice(start, end), Start: start, End: end }),
-    Revisions: { Count: 0 },
     TrackRevisions: false,
   };
   if (maths) {
@@ -63,17 +67,19 @@ function runtime({ texts = ['第一段', '第二段', '第三段'], contentText 
   return { state, run };
 }
 
-test('wpp.list_paragraphs reads Content.Text once for text-only field requests', () => {
+test('wpp.list_paragraphs reads Content.Text once and only samples native paragraphs for text-only field requests', () => {
   const r = runtime();
   const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "text", "preview"], startIndex: 2, endIndex: 3, maxCount: 10 })');
   assert.equal(out.__error, undefined, JSON.stringify(out));
   assert.equal(out.fastPath, true);
+  assert.equal(out.fastPathProof.samplingIsDetectionOnly, true);
   assert.deepEqual(out.paragraphs, [
     { index: 2, text: '第二段', preview: '第二段' },
     { index: 3, text: '第三段', preview: '第三段' },
   ]);
   assert.equal(r.state.contentTextReads, 1);
-  assert.equal(r.state.itemCalls, 0);
+  assert.ok(r.state.itemCalls >= 1);
+  assert.ok(r.state.itemCalls <= out.fastPathProof.sampledIndexes.length);
 });
 
 test('wpp.list_paragraphs falls back per-paragraph when Content.Text splits disagree with Count', () => {
@@ -81,20 +87,21 @@ test('wpp.list_paragraphs falls back per-paragraph when Content.Text splits disa
   const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "text"], maxCount: 10 })');
   assert.equal(out.__error, undefined, JSON.stringify(out));
   assert.equal(out.fastPath, false);
+  assert.equal(out.fallbackReason, 'split-count-mismatch:2!=3');
   assert.equal(out.paragraphs.length, 3);
-  assert.equal(r.state.itemCalls, 4);
+  assert.ok(r.state.itemCalls >= 3);
 });
 
-test('wpp.list_paragraphs keeps trailing empty host paragraphs omitted from Content.Text', () => {
+test('wpp.list_paragraphs refuses the split instead of padding trailing empty host paragraphs', () => {
   const r = runtime({ texts: ['第一段', '第二段', ''], contentText: '第一段\r第二段\r', count: 3 });
-  const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "paragraphCount", "text"], startIndex: 2, endIndex: 3, maxCount: 10 })');
+  const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "paragraphCount", "text", "indexSource"], startIndex: 2, endIndex: 3, maxCount: 10 })');
   assert.equal(out.__error, undefined, JSON.stringify(out));
-  assert.equal(out.fastPath, true);
+  assert.equal(out.fastPath, false);
+  assert.equal(out.fallbackReason, 'split-count-mismatch:2!=3');
   assert.deepEqual(out.paragraphs, [
-    { index: 2, paragraphCount: 3, text: '第二段' },
-    { index: 3, paragraphCount: 3, text: '' },
+    { index: 2, paragraphCount: 3, text: '第二段', indexSource: 'native' },
+    { index: 3, paragraphCount: 3, text: '', indexSource: 'native' },
   ]);
-  assert.equal(r.state.contentTextReads, 1);
 });
 
 test('wpp.list_paragraphs never uses the text fast path when range data is requested', () => {
@@ -106,60 +113,56 @@ test('wpp.list_paragraphs never uses the text fast path when range data is reque
   assert.ok(out.paragraphs[0].range);
 });
 
-test('wpp.list_paragraphs fast path drops table row-end markers whose split adds phantom paragraphs', () => {
+test('wpp.list_paragraphs refuses the split when Content.Text carries table cell markers', () => {
   const r = runtime({
     contentText: '第一段\r\x07第二段\r\x07\r\x07第三段\r',
     count: 3,
   });
-  const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "text"], maxCount: 10 })');
+  const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "text", "indexSource"], maxCount: 10 })');
   assert.equal(out.__error, undefined, JSON.stringify(out));
-  assert.equal(out.fastPath, true);
+  assert.equal(out.fastPath, false);
+  assert.equal(out.fallbackReason, 'unsupported-structure:control-characters');
   assert.deepEqual(out.paragraphs.map((p) => p.text), ['第一段', '第二段', '第三段']);
-  assert.equal(r.state.contentTextReads, 1);
-  assert.equal(r.state.itemCalls, 0);
+  assert.ok(out.paragraphs.every((p) => p.indexSource === 'native'));
 });
 
 test('wpp.list_paragraphs reports why the fast path was skipped when all splits disagree', () => {
   const r = runtime({ contentText: '第一段\r第二段\r', count: 3 });
   const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "text"], maxCount: 10 })');
   assert.equal(out.fastPath, false);
-  assert.match(out.fastPathReason, /split-count-mismatch/);
+  assert.equal(out.fastPathReason, 'split-count-mismatch:2!=3');
+  assert.equal(out.fallbackReason, out.fastPathReason);
 });
 
-test('wpp.list_paragraphs keeps line breaks inside OMML formulas within one paragraph', () => {
+test('wpp.list_paragraphs refuses the split when the document contains OMML formulas', () => {
   const contentText = '第一段\r第二段\r公式\r内部\r结束\r第三段\r';
   const mathStart = contentText.indexOf('公式');
   const mathEnd = contentText.indexOf('结束') + '结束'.length;
-  const r = runtime({ contentText, count: 4, maths: [[mathStart, mathEnd]] });
-  const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "text"], maxCount: 10 })');
+  const r = runtime({ texts: ['第一段', '第二段', '公式\n内部\n结束', '第三段'], contentText, count: 4, maths: [[mathStart, mathEnd]] });
+  const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "text", "indexSource"], maxCount: 10 })');
   assert.equal(out.__error, undefined, JSON.stringify(out));
-  assert.equal(out.fastPath, true);
+  assert.equal(out.fastPath, false);
+  assert.equal(out.fallbackReason, 'unsupported-structure:omaths:1');
   assert.deepEqual(out.paragraphs.map((p) => p.text), ['第一段', '第二段', '公式\n内部\n结束', '第三段']);
-  assert.equal(r.state.itemCalls, 0);
+  assert.ok(out.paragraphs.every((p) => p.indexSource === 'native'));
 });
 
-test('wpp.list_paragraphs keeps the paragraph mark when an OMath range includes it', () => {
-  const contentText = '第一段\r公式\r内部\r结束\r第三段\r';
-  const mathStart = contentText.indexOf('公式');
-  const mathEnd = contentText.indexOf('\r', contentText.indexOf('结束')) + 1;
-  const r = runtime({ contentText, count: 3, maths: [[mathStart, mathEnd]] });
-  const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "text"], maxCount: 10 })');
+test('wpp.list_paragraphs refuses the split when the document has no Fields collection', () => {
+  const r = runtime({ structure: { fields: null } });
+  const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "text", "indexSource"], maxCount: 10 })');
   assert.equal(out.__error, undefined, JSON.stringify(out));
-  assert.equal(out.fastPath, true);
-  assert.deepEqual(out.paragraphs.map((p) => p.text), ['第一段', '公式\n内部\n结束', '第三段']);
-  assert.equal(r.state.itemCalls, 0);
+  assert.equal(out.fastPath, false);
+  assert.equal(out.fallbackReason, 'unprovable-structure:fields-unavailable');
+  assert.deepEqual(out.paragraphs.map((p) => p.text), ['第一段', '第二段', '第三段']);
 });
 
-test('wpp.list_paragraphs keeps both edge paragraph marks when an OMath range includes them', () => {
-  const contentText = '第一段\r公式\r内部\r结束\r第三段\r';
-  const mathStart = contentText.indexOf('\r', contentText.indexOf('第一段'));
-  const mathEnd = contentText.indexOf('\r', contentText.indexOf('结束')) + 1;
-  const r = runtime({ contentText, count: 3, maths: [[mathStart, mathEnd]] });
-  const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "text"], maxCount: 10 })');
+test('wpp.list_paragraphs refuses the split when the document carries tracked revisions', () => {
+  const r = runtime({ structure: { revisions: 2 } });
+  const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "text", "indexSource"], maxCount: 10 })');
   assert.equal(out.__error, undefined, JSON.stringify(out));
-  assert.equal(out.fastPath, true);
-  assert.deepEqual(out.paragraphs.map((p) => p.text), ['第一段', '公式\n内部\n结束', '第三段']);
-  assert.equal(r.state.itemCalls, 0);
+  assert.equal(out.fastPath, false);
+  assert.equal(out.fallbackReason, 'unsupported-structure:revisions:2');
+  assert.deepEqual(out.paragraphs.map((p) => p.text), ['第一段', '第二段', '第三段']);
 });
 
 test('wpp.replace_text_batch verifies against normalized coordinates when native offsets include control markers', () => {
@@ -203,10 +206,43 @@ test('wpp.replace_text_batch verifies against normalized coordinates when native
     Range(start, end) { return makeRange(start, end); },
     Revisions: { Count: 0 },
     TrackRevisions: true,
+    Activate() { app.ActiveDocument = document; },
+  };
+  // The revision gate probes a throwaway document to prove that the final
+  // visible text can be read back while TrackRevisions is on.
+  const makeTempDocument = () => {
+    const temp = { raw: '', trackRevisions: false };
+    const tempRange = (start, end) => ({
+      _start: start,
+      _end: end,
+      get Start() { return this._start; },
+      get End() { return this._end; },
+      get Text() { return temp.raw.slice(this._start, this._end); },
+      set Text(value) {
+        temp.raw = temp.raw.slice(0, this._start) + value + temp.raw.slice(this._end);
+        this._end = this._start + value.length;
+      },
+      Duplicate() { return tempRange(this._start, this._end); },
+    });
+    return {
+      get Content() { return tempRange(0, temp.raw.length); },
+      Range: tempRange,
+      Revisions: { Count: 0 },
+      get TrackRevisions() { return temp.trackRevisions; },
+      set TrackRevisions(value) { temp.trackRevisions = Boolean(value); },
+      Saved: true,
+      Close() { temp.closed = true; },
+      Activate() {},
+    };
+  };
+  const app = {
+    ActiveDocument: document,
+    ActiveWindow: { View: {} },
+    Documents: { Add() { const temp = makeTempDocument(); app.ActiveDocument = temp; return temp; } },
   };
   const context = vm.createContext({ location: { origin: 'http://127.0.0.1:40260' }, console: { error() {} }, setTimeout, clearTimeout, crypto: { randomUUID: () => 'uuid' } });
   vm.runInContext(source, context);
-  context.Application = { ActiveDocument: document, ActiveWindow: { View: {} } };
+  context.Application = app;
   const run = (code) => JSON.parse(vm.runInContext(`(() => { try { return JSON.stringify(${code}); } catch (error) { return JSON.stringify({ __error: true, code: error.code, message: error.message, details: error.details }); } })()`, context));
 
   const out = run('wpsConnectorWppReplaceTextBatch({ items: [{ findText: "目标一", replaceText: "1．目标一" }, { findText: "目标二", replaceText: "11．目标二" }], verifyAfterBatch: true })');
@@ -216,7 +252,10 @@ test('wpp.replace_text_batch verifies against normalized coordinates when native
   assert.equal(out.verification.checkedCount, 2);
   assert.equal(out.verification.mismatchCount, 0);
   assert.equal(out.blocksOk, true);
-  assert.equal(out.trackChangesTemporarilyDisabled, true);
+  assert.equal(out.trackChangesTemporarilyDisabled, undefined);
+  assert.equal(out.revisionMode.trackChangesBefore, true);
+  assert.equal(out.revisionMode.trackChangesAfter, true);
+  assert.equal(out.revisionMode.modeChanged, false);
   assert.equal(document.TrackRevisions, true);
   assert.equal(doc.raw, '开头\r\x071．目标一\r\x07\r\x0711．目标二\r结尾\r');
 });

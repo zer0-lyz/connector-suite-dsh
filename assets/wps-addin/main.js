@@ -22,6 +22,11 @@ const WPS_CONNECTOR_HEARTBEAT_INTERVAL_MS = 2000;
 // Keep transport liveness comfortably below the bridge offline threshold.
 const WPS_CONNECTOR_WPP_HEARTBEAT_INTERVAL_MS = 10000;
 const WPS_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS = 5000;
+// 长轮询：服务端在 waitMs 内有命令就立刻返回，没有就挂起到超时。
+// 客户端超时必须大于 waitMs，否则会自己把等待中的请求掐断。
+const WPS_CONNECTOR_POLL_WAIT_MS = 20000;
+const WPS_CONNECTOR_POLL_WAKE_DELAY_MS = 50;
+const WPS_CONNECTOR_POLL_MIN_INTERVAL_MS = 250;
 const WPS_CONNECTOR_AUTOSTART_DELAY_MS = 3000;
 const WPS_CONNECTOR_IDENTITY_REFRESH_INTERVAL_MS = 15000;
 // 报"还开着哪些文档"的间隔。文档开关都要靠它才能在面板上反映出来。
@@ -40,6 +45,29 @@ let wpsConnectorHeartbeatTimer = null;
 let wpsConnectorPollInFlight = false;
 let wpsConnectorHeartbeatInFlight = false;
 let wpsConnectorFastPollUntil = 0;
+// 轮询观测：只记计数与延迟，不记命令内容，用来对照"改前/改后"的空转次数。
+const wpsConnectorPollStats = {
+  nextRequests: 0,
+  immediateReturns: 0,
+  waitedReturns: 0,
+  busyReturns: 0,
+  commandsHandled: 0,
+  wakeCount: 0,
+  wakeLatencyMsSum: 0,
+  wakeLatencyMsMax: 0,
+  errors: 0,
+  skippedInFlight: 0,
+};
+function wpsConnectorPollStatsSnapshot() {
+  return {
+    ...wpsConnectorPollStats,
+    wakeLatencyMsAvg: wpsConnectorPollStats.wakeCount
+      ? Math.round(wpsConnectorPollStats.wakeLatencyMsSum / wpsConnectorPollStats.wakeCount)
+      : 0,
+  };
+}
+// 单会话单消费者：同一个会话同一时刻只允许挂一个 next 请求。
+const wpsConnectorPollInFlightSessions = new Set();
 let wpsConnectorStartPromise = null;
 let wpsConnectorAutoStartTimer = null;
 let wpsConnectorAutoStartScheduled = false;
@@ -725,6 +753,43 @@ function wpsConnectorSetMatrixProperty(range, prop, matrix) {
   return true;
 }
 
+// 公式整块赋值的能力与部分提交保护：
+// 第一次整块赋值失败即判定本平台不支持二维 Formula，之后直接走逐格兼容路径；
+// 失败后先读回判定是否已经部分提交，只补写未生效的格子，绝不整块重放。
+const wpsConnectorEtFormulaState = {
+  matrixSupported: null,
+  lastError: "",
+  matrixFailures: 0,
+  partialCommits: 0,
+  repairedCells: 0,
+  repairFailures: 0,
+  unverifiedFailures: 0,
+};
+function wpsConnectorEtFormulaDiagnosticsSnapshot() {
+  return { ...wpsConnectorEtFormulaState };
+}
+function wpsConnectorEtFormulaPendingCells(target, shape, r0, c0, height, width, rect) {
+  let actual;
+  try {
+    const raw = wpsConnectorMember(target, "Formula") || wpsConnectorMember(target, "FormulaLocal");
+    actual = wpsConnectorNormalizeValues(raw);
+  } catch {
+    // 读回也失败：无法判定是否已部分提交，交给调用方按"未写入"处理，不盲目重放。
+    return null;
+  }
+  const pending = [];
+  for (let r = 0; r < height; r += 1) {
+    const actualRow = Array.isArray(actual[r]) ? actual[r] : [];
+    for (let c = 0; c < width; c += 1) {
+      const expected = rect[r][c];
+      if (!(typeof expected === "string" && expected.trim())) continue;
+      if (wpsConnectorEtNormalizeFormulaText(expected) === wpsConnectorEtNormalizeFormulaText(actualRow[c])) continue;
+      pending.push({ row: shape.row + r0 + r, column: shape.column + c0 + c, formula: expected });
+    }
+  }
+  return pending;
+}
+
 function wpsConnectorApplyFormulaMatrix(sheet, range, formulas) {
   if (!formulas) return false;
   const matrix = wpsConnectorNormalizeValues(formulas);
@@ -747,18 +812,48 @@ function wpsConnectorApplyFormulaMatrix(sheet, range, formulas) {
       rect.push(row);
     }
     const target = height === 1 && width === 1 ? sheet.Range(start) : sheet.Range(`${start}:${end}`);
-    try {
-      // One COM property set for the whole contiguous rectangle (dense fill or a formula column).
-      target.Formula = height === 1 && width === 1 ? rect[0][0] : rect;
-      return true;
-    } catch {
-      for (let r = r0; r < r0 + height; r += 1) {
-        for (let c = c0; c < c0 + width; c += 1) {
+    if (wpsConnectorEtFormulaState.matrixSupported !== false) {
+      try {
+        // One COM property set for the whole contiguous rectangle (dense fill or a formula column).
+        target.Formula = height === 1 && width === 1 ? rect[0][0] : rect;
+        wpsConnectorEtFormulaState.matrixSupported = true;
+        return true;
+      } catch (error) {
+        wpsConnectorEtFormulaState.matrixSupported = false;
+        wpsConnectorEtFormulaState.matrixFailures += 1;
+        wpsConnectorEtFormulaState.lastError = String(error?.message || error);
+        const pending = wpsConnectorEtFormulaPendingCells(target, shape, r0, c0, height, width, rect);
+        if (pending === null) {
+          wpsConnectorEtFormulaState.unverifiedFailures += 1;
+          return false;
+        }
+        if (!pending.length) {
+          // 整块赋值其实已经全部生效，只是宿主报了错：不重放。
+          wpsConnectorEtFormulaState.partialCommits += 1;
+          return true;
+        }
+        for (const cell of pending) {
+          try {
+            sheet.Range(wpsConnectorA1(cell.row, cell.column)).Formula = cell.formula;
+            wpsConnectorEtFormulaState.repairedCells += 1;
+          } catch {
+            wpsConnectorEtFormulaState.repairFailures += 1;
+          }
+        }
+        return true;
+      }
+    }
+    // 已知本平台不支持二维赋值：直接走逐格兼容路径，不再重复试错。
+    for (let r = r0; r < r0 + height; r += 1) {
+      for (let c = c0; c < c0 + width; c += 1) {
+        try {
           sheet.Range(wpsConnectorA1(shape.row + r, shape.column + c)).Formula = rect[r - r0][c - c0];
+        } catch {
+          wpsConnectorEtFormulaState.repairFailures += 1;
         }
       }
-      return true;
     }
+    return true;
   };
   let applied = false;
   // Greedy maximal rectangles over non-empty formula cells: a 1000-row formula column becomes
@@ -919,15 +1014,20 @@ async function wpsConnectorHandshake() {
   return wpsConnectorHandshakePromise;
 }
 async function wpsConnectorRequest(path, options = {}) {
+  // timeoutMs 只给本次调用用，不转发给 fetch。
+  const { timeoutMs, ...fetchOptions } = options || {};
+  const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Number(timeoutMs)
+    : WPS_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS;
   const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const timeout = setTimeout(() => controller?.abort(), WPS_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller?.abort(), effectiveTimeoutMs);
   let response;
   const send = async (token) => {
     await wpsConnectorVerifyBridge();
-    const headers = { "content-type": "application/json", ...(options.headers || {}) };
+    const headers = { "content-type": "application/json", ...(fetchOptions.headers || {}) };
     if (token) headers["x-connector-token"] = token;
     return fetch(`${wpsConnectorBridgeUrl}${path}`, {
-      ...options,
+      ...fetchOptions,
       ...(controller ? { signal: controller.signal } : {}),
       headers,
     });
@@ -943,7 +1043,7 @@ async function wpsConnectorRequest(path, options = {}) {
     }
   } catch (error) {
     if (controller?.signal?.aborted) {
-      const timeoutError = new Error(`Bridge request timed out after ${WPS_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS}ms: ${path}`);
+      const timeoutError = new Error(`Bridge request timed out after ${effectiveTimeoutMs}ms: ${path}`);
       timeoutError.code = "BRIDGE_REQUEST_TIMEOUT";
       throw timeoutError;
     }
@@ -2219,7 +2319,27 @@ function wpsConnectorEtVerifyRange(input = {}) {
     }
   }
   const checks = { formulaErrors: errors.length === 0 };
-  return { host: "et", sheetName: String(wpsConnectorCall(sheet.Name) || input.sheetName || ""), address, ok: errors.length === 0, checks, formulaErrorCount: errors.length, formulaErrors: errors };
+  // 只匹配错误串不足以核对写入：给了期望值/期望公式就逐格比对。
+  const expectedValues = input.expectedValues !== undefined ? wpsConnectorRequireMatrix(input.expectedValues, "expectedValues") : null;
+  const expectedFormulas = input.expectedFormulas !== undefined ? wpsConnectorRequireMatrix(input.expectedFormulas, "expectedFormulas") : null;
+  const valueDiffs = expectedValues ? wpsConnectorEtCompareValueMatrix(expectedValues, values, "values", address) : [];
+  const formulaDiffs = expectedFormulas ? wpsConnectorEtCompareFormulaMatrix(expectedFormulas, formulas, address) : [];
+  if (expectedValues) checks.values = valueDiffs.length === 0;
+  if (expectedFormulas) checks.formulas = formulaDiffs.length === 0;
+  return {
+    host: "et",
+    sheetName: String(wpsConnectorCall(sheet.Name) || input.sheetName || ""),
+    address,
+    ok: errors.length === 0 && valueDiffs.length === 0 && formulaDiffs.length === 0,
+    checks,
+    formulaErrorCount: errors.length,
+    formulaErrors: errors,
+    valueMismatchCount: valueDiffs.length,
+    valueMismatches: valueDiffs,
+    formulaMismatchCount: formulaDiffs.length,
+    formulaMismatches: formulaDiffs,
+    truncated: valueDiffs.length >= 20 || formulaDiffs.length >= 20,
+  };
 }
 function wpsConnectorEtClearRange(input = {}) {
   const { range, address } = wpsConnectorRange(input);
@@ -2375,7 +2495,8 @@ function wpsConnectorEtWriteBlocks(input = {}) {
       results.push({ index, address: block.address, ok: true, steps });
     } catch (error) {
       const details = wpsConnectorErrorDetails(error, `block:${index}`);
-      results.push({ index, address: block.address || "", ok: false, error: details });
+      // 写后格式失败也要记录前一步已写：steps 必须保留。
+      results.push({ index, address: block.address || "", ok: false, steps, error: details });
       if (!input.continueOnError) break;
     }
   }
@@ -3126,6 +3247,12 @@ function wpsConnectorWppApplyParagraphFormatByIndexes(input = {}) {
   const fastPath = input.fastPath !== false && !dryRun;
   const grouped = fastPath ? wpsConnectorWppParagraphGroups(resolved.indexes) : [];
   const groupResults = new Map();
+  if (input.expectedTexts && typeof input.expectedTexts === "object") {
+    for (const paragraphIndex of resolved.indexes) {
+      const expected = input.expectedTexts[paragraphIndex] ?? input.expectedTexts[String(paragraphIndex)];
+      if (expected !== undefined) wpsConnectorWppAssertExpectedParagraphText(paragraphIndex, expected);
+    }
+  }
   for (const group of grouped) {
     const range = wpsConnectorWppCombinedParagraphRange(group);
     const applied = wpsConnectorWppApplyParagraphFormatToRange(range, format);
@@ -3359,6 +3486,58 @@ function wpsConnectorWppParagraphLightItem(index, options = {}) {
     styleName: wantStyle ? String(wpsConnectorSafeGet(range, "Style") || "") : "",
   };
 }
+const WPS_CONNECTOR_WPP_FAST_PATH_CONTROL = /[\x01\x07\x0b\x0c\x13\x14\x15]/;
+function wpsConnectorWppFastPathStructure(document) {
+  const collections = [["tables", "Tables"], ["omaths", "OMaths"], ["fields", "Fields"], ["revisions", "Revisions"]];
+  const counts = {};
+  for (const [name, member] of collections) {
+    const collection = wpsConnectorSafeGet(document, member);
+    if (collection === null || collection === undefined) return { ok: false, reason: `unprovable-structure:${name}-unavailable` };
+    const value = Number(wpsConnectorSafeGet(collection, "Count"));
+    if (!Number.isFinite(value)) return { ok: false, reason: `unprovable-structure:${name}-count-unavailable` };
+    counts[name] = value;
+    if (value !== 0) return { ok: false, reason: `unsupported-structure:${name}:${value}` };
+  }
+  return { ok: true, counts };
+}
+function wpsConnectorWppFastPathSampleIndexes(count, startIndex, endIndex) {
+  const picked = new Set();
+  const add = (value) => { if (Number.isInteger(value) && value >= 1 && value <= count) picked.add(value); };
+  add(1);
+  add(count);
+  add(startIndex);
+  add(endIndex);
+  const steps = Math.min(count, 6);
+  for (let i = 0; i < steps; i += 1) add(1 + Math.floor(((count - 1) * i) / Math.max(1, steps - 1)));
+  return [...picked].sort((a, b) => a - b);
+}
+function wpsConnectorWppFastPathProof({ document, paragraphs, count, raw, startIndex, endIndex }) {
+  const structure = wpsConnectorWppFastPathStructure(document);
+  if (!structure.ok) return { ok: false, reason: structure.reason };
+  if (WPS_CONNECTOR_WPP_FAST_PATH_CONTROL.test(raw)) return { ok: false, reason: "unsupported-structure:control-characters" };
+  const parts = raw.replace(/\r\n/g, "\r").split("\r");
+  if (parts.length && parts[parts.length - 1] === "") parts.pop();
+  if (parts.length !== count) return { ok: false, reason: `split-count-mismatch:${parts.length}!=${count}` };
+  const texts = parts.map((part) => wpsConnectorWppNormalizeRangeText(part));
+  const sampledIndexes = wpsConnectorWppFastPathSampleIndexes(count, startIndex, endIndex);
+  for (const index of sampledIndexes) {
+    let nativeText = null;
+    try { nativeText = wpsConnectorWppNormalizeRangeText(wpsConnectorCall(paragraphs.Item(index)?.Range?.Text) || ""); }
+    catch (error) { return { ok: false, reason: `boundary-read-failed:${index}:${error.message || String(error)}` }; }
+    const expected = texts[index - 1].replace(new RegExp("\\n+$", "g"), "");
+    const actual = nativeText.replace(new RegExp("\\n+$", "g"), "");
+    if (expected !== actual) return { ok: false, reason: `boundary-mismatch:${index}`, detail: { index, expected, actual } };
+  }
+  return { ok: true, texts, sampledIndexes, structure: structure.counts };
+}
+function wpsConnectorWppAssertExpectedParagraphText(index, expectedText) {
+  if (expectedText === undefined || expectedText === null) return null;
+  const item = wpsConnectorWppParagraphItem(index);
+  const expected = wpsConnectorWppNormalizeRangeText(String(expectedText)).replace(new RegExp("\\n+$", "g"), "");
+  if (item.text !== expected) wpsConnectorFail("PARAGRAPH_TEXT_MISMATCH", "Paragraph text no longer matches the expected original text; refusing to write by index.", { index: item.paragraphIndex, expectedText: expected, actualText: item.text });
+  return item;
+}
+
 function wpsConnectorWppListParagraphs(input = {}) {
   const started = Date.now();
   const paragraphs = wpsConnectorWppParagraphs();
@@ -3375,112 +3554,23 @@ function wpsConnectorWppListParagraphs(input = {}) {
   const includeFormatSummary = input.includeFormatSummary !== false;
   const fields = Array.isArray(input.fields) && input.fields.length ? input.fields : null;
   const fieldsNeedRange = Boolean(fields && (fields.includes("range") || rangeMode === "text" || fields.includes("normalizedStart") || fields.includes("normalizedEnd") || fields.includes("nativeStart") || fields.includes("nativeEnd")));
-  const fastFieldNames = new Set(["index", "paragraphIndex", "paragraphCount", "text", "preview"]);
+  const fastFieldNames = new Set(["index", "paragraphIndex", "paragraphCount", "text", "preview", "indexSource"]);
   const canFastPath = lightweight && fields && rangeMode !== "text" && !fieldsNeedRange && fields.every((field) => fastFieldNames.has(field));
   let fastPartTexts = null;
   let fastPathReason = null;
+  let fastPathProof = null;
   if (canFastPath) {
     try {
       const document = wpsConnectorApp().ActiveDocument;
       const content = document?.Content || document?.Range?.();
       const raw = String(wpsConnectorCall(content?.Text) || "");
-      // WPS counts paragraphs inside tables, while Content.Text interleaves \x07
-      // cell/row markers with \r. Try both the plain split and a marker-aware
-      // split that drops marker-only row-end fragments, and only accept a
-      // candidate whose paragraph count matches the host's Paragraphs.Count.
-      const base = raw.replace(/\r\n/g, "\r");
-      const flat = base.replace(/\x07/g, "").split("\r");
-      if (flat.length && flat[flat.length - 1] === "") flat.pop();
-      const markerAware = [];
-      for (const part of base.split("\r")) {
-        const stripped = part.replace(/\x07/g, "");
-        if (part !== "" && stripped === "") continue;
-        markerAware.push(stripped);
+      const proof = wpsConnectorWppFastPathProof({ document, paragraphs, count, raw, startIndex, endIndex });
+      if (proof.ok) {
+        fastPartTexts = proof.texts;
+        fastPathProof = { structure: proof.structure, sampledIndexes: proof.sampledIndexes, samplingIsDetectionOnly: true };
+      } else {
+        fastPathReason = proof.reason;
       }
-      if (markerAware.length && markerAware[markerAware.length - 1] === "") markerAware.pop();
-      // OMML equations split Content.Text at inner \r characters, but those
-      // breaks stay inside a single host paragraph. Exclude \r positions that
-      // fall inside document.OMaths ranges so the split matches Paragraphs.Count.
-      const mathCandidates = [];
-      const mathBreakCandidates = [];
-      const contentStart = Number(wpsConnectorSafeGet(content, "Start") || 0);
-      const normalized = wpsConnectorWppNormalizeRangeText(raw);
-      const mathProbe = wpsConnectorWppMathIntervals(document, contentStart, normalized);
-      const mathIntervals = Array.isArray(mathProbe?.intervals) ? mathProbe.intervals : null;
-      let mathReason = mathProbe?.reason || null;
-      if (mathIntervals) {
-        // A host OMath range may start or end on the paragraph mark rather
-        // than inside the formula. Those edge marks are real paragraph
-        // boundaries and must stay outside the merged math span.
-        const trimmedIntervals = mathIntervals.map(([rawStart, rawEnd]) => {
-          let start = rawStart;
-          let end = rawEnd;
-          while (start < end && normalized[start] === "\n") start += 1;
-          while (end > start && normalized[end - 1] === "\n") end -= 1;
-          return [start, end];
-        }).filter(([start, end]) => end > start);
-        const inMath = (position) => trimmedIntervals.some(([start, end]) => position >= start && position < end);
-        const merged = [];
-        let begin = 0;
-        for (let i = 0; i < normalized.length; i += 1) {
-          if (normalized[i] === "\n" && !inMath(i)) {
-            merged.push(normalized.slice(begin, i));
-            begin = i + 1;
-          }
-        }
-        merged.push(normalized.slice(begin));
-        if (merged.length && merged[merged.length - 1] === "") merged.pop();
-        mathCandidates.push(merged);
-      }
-      if (Array.isArray(mathProbe?.breaks) && mathProbe.breaks.length) {
-        const mathBreaks = new Set(mathProbe.breaks);
-        const mergedByFormulaText = [];
-        let begin = 0;
-        for (let i = 0; i < normalized.length; i += 1) {
-          if (normalized[i] === "\n" && !mathBreaks.has(i)) {
-            mergedByFormulaText.push(normalized.slice(begin, i));
-            begin = i + 1;
-          }
-        }
-        mergedByFormulaText.push(normalized.slice(begin));
-        if (mergedByFormulaText.length && mergedByFormulaText[mergedByFormulaText.length - 1] === "") mergedByFormulaText.pop();
-        mathBreakCandidates.push(mergedByFormulaText);
-      }
-      const candidates = [...mathBreakCandidates, ...mathCandidates, flat, markerAware];
-      const trailingEmptyCache = new Map();
-      for (const candidate of candidates) {
-        if (candidate.length === count) {
-          fastPartTexts = candidate.map((part) => wpsConnectorWppNormalizeRangeText(part));
-          break;
-        }
-        // Content.Text ends at the last paragraph mark and omits trailing
-        // empty paragraphs, while Paragraphs.Count still includes them.
-        // Only accept the shorter candidate when the missing host paragraphs
-        // are provably empty at the end of the document.
-        const missing = count - candidate.length;
-        if (missing > 0 && missing <= 20) {
-          if (trailingEmptyCache.has(missing)) {
-            if (trailingEmptyCache.get(missing)) {
-              fastPartTexts = candidate.concat(Array(missing).fill("")).map((part) => wpsConnectorWppNormalizeRangeText(part));
-              break;
-            }
-            continue;
-          }
-          let trailingEmpty = true;
-          try {
-            for (let k = count - missing + 1; k <= count; k += 1) {
-              const trailingText = wpsConnectorWppNormalizeRangeText(wpsConnectorCall(paragraphs.Item(k)?.Range?.Text) || "");
-              if (trailingText.trim() !== "") { trailingEmpty = false; break; }
-            }
-          } catch (error) { trailingEmpty = false; }
-          trailingEmptyCache.set(missing, trailingEmpty);
-          if (trailingEmpty) {
-            fastPartTexts = candidate.concat(Array(missing).fill("")).map((part) => wpsConnectorWppNormalizeRangeText(part));
-            break;
-          }
-        }
-      }
-      if (!fastPartTexts) fastPathReason = `split-count-mismatch:${candidates.map((c) => c.length).join("/")}!=${count}${mathReason ? `:${mathReason}` : ""}`;
     } catch (error) { fastPartTexts = null; fastPathReason = `text-read-failed:${error.message || String(error)}`; }
   }
   const items = [];
@@ -3492,7 +3582,7 @@ function wpsConnectorWppListParagraphs(input = {}) {
     try {
       if (fastPartTexts) {
         const fastText = fastPartTexts[i - 1].replace(new RegExp("\\n+$", "g"), "");
-        full = { index: i, paragraphIndex: i, paragraphCount: count, text: fastText, preview: fastText.slice(0, 240), range: null, styleName: "" };
+        full = { index: i, paragraphIndex: i, paragraphCount: count, text: fastText, preview: fastText.slice(0, 240), range: null, styleName: "", indexSource: "content-text-split" };
       } else {
         full = lightweight ? wpsConnectorWppParagraphLightItem(i, { fields, needRange: fieldsNeedRange }) : wpsConnectorWppParagraphItem(i);
       }
@@ -3506,7 +3596,7 @@ function wpsConnectorWppListParagraphs(input = {}) {
       if (start !== null && rangeEnd < start) continue;
       if (end !== null && rangeStart > end) continue;
     }
-    const item = { index: full.index, paragraphIndex: full.paragraphIndex, paragraphCount: full.paragraphCount, text: full.text, preview: full.preview, range: full.range, styleName: full.styleName, isInsideTable: full.isInsideTable, tableIndex: full.tableIndex, cellRow: full.cellRow, cellColumn: full.cellColumn };
+    const item = { index: full.index, paragraphIndex: full.paragraphIndex, paragraphCount: full.paragraphCount, text: full.text, preview: full.preview, range: full.range, styleName: full.styleName, isInsideTable: full.isInsideTable, tableIndex: full.tableIndex, cellRow: full.cellRow, cellColumn: full.cellColumn, indexSource: full.indexSource || "native" };
     if (includeFormatSummary && !lightweight) item.formatSummary = full.formatSummary;
     if (fields) {
       const light = {};
@@ -3526,7 +3616,7 @@ function wpsConnectorWppListParagraphs(input = {}) {
     }
   }
   const nextStartIndex = lastIndex < Math.min(count, endIndex) ? lastIndex + 1 : null;
-  return { host: "wpp", paragraphCount: count, count: items.length, startIndex, endIndex, maxCount, maxMs, elapsedMs: Date.now() - started, nextStartIndex, truncated: nextStartIndex !== null, stoppedByTimeout, lightweight, fastPath: Boolean(fastPartTexts), ...(fastPathReason ? { fastPathReason } : {}), paragraphs: items };
+  return { host: "wpp", paragraphCount: count, count: items.length, startIndex, endIndex, maxCount, maxMs, elapsedMs: Date.now() - started, nextStartIndex, truncated: nextStartIndex !== null, stoppedByTimeout, lightweight, fastPath: Boolean(fastPartTexts), ...(fastPathReason ? { fastPathReason, fallbackReason: fastPathReason } : {}), ...(fastPathProof ? { fastPathProof } : {}), paragraphs: items };
 }
 function wpsConnectorWppGetParagraphRange(input = {}) {
   const item = wpsConnectorWppParagraphItem(input.index);
@@ -3585,6 +3675,7 @@ function wpsConnectorWppEditableParagraphRange(index) {
 function wpsConnectorWppReplaceParagraph(input = {}) {
   if (input.text === undefined || input.text === null) wpsConnectorFail("INVALID_ARGUMENT", "text is required.", { field: "text" });
   const before = wpsConnectorWppParagraphItem(input.index);
+  if (input.expectedText !== undefined && input.expectedText !== null) wpsConnectorWppAssertExpectedParagraphText(input.index, input.expectedText);
   const { paragraphIndex, editRange } = wpsConnectorWppEditableParagraphRange(input.index);
   try { editRange.Text = String(input.text); } catch (error) { wpsConnectorFail("PARAGRAPH_REPLACE_FAILED", "WPS Writer failed to replace paragraph.", { index: paragraphIndex, hostMessage: error.message }); }
   const after = wpsConnectorWppParagraphItem(paragraphIndex);
@@ -3753,12 +3844,12 @@ function wpsConnectorWppTextTargets(input = {}) {
   const found = input.preferNormalized === true ? wpsConnectorWppFindText({ query, matchCase: input.matchCase, matchWholeWord: input.matchWholeWord, maxResults: input.maxResults || 1000 }) : wpsConnectorWppFindNativeText({ query, matchCase: input.matchCase, matchWholeWord: input.matchWholeWord, maxResults: input.maxResults || 1000 });
   if (!found.results.length) wpsConnectorFail("TEXT_NOT_FOUND", "Text not found: " + query, { query });
   const occurrence = input.occurrence === undefined ? "first" : input.occurrence;
-  if (occurrence === "all") return { query, targets: found.results };
-  if (occurrence === "last") return { query, targets: [found.results[found.results.length - 1]] };
-  if (occurrence === "first") return { query, targets: [found.results[0]] };
+  if (occurrence === "all") return { query, targets: found.results, count: found.results.length, truncated: found.truncated === true };
+  if (occurrence === "last") return { query, targets: [found.results[found.results.length - 1]], count: found.results.length, truncated: found.truncated === true };
+  if (occurrence === "first") return { query, targets: [found.results[0]], count: found.results.length, truncated: found.truncated === true };
   const wanted = occurrence === "index" ? wpsConnectorInteger(input.index, "index", 1) : wpsConnectorInteger(occurrence, "occurrence", 1);
   if (wanted > found.results.length) wpsConnectorFail("TEXT_NOT_FOUND", "Text occurrence not found: " + wanted, { query, occurrence: wanted, count: found.results.length });
-  return { query, targets: [found.results[wanted - 1]] };
+  return { query, targets: [found.results[wanted - 1]], count: found.results.length, truncated: found.truncated === true };
 }
 function wpsConnectorWppMathIntervals(document, contentStart, contentText = null) {
   try {
@@ -3818,44 +3909,235 @@ function wpsConnectorWppReplacementTargets(input = {}) {
   if (!findText) wpsConnectorFail("INVALID_ARGUMENT", "findText is required.", { field: "findText" });
   return wpsConnectorWppTextTargets(input).targets;
 }
+let wpsConnectorWppRevisionProbeCache = null;
+
+function wpsConnectorWppProbeFinalViewReadback(input = {}) {
+  const app = wpsConnectorApp();
+  const originalDocument = app?.ActiveDocument;
+  const cacheKey = String(wpsConnectorSafeGet(app, "Build") || wpsConnectorSafeGet(app, "Version") || "unknown");
+  if (input.forceRevisionProbe !== true && wpsConnectorWppRevisionProbeCache && wpsConnectorWppRevisionProbeCache.key === cacheKey) {
+    return { ...wpsConnectorWppRevisionProbeCache.result, cached: true };
+  }
+  const unsupported = (reason, extra = {}) => ({ supported: false, reason, probeText: "", readbackText: "", cacheKey, closed: false, restored: false, ...extra });
+  if (typeof originalDocument?.Activate !== "function") return unsupported("active-document-restore-unavailable");
+  let temp = null;
+  try { temp = app.Documents.Add(); } catch (error) { return unsupported(`temp-document-create-failed:${error.message || String(error)}`); }
+  if (!temp) return unsupported("temp-document-create-failed:empty");
+  const probeOriginal = "ZZPROBE-A";
+  const probeReplacement = "ZZPROBE-B";
+  let probe = null;
+  let closed = false;
+  let restored = false;
+  try {
+    temp.TrackRevisions = true;
+    const content = temp.Content || temp.Range?.();
+    if (!content) throw new Error("temp document content is not available");
+    content.Text = probeOriginal;
+    const baseline = wpsConnectorWppNormalizeRangeText(wpsConnectorCall(content.Text));
+    content.Text = probeReplacement;
+    const after = wpsConnectorWppNormalizeRangeText(wpsConnectorCall(content.Text));
+    probe = { baseline, after, supported: baseline.includes(probeOriginal) && after.includes(probeReplacement) && !after.includes(probeOriginal) };
+  } catch (error) {
+    probe = { baseline: "", after: "", supported: false, reason: `probe-write-failed:${error.message || String(error)}` };
+  } finally {
+    try { temp.Saved = true; } catch {}
+    try { temp.Close(0); closed = true; } catch { closed = false; }
+    try { originalDocument.Activate(); restored = true; } catch { restored = false; }
+  }
+  const result = probe.supported && closed && restored
+    ? { supported: true, reason: "probe-passed", probeText: probe.baseline, readbackText: probe.after, cacheKey, closed, restored }
+    : { supported: false, reason: probe.reason || (!closed ? "temp-close-failed" : !restored ? "active-document-restore-failed" : "probe-readback-unsupported"), probeText: probe.baseline || "", readbackText: probe.after || "", cacheKey, closed, restored };
+  wpsConnectorWppRevisionProbeCache = { key: cacheKey, result };
+  return { ...result, cached: false };
+}
+
+function wpsConnectorWppRequireVerifiableRevisionMode(input = {}) {
+  const revisionState = wpsConnectorWppRevisionState();
+  if (!revisionState.trackChangesState) {
+    return { tracking: false, probe: null, revisionState, readModel: () => wpsConnectorWppTextModel() };
+  }
+  const probe = wpsConnectorWppProbeFinalViewReadback(input);
+  if (!probe.supported) {
+    wpsConnectorFail("REVISION_VIEW_UNVERIFIABLE", "TrackRevisions is enabled and this host cannot read the final visible text after an edit, so the request was refused before any search or write.", { probe, revisionState });
+  }
+  return { tracking: true, probe, revisionState, readModel: () => wpsConnectorWppWithRevisionView("final", () => wpsConnectorWppTextModel()) };
+}
+
+function wpsConnectorWppCountOccurrences(text, needle, matchCase = false) {
+  const target = String(needle || "");
+  if (!target) return 0;
+  const haystack = matchCase ? String(text || "") : String(text || "").toLowerCase();
+  const wanted = matchCase ? target : target.toLowerCase();
+  let count = 0;
+  let cursor = 0;
+  for (;;) {
+    const index = haystack.indexOf(wanted, cursor);
+    if (index < 0) break;
+    count += 1;
+    cursor = index + wanted.length;
+  }
+  return count;
+}
+
+function wpsConnectorWppContextCheck(expectedText, actualText, start, end, radius = 20) {
+  const leftStart = Math.max(0, start - radius);
+  const rightEnd = Math.min(expectedText.length, end + radius);
+  const expectedLeft = expectedText.slice(leftStart, start);
+  const actualLeft = actualText.slice(leftStart, start);
+  const expectedRight = expectedText.slice(end, rightEnd);
+  const actualRight = actualText.slice(end, rightEnd);
+  return { leftStart, start, end, rightEnd, expectedLeft, actualLeft, expectedRight, actualRight, ok: expectedLeft === actualLeft && expectedRight === actualRight };
+}
+
+function wpsConnectorWppVerifyReplacements({ beforeText, applied = [], itemMeta = [], readModel, plannedCount = 0, afterRead = null }) {
+  const diffs = [];
+  const contextChecks = [];
+  const countChecks = [];
+  let mismatchCount = 0;
+  const pushDiff = (diff) => { mismatchCount += 1; if (diffs.length < 20) diffs.push(diff); };
+  const unknown = (code, message) => ({
+    status: "unknown", ok: false, expectedCount: plannedCount, checkedCount: 0, mismatchCount: 0,
+    diffs: [], truncated: false, contextChecks, countChecks, error: { code, message },
+  });
+  let expected = String(beforeText || "");
+  const inserted = [];
+  for (const entry of applied) {
+    const s = entry.normalizedStart;
+    const beforeNormalized = wpsConnectorWppNormalizeRangeText(entry.before);
+    const e = s + beforeNormalized.length;
+    if (!Number.isFinite(s) || !Number.isFinite(e)) return unknown("VERIFICATION_OFFSETS_UNAVAILABLE", `Replacement offsets are not available: start=${s}, end=${e}`);
+    if (s < 0 || e > expected.length || e < s) return unknown("VERIFICATION_OFFSETS_OUT_OF_BOUNDS", `Replacement offsets out of document bounds: start=${s}, end=${e}, length=${expected.length}`);
+    const replacementText = wpsConnectorWppNormalizeRangeText(entry.replaceText);
+    expected = expected.slice(0, s) + replacementText + expected.slice(e);
+    inserted.push({ entry, s, e, originalLength: e - s, beforeNormalized, replacementText });
+  }
+  let actual;
+  try { actual = readModel().text; } catch (error) {
+    return unknown(error.code || "VERIFICATION_READ_FAILED", error.message || String(error));
+  }
+  if (expected !== actual) {
+    let first = 0;
+    while (first < expected.length && first < actual.length && expected[first] === actual[first]) first += 1;
+    pushDiff({
+      field: "documentText", expectedLength: expected.length, actualLength: actual.length, firstDifference: first,
+      expectedPreview: expected.slice(Math.max(0, first - 20), first + 40),
+      actualPreview: actual.slice(Math.max(0, first - 20), first + 40),
+    });
+  }
+  const ascending = inserted.slice().sort((a, b) => a.s - b.s);
+  let shift = 0;
+  let checkedCount = 0;
+  for (const record of ascending) {
+    const finalStart = record.s + shift;
+    const finalEnd = finalStart + record.replacementText.length;
+    const finalText = actual.slice(finalStart, finalEnd);
+    const ok = finalText === record.replacementText;
+    checkedCount += 1;
+    if (!ok) pushDiff({ field: "item", itemIndex: record.entry.itemIndex, opId: record.entry.opId, finalStart, expected: record.replacementText, actual: finalText });
+    const context = wpsConnectorWppContextCheck(expected, actual, finalStart, finalEnd, 20);
+    contextChecks.push({ itemIndex: record.entry.itemIndex, opId: record.entry.opId, ok: context.ok, leftStart: context.leftStart, start: context.start, end: context.end, rightEnd: context.rightEnd, expectedLeft: context.expectedLeft, actualLeft: context.actualLeft, expectedRight: context.expectedRight, actualRight: context.actualRight });
+    if (!context.ok) pushDiff({ field: "context", itemIndex: record.entry.itemIndex, opId: record.entry.opId, finalStart, finalEnd, expectedLeft: context.expectedLeft, actualLeft: context.actualLeft, expectedRight: context.expectedRight, actualRight: context.actualRight });
+    if (record.replacementText !== record.beforeNormalized) {
+      const residual = actual.slice(finalStart, finalStart + record.beforeNormalized.length);
+      if (residual === record.beforeNormalized) pushDiff({ field: "targetResidual", itemIndex: record.entry.itemIndex, opId: record.entry.opId, finalStart, expected: record.beforeNormalized, actual: residual });
+    }
+    shift += record.replacementText.length - record.originalLength;
+  }
+  for (const meta of itemMeta) {
+    const beforeCount = wpsConnectorWppCountOccurrences(beforeText, meta.findText, meta.matchCase === true);
+    const expectedCountAfter = wpsConnectorWppCountOccurrences(expected, meta.findText, meta.matchCase === true);
+    const actualCountAfter = wpsConnectorWppCountOccurrences(actual, meta.findText, meta.matchCase === true);
+    const ok = expectedCountAfter === actualCountAfter;
+    countChecks.push({ itemIndex: meta.index, opId: meta.opId, findText: meta.findText, beforeCount, expectedCountAfter, actualCountAfter, ok });
+    if (!ok) pushDiff({ field: "count", itemIndex: meta.index, opId: meta.opId, findText: meta.findText, expected: expectedCountAfter, actual: actualCountAfter });
+  }
+  let anchorChecks;
+  if (typeof afterRead === "function") {
+    const extra = afterRead(expected, actual) || {};
+    for (const diff of extra.diffs || []) pushDiff(diff);
+    for (const check of extra.contextChecks || []) contextChecks.push(check);
+    for (const check of extra.countChecks || []) countChecks.push(check);
+    if (Array.isArray(extra.anchorChecks)) anchorChecks = extra.anchorChecks;
+  }
+  if (plannedCount > applied.length) pushDiff({ field: "unapplied", expected: plannedCount, actual: applied.length });
+  return {
+    status: mismatchCount === 0 ? "passed" : "mismatch",
+    ok: mismatchCount === 0,
+    expectedCount: plannedCount,
+    checkedCount,
+    mismatchCount,
+    diffs: diffs.slice(0, 20),
+    truncated: mismatchCount > 20,
+    contextChecks,
+    countChecks,
+    ...(anchorChecks ? { anchorChecks } : {}),
+  };
+}
+
 function wpsConnectorWppReplaceText(input = {}) {
   const replaceText = String(input.replaceText ?? "");
+  const verifyRequested = input.verifyAfterText === true;
+  const revisionGate = verifyRequested ? wpsConnectorWppRequireVerifiableRevisionMode(input) : null;
+  const modelBefore = verifyRequested ? revisionGate.readModel() : null;
+  const contentStart = modelBefore ? Number(wpsConnectorSafeGet(modelBefore.content, "Start") || 0) : 0;
   const targets = wpsConnectorWppReplacementTargets(input);
   const replacements = [];
+  const appliedEntries = [];
   for (const target of [...targets].sort((a, b) => Number(b.nativeStart ?? b.start ?? 0) - Number(a.nativeStart ?? a.start ?? 0))) {
     const resolved = target.range ? wpsConnectorWppResolvedFromRange(target.range, target.text) : wpsConnectorWppResolveRange({ start: target.start, end: target.end });
     if (!resolved.exactMatch) wpsConnectorFail("RANGE_MAPPING_DRIFT", "Resolved range does not match target text.", { target: { ...target, range: undefined }, resolvedText: resolved.resolvedText, attempts: resolved.attempts });
     const before = resolved.resolvedText;
+    let normalizedStart = null;
+    if (modelBefore) {
+      const nativeStart = Number(target.nativeStart ?? resolved.nativeStart);
+      if (!Number.isFinite(nativeStart)) wpsConnectorFail("RANGE_MAPPING_DRIFT", "Target range has no usable native offsets.", { target: { ...target, range: undefined } });
+      normalizedStart = wpsConnectorWppNormalizeRangeText(wpsConnectorCall(modelBefore.document.Range(contentStart, nativeStart).Text)).length;
+    }
     try { resolved.range.Text = replaceText; } catch (error) { wpsConnectorFail("HOST_UNSUPPORTED", "WPS Writer text replacement is not available.", { hostMessage: error.message, target: { ...target, range: undefined } }); }
+    if (modelBefore) appliedEntries.push({ itemIndex: 0, opId: input.opId, normalizedStart, before, replaceText });
     replacements.unshift({ index: target.index, start: target.start, end: target.end, nativeStart: target.nativeStart, nativeEnd: target.nativeEnd, before, after: replaceText, beforePreview: target.preview });
   }
-  return { host: "wpp", replaced: replacements.length > 0, replacedCount: replacements.length, findText: String(input.findText || ""), replaceText, replacements };
+  let verification = null;
+  if (verifyRequested) {
+    verification = wpsConnectorWppVerifyReplacements({
+      beforeText: modelBefore.text,
+      applied: appliedEntries,
+      itemMeta: [{ index: 0, opId: input.opId, findText: String(input.findText || ""), replaceText, matchCase: input.matchCase === true, targetCount: appliedEntries.length }],
+      readModel: revisionGate.readModel,
+      plannedCount: appliedEntries.length,
+    });
+  }
+  return {
+    host: "wpp", replaced: replacements.length > 0, replacedCount: replacements.length,
+    findText: String(input.findText || ""), replaceText, replacements,
+    ...(verification ? { verification } : {}),
+  };
 }
+
 function wpsConnectorWppReplaceTextBatch(input = {}) {
   const started = Date.now();
   const items = Array.isArray(input.items) ? input.items : [];
   if (!items.length) wpsConnectorFail("INVALID_ARGUMENT", "items is required and must contain at least one replacement.", { field: "items" });
-  const modelBefore = wpsConnectorWppTextModel();
+  // Revision gate runs before any search or write. TrackRevisions is never toggled:
+  // if the final visible text cannot be read back, the batch is refused outright.
+  const revisionGate = wpsConnectorWppRequireVerifiableRevisionMode(input);
+  const readModel = revisionGate.readModel;
+  const modelBefore = readModel();
   const contentStart = Number(wpsConnectorSafeGet(modelBefore.content, "Start") || 0);
-  // WPS exposes the pre-edit text in Content.Text while TrackRevisions is on.
-  // Pause tracking for the write and read-back window so verification checks
-  // the text the user will actually see, then restore the document setting.
-  let trackChangesTemporarilyDisabled = false;
-  try {
-    if (Boolean(wpsConnectorSafeGet(modelBefore.document, "TrackRevisions"))) {
-      modelBefore.document.TrackRevisions = false;
-      trackChangesTemporarilyDisabled = !Boolean(wpsConnectorSafeGet(modelBefore.document, "TrackRevisions"));
-    }
-  } catch {}
-  try {
   const planned = [];
+  const itemMeta = [];
   // Preflight: resolve every target before the first write. Any failure means zero writes.
   for (let itemIndex = 0; itemIndex < items.length; itemIndex += 1) {
     const item = items[itemIndex] || {};
     const findText = String(item.findText || "");
     if (!findText) wpsConnectorFail("INVALID_ARGUMENT", "items[].findText is required.", { field: "items[].findText", itemIndex });
     const replaceText = String(item.replaceText ?? "");
-    const targets = wpsConnectorWppTextTargets({ ...item, query: findText, maxResults: item.maxResults || 1000 }).targets;
+    const found = wpsConnectorWppTextTargets({ ...item, query: findText, maxResults: item.maxResults || 1000 });
+    if (found.truncated) {
+      wpsConnectorFail("TARGET_SEARCH_INCOMPLETE", "Target search hit maxResults, so completeness cannot be proven; nothing was written.", { itemIndex, opId: item.opId, findText, maxResults: item.maxResults || 1000, count: found.count });
+    }
+    const targets = found.targets;
+    itemMeta.push({ index: itemIndex, opId: item.opId, findText, replaceText, matchCase: item.matchCase === true, targetCount: targets.length });
     for (const target of targets) {
       const resolved = target.range ? wpsConnectorWppResolvedFromRange(target.range, target.text) : wpsConnectorWppResolveRange({ start: target.start, end: target.end });
       if (!resolved.exactMatch) {
@@ -3883,14 +4165,28 @@ function wpsConnectorWppReplaceTextBatch(input = {}) {
     }
   }
   const applied = [];
+  const stopped = [];
+  let writeError = null;
   for (const entry of planned) {
-    const before = entry.resolved.resolvedText;
+    const expectedBefore = wpsConnectorWppNormalizeRangeText(entry.resolved.resolvedText);
+    let currentText = null;
+    try {
+      const probeRange = wpsConnectorWppRangeDuplicate(entry.resolved.range) || entry.resolved.range;
+      currentText = wpsConnectorWppNormalizeRangeText(wpsConnectorCall(probeRange.Text));
+    } catch { currentText = null; }
+    if (currentText === null) { stopped.push({ entry, reason: "TARGET_RECONFIRM_FAILED", currentText: null }); break; }
+    if (currentText !== expectedBefore) { stopped.push({ entry, reason: "TARGET_CHANGED", currentText }); break; }
     try { entry.resolved.range.Text = entry.replaceText; } catch (error) {
-      wpsConnectorFail("HOST_UNSUPPORTED", "WPS Writer text replacement is not available.", {
-        hostMessage: error.message, appliedCount: applied.length, failedEntry: { itemIndex: entry.itemIndex, findText: entry.findText, target: { ...entry.target, range: undefined } },
-      });
+      writeError = {
+        code: "HOST_UNSUPPORTED",
+        message: "WPS Writer text replacement failed mid-batch; queued writes were not retried.",
+        hostMessage: error.message || String(error),
+        appliedCount: applied.length,
+        failedEntry: { itemIndex: entry.itemIndex, opId: entry.opId, findText: entry.findText, target: { ...entry.target, range: undefined } },
+      };
+      break;
     }
-    applied.push({ ...entry, before });
+    applied.push({ ...entry, before: expectedBefore });
   }
   const replacements = applied.slice().sort((a, b) => a.nativeStart - b.nativeStart).map((entry) => ({
     itemIndex: entry.itemIndex, opId: entry.opId, index: entry.target.index,
@@ -3902,89 +4198,41 @@ function wpsConnectorWppReplaceTextBatch(input = {}) {
     replacedCount: applied.filter((entry) => entry.itemIndex === index).length,
   }));
   let verification = null;
-  if (input.verifyAfterBatch !== false && applied.length) {
-    try {
-      // Verify in normalized-text coordinates. Native Range positions include
-      // field-code characters that never appear in Content.Text, so map each
-      // target through the normalized prefix text instead of assuming that a
-      // native offset is also an index into modelBefore.text.
-      let expected = modelBefore.text;
-      const inserted = [];
-      for (const entry of applied) {
-        const s = entry.normalizedStart;
-        const e = s + wpsConnectorWppNormalizeRangeText(entry.before).length;
-        if (!Number.isFinite(s) || !Number.isFinite(e)) {
-          throw new Error(`Replacement offsets are not available: start=${s}, end=${e}`);
-        }
-        if (s < 0 || e > expected.length || e < s) {
-          throw new Error(`Replacement offsets out of document bounds: start=${s}, end=${e}, length=${expected.length}`);
-        }
-        const replacementText = wpsConnectorWppNormalizeRangeText(entry.replaceText);
-        expected = expected.slice(0, s) + replacementText + expected.slice(e);
-        inserted.push({ entry, s, originalLength: e - s, replacementText });
-      }
-      const modelAfter = wpsConnectorWppTextModel();
-      const actual = modelAfter.text;
-      const diffs = [];
-      if (expected !== actual) {
-        let first = 0;
-        while (first < expected.length && first < actual.length && expected[first] === actual[first]) first += 1;
-        if (diffs.length < 20) {
-          diffs.push({
-            field: "documentText", expectedLength: expected.length, actualLength: actual.length, firstDifference: first,
-            expectedPreview: expected.slice(Math.max(0, first - 20), first + 40),
-            actualPreview: actual.slice(Math.max(0, first - 20), first + 40),
-          });
-        }
-      }
-      // Per-item check: each replacement's text must sit at its shifted final position.
-      const ascending = inserted.slice().sort((a, b) => a.s - b.s);
-      let shift = 0;
-      const itemOk = new Map();
-      for (const record of ascending) {
-        const finalStart = record.s + shift;
-        const finalText = actual.slice(finalStart, finalStart + record.replacementText.length);
-        const ok = finalText === record.replacementText;
-        if (!ok && diffs.length < 20) {
-          diffs.push({ field: "item", itemIndex: record.entry.itemIndex, opId: record.entry.opId, address: undefined, finalStart, expected: record.replacementText, actual: finalText });
-        }
-        itemOk.set(record.entry.itemIndex, (itemOk.get(record.entry.itemIndex) !== false) && ok);
-        shift += record.replacementText.length - record.originalLength;
-      }
-      const expectedCount = items.length;
-      const checkedCount = itemResults.filter((result) => result.replacedCount > 0 && itemOk.has(result.index)).length;
-      verification = {
-        status: diffs.length === 0 ? "passed" : "mismatch",
-        ok: diffs.length === 0,
-        expectedCount, checkedCount,
-        mismatchCount: diffs.length,
-        diffs: diffs.slice(0, 20),
-        truncated: diffs.length > 20,
-      };
-    } catch (error) {
-      verification = {
-        status: "error", ok: false, expectedCount: items.length, checkedCount: 0,
-        mismatchCount: 0, diffs: [], truncated: false, error: { code: error.code || "VERIFICATION_FAILED", message: error.message || String(error) },
-      };
+  if (input.verifyAfterBatch !== false) {
+    if (applied.length || planned.length) {
+      verification = wpsConnectorWppVerifyReplacements({
+        beforeText: modelBefore.text,
+        applied,
+        itemMeta,
+        readModel,
+        plannedCount: planned.length,
+      });
     }
   }
+  const revisionStateAfter = wpsConnectorWppRevisionState();
   const appliedItemCount = itemResults.filter((result) => result.replacedCount > 0).length;
+  const interrupted = Boolean(writeError) || stopped.length > 0;
   return {
     host: "wpp", batchId: `wpp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    status: writeError ? "write_aborted" : stopped.length ? "stopped_before_write" : verification?.ok === false ? "verification_failed" : "completed",
     verifyAfterBatch: input.verifyAfterBatch !== false,
-    trackChangesTemporarilyDisabled,
+    revisionMode: {
+      trackChangesBefore: revisionGate.revisionState.trackChangesState,
+      trackChangesAfter: revisionStateAfter.trackChangesState,
+      revisionCountBefore: revisionGate.revisionState.revisionCount,
+      revisionCountAfter: revisionStateAfter.revisionCount,
+      probe: revisionGate.probe,
+      modeChanged: revisionGate.revisionState.trackChangesState !== revisionStateAfter.trackChangesState,
+    },
     itemCount: items.length, appliedItemCount,
     replaced: applied.length > 0, replacedCount: applied.length,
     items: itemResults, replacements,
+    ...(stopped.length ? { stopped: stopped.map((record) => ({ itemIndex: record.entry.itemIndex, opId: record.entry.opId, findText: record.entry.findText, reason: record.reason, currentText: record.currentText })) } : {}),
+    ...(writeError ? { error: writeError } : {}),
     ...(verification ? { verification } : {}),
-    blocksOk: itemResults.every((result) => result.replacedCount > 0) && verification?.ok !== false,
+    blocksOk: !interrupted && itemResults.every((result) => result.replacedCount > 0) && verification?.ok !== false,
     timings: { totalMs: Date.now() - started },
   };
-  } finally {
-    if (trackChangesTemporarilyDisabled) {
-      try { modelBefore.document.TrackRevisions = true; } catch {}
-    }
-  }
 }
 function wpsConnectorWppSingleTextTarget(input, field) {
   const text = String(input[field] || "");
@@ -4001,6 +4249,10 @@ function wpsConnectorWppSingleTextTarget(input, field) {
 function wpsConnectorWppReplaceBetweenAnchors(input = {}) {
   const replacementText = String(input.replacementText ?? "");
   const started = Date.now();
+  const revisionGate = wpsConnectorWppRequireVerifiableRevisionMode(input);
+  const readModel = revisionGate.readModel;
+  const modelBefore = readModel();
+  const contentStart = Number(wpsConnectorSafeGet(modelBefore.content, "Start") || 0);
   const startTarget = wpsConnectorWppSingleTextTarget(input, "startAnchorText");
   const endSearch = { ...input, occurrence: input.endOccurrence || "first", query: input.endAnchorText };
   const endCandidates = wpsConnectorWppFindNativeText({ query: String(input.endAnchorText || ""), matchCase: input.matchCase, matchWholeWord: input.matchWholeWord, maxResults: input.maxResults || 1000, viewMode: input.viewMode || "visibleOnly" }).results
@@ -4020,21 +4272,47 @@ function wpsConnectorWppReplaceBetweenAnchors(input = {}) {
   const range = document.Range(replaceStart, replaceEnd);
   const beforeText = wpsConnectorWppNormalizeRangeText(wpsConnectorCall(range.Text));
   const beforeSummary = { length: beforeText.length, start: beforeText.slice(0, 300), end: beforeText.slice(Math.max(0, beforeText.length - 300)) };
-  try { range.Text = replacementText; } catch (error) { wpsConnectorFail("HOST_UNSUPPORTED", "WPS Writer anchor replacement is not available.", { hostMessage: error.message }); }
-  let readbackVisibleText = "";
+  const normalizedStart = wpsConnectorWppNormalizeRangeText(wpsConnectorCall(document.Range(contentStart, replaceStart).Text)).length;
+  let writeError = null;
+  try { range.Text = replacementText; } catch (error) {
+    writeError = { code: "HOST_UNSUPPORTED", message: "WPS Writer anchor replacement is not available.", hostMessage: error.message || String(error) };
+  }
   let verification = null;
   if (input.verifyVisibleText !== false) {
-    const readback = wpsConnectorWppReadDocumentText({ viewMode: "visibleOnly", maxLength: input.verifyMaxLength || 200000 });
-    readbackVisibleText = readback.text;
-    verification = {
-      containsReplacement: replacementText ? readbackVisibleText.includes(replacementText.slice(0, Math.min(200, replacementText.length))) : true,
-      containsOldStart: beforeText ? readbackVisibleText.includes(beforeText.slice(0, Math.min(80, beforeText.length))) : false,
-      checksum: wpsConnectorHash(readbackVisibleText),
-      length: readbackVisibleText.length,
-    };
+    verification = wpsConnectorWppVerifyReplacements({
+      beforeText: modelBefore.text,
+      applied: writeError ? [] : [{ itemIndex: 0, opId: undefined, normalizedStart, before: beforeText, replaceText: replacementText }],
+      itemMeta: [{ index: 0, opId: undefined, findText: beforeText, replaceText: replacementText, matchCase: false, targetCount: 1 }],
+      readModel,
+      plannedCount: 1,
+      afterRead: (expectedText, actualText) => {
+        const matchCase = input.matchCase === true;
+        const anchorChecks = [];
+        const diffs = [];
+        for (const anchor of [String(input.startAnchorText || ""), String(input.endAnchorText || "")]) {
+          if (!anchor) continue;
+          const expectedCount = wpsConnectorWppCountOccurrences(expectedText, anchor, matchCase);
+          const actualCount = wpsConnectorWppCountOccurrences(actualText, anchor, matchCase);
+          const ok = expectedCount === actualCount;
+          anchorChecks.push({ anchor, expectedCount, actualCount, ok });
+          if (!ok) diffs.push({ field: "anchor", anchor, expected: expectedCount, actual: actualCount });
+        }
+        return { anchorChecks, diffs };
+      },
+    });
   }
   const affectedRange = wpsConnectorWppResolvedFromRange(document.Range(replaceStart, Math.max(replaceStart, replaceStart + replacementText.length)), replacementText);
-  return { host: "wpp", replaced: true, startAnchor: wpsConnectorWppPublicTextTarget(startTarget), endAnchor: wpsConnectorWppPublicTextTarget(endTarget), includeStart: input.includeStart === true, includeEnd: input.includeEnd === true, affectedNativeRange: { nativeStart: replaceStart, nativeEnd: replaceEnd }, beforeSummary, replacementLength: replacementText.length, affectedRange: { rangeId: wpsConnectorWppRegisterRange(affectedRange.range, "replace-between"), nativeStart: affectedRange.nativeStart, nativeEnd: affectedRange.nativeEnd, resolvedText: affectedRange.resolvedText, exactMatch: affectedRange.exactMatch }, verification, elapsedMs: Date.now() - started };
+  return {
+    host: "wpp", replaced: !writeError,
+    startAnchor: wpsConnectorWppPublicTextTarget(startTarget), endAnchor: wpsConnectorWppPublicTextTarget(endTarget),
+    includeStart: input.includeStart === true, includeEnd: input.includeEnd === true,
+    affectedNativeRange: { nativeStart: replaceStart, nativeEnd: replaceEnd },
+    beforeSummary, replacementLength: replacementText.length,
+    affectedRange: { rangeId: wpsConnectorWppRegisterRange(affectedRange.range, "replace-between"), nativeStart: affectedRange.nativeStart, nativeEnd: affectedRange.nativeEnd, resolvedText: affectedRange.resolvedText, exactMatch: affectedRange.exactMatch },
+    ...(writeError ? { error: writeError } : {}),
+    ...(verification ? { verification } : {}),
+    elapsedMs: Date.now() - started,
+  };
 }
 
 function wpsConnectorWppReadFormat() {
@@ -6397,17 +6675,34 @@ async function wpsConnectorExecute(command) {
   if (command.toolName === "wps.open_pane") return wpsConnectorOpenPane(command.input || {});
   throw new Error(`Unsupported command: ${command.toolName}`);
 }
-async function wpsConnectorPollSession(sessionId) {
+async function wpsConnectorPollSession(sessionId, waitMs = 0) {
+  const wait = Math.min(Math.max(Math.floor(Number(waitMs) || 0), 0), 25000);
+  const query = wait > 0 ? `?waitMs=${wait}` : "";
+  const startedAt = Date.now();
+  wpsConnectorPollStats.nextRequests += 1;
   let json;
   try {
-    json = await wpsConnectorRequest(`/api/sessions/${sessionId}/commands/next`);
+    json = await wpsConnectorRequest(
+      `/api/sessions/${sessionId}/commands/next${query}`,
+      wait > 0 ? { timeoutMs: wait + 5000 } : {},
+    );
   } catch (error) {
+    wpsConnectorPollStats.errors += 1;
     if (error?.code === "SESSION_NOT_FOUND") {
-      return false;
+      return { handled: false, waited: false, busy: false };
     }
     throw error;
   }
-  if (!json.command) return false;
+  if (!json?.command) {
+    if (json?.busy === true) wpsConnectorPollStats.busyReturns += 1;
+    else if (json?.waited === true) wpsConnectorPollStats.waitedReturns += 1;
+    else wpsConnectorPollStats.immediateReturns += 1;
+    return { handled: false, waited: json?.waited === true, busy: json?.busy === true };
+  }
+  const wakeLatencyMs = Date.now() - startedAt;
+  wpsConnectorPollStats.wakeCount += 1;
+  wpsConnectorPollStats.wakeLatencyMsSum += wakeLatencyMs;
+  wpsConnectorPollStats.wakeLatencyMsMax = Math.max(wpsConnectorPollStats.wakeLatencyMsMax, wakeLatencyMs);
   try {
     wpsConnectorActivateCommandTarget(json.command);
     const result = await wpsConnectorExecute(json.command);
@@ -6417,9 +6712,24 @@ async function wpsConnectorPollSession(sessionId) {
     details.details = { ...(details.details || {}), sessionId, toolName: json.command.toolName, requestedArgs: json.command.input || {}, hostMessage: details.details?.hostMessage || error?.message || String(error) };
     await wpsConnectorRequest(`/api/commands/${json.command.commandId}/result`, { method: "POST", body: JSON.stringify({ ok: false, error: details }) });
   }
-  return true;
+  wpsConnectorPollStats.commandsHandled += 1;
+  return { handled: true, waited: false, busy: false };
 }
-async function wpsConnectorPollOnce() {
+// 单会话循环：拿到命令就立刻再挂一次，直到这一轮没有命令为止。
+async function wpsConnectorPollSessionLoop(sessionId, waitMs) {
+  let handled = false;
+  for (let guard = 0; guard < 50; guard += 1) {
+    const outcome = await wpsConnectorPollSession(sessionId, waitMs);
+    if (!outcome.handled) return { handled, waited: outcome.waited, busy: outcome.busy };
+    handled = true;
+    wpsConnectorWakeCommandPump(60000);
+  }
+  return { handled, waited: false, busy: false };
+}
+// options.background=true 时只负责"把空闲会话挂上长轮询"，立刻返回，
+// 不等任何会话，避免一个会话的等待拖住其他会话（跨会话屏障）。
+// 默认（面板/测试显式调用）仍然等待本轮发起的轮询完成，返回是否有命令被处理。
+async function wpsConnectorPollOnce(options = {}) {
   if (wpsConnectorEnumerationFailed) return false;
   if (!wpsConnectorSessionId && wpsConnectorOpenSessionIds === null) await wpsConnectorRegister({ background: true });
   const host = wpsConnectorSessionInfo?.host || (wpsConnectorSessionId.match(/^wps-([^-]+)/)?.[1] || "") || wpsConnectorKnownHost;
@@ -6427,27 +6737,51 @@ async function wpsConnectorPollOnce() {
   // reported by the server (other processes and closed documents may be there).
   const sessionIds = host === "et" && wpsConnectorOpenSessionIds !== null
     ? wpsConnectorOpenSessionIds : (wpsConnectorSessionId ? [wpsConnectorSessionId] : []);
-  const results = await Promise.all([...new Set(sessionIds)].map((sessionId) => wpsConnectorPollSession(sessionId)));
-  if (results.some(Boolean)) wpsConnectorWakeCommandPump(60000);
-  return results.some(Boolean);
+  const background = options?.background === true;
+  const waitMs = background
+    ? WPS_CONNECTOR_POLL_WAIT_MS
+    : Math.max(0, Math.floor(Number(options?.waitMs) || 0));
+  const started = [];
+  for (const sessionId of [...new Set(sessionIds)]) {
+    if (wpsConnectorPollInFlightSessions.has(sessionId)) {
+      wpsConnectorPollStats.skippedInFlight += 1;
+      continue;
+    }
+    wpsConnectorPollInFlightSessions.add(sessionId);
+    const task = wpsConnectorPollSessionLoop(sessionId, waitMs)
+      .finally(() => { wpsConnectorPollInFlightSessions.delete(sessionId); });
+    started.push(background ? task.catch((error) => { console.error(error); return { handled: false }; }) : task);
+  }
+  if (background) return started.length > 0;
+  const results = await Promise.all(started);
+  return results.some((outcome) => outcome?.handled === true);
 }
 function wpsConnectorWakeCommandPump(durationMs = 6000) {
   wpsConnectorFastPollUntil = Math.max(wpsConnectorFastPollUntil, Date.now() + Math.max(1000, Number(durationMs) || 6000));
-  if (wpsConnectorStarted) wpsConnectorSchedulePoll(50);
+  if (wpsConnectorStarted) wpsConnectorSchedulePoll(WPS_CONNECTOR_POLL_WAKE_DELAY_MS, { explicit: true });
 }
 function wpsConnectorCurrentPollDelay() {
   const host = wpsConnectorSessionInfo?.host || (wpsConnectorSessionId.match(/^wps-([^-]+)/)?.[1] || "");
   if (host === "wpp") return Date.now() < wpsConnectorFastPollUntil ? WPS_CONNECTOR_WPP_ACTIVE_POLL_INTERVAL_MS : WPS_CONNECTOR_WPP_IDLE_POLL_INTERVAL_MS;
   return WPS_CONNECTOR_POLL_INTERVAL_MS;
 }
-function wpsConnectorSchedulePoll(delay) {
+function wpsConnectorSchedulePoll(delay, options = {}) {
   if (wpsConnectorPollTimer) clearTimeout(wpsConnectorPollTimer);
+  const explicit = options?.explicit === true;
+  const floor = explicit ? WPS_CONNECTOR_POLL_WAKE_DELAY_MS : WPS_CONNECTOR_POLL_MIN_INTERVAL_MS;
+  const requested = Number(delay);
+  const target = Number.isFinite(requested) && requested > 0 ? requested : wpsConnectorCurrentPollDelay();
   wpsConnectorPollTimer = setTimeout(async () => {
     if (wpsConnectorPollInFlight) return wpsConnectorSchedulePoll(wpsConnectorCurrentPollDelay());
+    const startedAt = Date.now();
     wpsConnectorPollInFlight = true;
-    try { await wpsConnectorPollOnce(); } catch (error) { console.error(error); }
-    finally { wpsConnectorPollInFlight = false; wpsConnectorSchedulePoll(wpsConnectorCurrentPollDelay()); }
-  }, Math.max(250, Number(delay) || wpsConnectorCurrentPollDelay()));
+    try { await wpsConnectorPollOnce({ background: true }); } catch (error) { console.error(error); }
+    finally {
+      wpsConnectorPollInFlight = false;
+      // 下一轮按当前间隔扣掉本轮耗时，避免"每轮白等一个完整间隔"。
+      wpsConnectorSchedulePoll(Math.max(WPS_CONNECTOR_POLL_MIN_INTERVAL_MS, wpsConnectorCurrentPollDelay() - (Date.now() - startedAt)));
+    }
+  }, Math.max(floor, target));
 }
 async function wpsConnectorHeartbeat() {
   if (wpsConnectorEnumerationFailed) return;
@@ -6628,6 +6962,8 @@ wpsConnectorRuntimeGlobal.wpsConnectorStart = wpsConnectorStart;
 wpsConnectorRuntimeGlobal.wpsConnectorOpenPane = wpsConnectorOpenPane;
 wpsConnectorRuntimeGlobal.wpsConnectorWakeCommandPump = wpsConnectorWakeCommandPump;
 wpsConnectorRuntimeGlobal.wpsConnectorPollOnce = wpsConnectorPollOnce;
+wpsConnectorRuntimeGlobal.wpsConnectorPollStatsSnapshot = wpsConnectorPollStatsSnapshot;
+wpsConnectorRuntimeGlobal.wpsConnectorEtFormulaDiagnosticsSnapshot = wpsConnectorEtFormulaDiagnosticsSnapshot;
 wpsConnectorRuntimeGlobal.OnAction = OnAction;
 wpsConnectorRuntimeGlobal.OnAddinLoad = OnAddinLoad;
 wpsConnectorRuntimeGlobal.OnGetEnabled = OnGetEnabled;
