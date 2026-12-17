@@ -85,6 +85,83 @@ test('wpp.list_paragraphs never uses the text fast path when range data is reque
   assert.ok(out.paragraphs[0].range);
 });
 
+test('wpp.list_paragraphs fast path drops table row-end markers whose split adds phantom paragraphs', () => {
+  const r = runtime({
+    contentText: '第一段\r\x07第二段\r\x07\r\x07第三段\r',
+    count: 3,
+  });
+  const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "text"], maxCount: 10 })');
+  assert.equal(out.__error, undefined, JSON.stringify(out));
+  assert.equal(out.fastPath, true);
+  assert.deepEqual(out.paragraphs.map((p) => p.text), ['第一段', '第二段', '第三段']);
+  assert.equal(r.state.contentTextReads, 1);
+  assert.equal(r.state.itemCalls, 0);
+});
+
+test('wpp.list_paragraphs reports why the fast path was skipped when all splits disagree', () => {
+  const r = runtime({ contentText: '第一段\r第二段\r', count: 3 });
+  const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "text"], maxCount: 10 })');
+  assert.equal(out.fastPath, false);
+  assert.match(out.fastPathReason, /split-count-mismatch/);
+});
+
+test('wpp.replace_text_batch verifies against normalized coordinates when native offsets include control markers', () => {
+  const doc = { raw: '开头\r\x07目标一\r\x07\r\x07目标二\r结尾\r' };
+  const makeRange = (start, end) => {
+    let findText = '';
+    const range = {
+      get Start() { return this._start; },
+      get End() { return this._end; },
+      _start: start,
+      _end: end,
+      get Text() { return doc.raw.slice(this._start, this._end); },
+      set Text(value) {
+        doc.raw = doc.raw.slice(0, this._start) + value + doc.raw.slice(this._end);
+        this._end = this._start + value.length;
+      },
+      Duplicate() { return makeRange(this._start, this._end); },
+      Select() {},
+      Cells: { Count: 0 },
+      Find: {
+        ClearFormatting() {},
+        get Text() { return findText; },
+        set Text(value) { findText = value; },
+        Forward: true,
+        Wrap: 0,
+        MatchCase: false,
+        MatchWholeWord: false,
+        Execute() {
+          const index = doc.raw.indexOf(findText, range._start);
+          if (index < 0 || index + findText.length > range._end) return false;
+          range._start = index;
+          range._end = index + findText.length;
+          return true;
+        },
+      },
+    };
+    return range;
+  };
+  const document = {
+    get Content() { return makeRange(0, doc.raw.length); },
+    Range(start, end) { return makeRange(start, end); },
+    Revisions: { Count: 0 },
+    TrackRevisions: false,
+  };
+  const context = vm.createContext({ location: { origin: 'http://127.0.0.1:40260' }, console: { error() {} }, setTimeout, clearTimeout, crypto: { randomUUID: () => 'uuid' } });
+  vm.runInContext(source, context);
+  context.Application = { ActiveDocument: document, ActiveWindow: { View: {} } };
+  const run = (code) => JSON.parse(vm.runInContext(`(() => { try { return JSON.stringify(${code}); } catch (error) { return JSON.stringify({ __error: true, code: error.code, message: error.message, details: error.details }); } })()`, context));
+
+  const out = run('wpsConnectorWppReplaceTextBatch({ items: [{ findText: "目标一", replaceText: "1．目标一" }, { findText: "目标二", replaceText: "11．目标二" }], verifyAfterBatch: true })');
+  assert.equal(out.__error, undefined, JSON.stringify(out));
+  assert.equal(out.replacedCount, 2);
+  assert.equal(out.verification.status, 'passed', JSON.stringify(out.verification));
+  assert.equal(out.verification.checkedCount, 2);
+  assert.equal(out.verification.mismatchCount, 0);
+  assert.equal(out.blocksOk, true);
+  assert.equal(doc.raw, '开头\r\x071．目标一\r\x07\r\x0711．目标二\r结尾\r');
+});
+
 test('wpp.read_paragraph_format reads only requested format fields without whole-document paragraph scanning', () => {
   const r = runtime({ format: { Alignment: 1, FirstLineIndent: 24, SpaceBefore: 9, PageBreakBefore: 0 } });
   const out = r.run('wpsConnectorWppReadParagraphFormat({ paragraphIndexes: [1], fields: ["alignment", "firstLineIndent"], includeText: false, includeStyle: false, includeRange: false, includeFont: false })');
