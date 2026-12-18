@@ -100,6 +100,28 @@ function cleanContent(nativeTexts) {
   return nativeTexts.join('\r') + '\r';
 }
 
+test('wpp.range_context assigns a paragraph boundary to the following paragraph', () => {
+  const nativeTexts = ['第一段', '第二段'];
+  const { document } = readDocument({ nativeTexts, contentText: cleanContent(nativeTexts) });
+  const context = sandbox();
+  context.Application = { ActiveDocument: document, ActiveWindow: { View: {} } };
+  const run = runner(context);
+
+  const atBoundary = run('wpsConnectorWppRangeContext(Application.ActiveDocument.Range(4, 4))');
+  assert.equal(atBoundary.paragraphIndex, 2);
+});
+
+test('wpp.range_context maps a document-end caret to the final paragraph', () => {
+  const nativeTexts = ['第一段', '第二段'];
+  const { document } = readDocument({ nativeTexts, contentText: cleanContent(nativeTexts) });
+  const context = sandbox();
+  context.Application = { ActiveDocument: document, ActiveWindow: { View: {} } };
+  const run = runner(context);
+
+  const atDocumentEnd = run('wpsConnectorWppRangeContext(Application.ActiveDocument.Range(8, 8))');
+  assert.equal(atDocumentEnd.paragraphIndex, 2);
+});
+
 // Same piece count as the native collection, but one paragraph gained an extra
 // split and two paragraphs lost the mark between them: the historical 398/399
 // drift that a count-only check cannot see.
@@ -320,4 +342,44 @@ test('wpp.apply_paragraph_format_by_indexes refuses the whole batch when any exp
   const ok = run('wpsConnectorWppApplyParagraphFormatByIndexes({ paragraphIndexes: [1, 2], format: { alignment: 1 }, expectedTexts: { 1: "第一段", 2: "第二段" } })');
   assert.equal(ok.__error, undefined, JSON.stringify(ok));
   assert.ok(state.formatSets.some((entry) => entry.prop === 'Alignment' && entry.value === 1));
+});
+
+test('full paragraph listing shares document-wide reads without changing item semantics', () => {
+  const nativeTexts = Array.from({ length: 33 }, (_, i) => `段${i}`);
+  const { state, document } = readDocument({ nativeTexts, contentText: cleanContent(nativeTexts), structure: { tables: 1 } });
+  document.Tables.Item = () => ({ Range: { Start: 0, End: 2 } });
+  const context = sandbox();
+  context.Application = { ActiveDocument: document, ActiveWindow: { View: {} } };
+  const run = runner(context);
+  const expected = run('wpsConnectorWppParagraphItem(1)');
+  state.itemCalls = 0;
+  state.contentTextReads = 0;
+  const result = run('wpsConnectorWppListParagraphs({ maxCount: 33, maxMs: 60000 })');
+  assert.equal(result.count, 33);
+  assert.equal(result.fastPath, false);
+  assert.equal(result.nextStartIndex, null);
+  const { indexSource, ...actual } = result.paragraphs[0];
+  assert.equal(indexSource, 'native');
+  assert.deepEqual(actual, expected);
+  assert.equal(state.contentTextReads, 1);
+  assert.equal(state.itemCalls, 66);
+  assert.equal(result.paragraphs[32].range.paragraphIndex, 33);
+});
+
+test('full listing retains overlap and final-end context semantics', () => {
+  const { document } = readDocument({ nativeTexts: ['ab', 'cd'], contentText: 'ab\rcd\r' });
+  const originalItem = document.Paragraphs.Item;
+  document.Paragraphs.Item = (index) => {
+    const item = originalItem(index);
+    if (index === 1) item.Range.End = 6;
+    return item;
+  };
+  const context = sandbox();
+  context.Application = { ActiveDocument: document, ActiveWindow: { View: {} } };
+  const run = runner(context);
+  const expected = run('wpsConnectorWppParagraphItem(2)');
+  const result = run('wpsConnectorWppListParagraphs({ maxMs: 60000 })');
+  assert.equal(result.paragraphs[1].range.paragraphIndex, expected.range.paragraphIndex);
+  assert.equal(result.paragraphs[1].range.paragraphIndex, 2);
+  assert.equal(run('wpsConnectorWppRangeContext(Application.ActiveDocument.Range(6, 6))').paragraphIndex, 2);
 });

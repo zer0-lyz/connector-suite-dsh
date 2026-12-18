@@ -29,6 +29,28 @@ function parseAddress(address) {
 
 function runtime() {
   const writes = [];
+  // 写入必须可回读：写后校验要读回 Value2/Formula，只写不读的 mock 会把"已写入"误判成"没写进去"。
+  const store = new Map();
+  const key = (row, column) => `${row}:${column}`;
+  const readMatrix = (shape, field) => {
+    const out = [];
+    for (let r = 0; r < shape.rowCount; r += 1) {
+      const row = [];
+      for (let c = 0; c < shape.columnCount; c += 1) {
+        const item = store.get(key(shape.row + r, shape.column + c)) || {};
+        row.push(field === 'formula' ? (item.formula ?? '') : (item.value ?? null));
+      }
+      out.push(row);
+    }
+    return out;
+  };
+  const commit = (shape, value, field) => {
+    const matrix = Array.isArray(value) ? (Array.isArray(value[0]) ? value : [value]) : [[value]];
+    matrix.forEach((row, r) => row.forEach((item, c) => {
+      const cell = store.get(key(shape.row + r, shape.column + c)) || {};
+      store.set(key(shape.row + r, shape.column + c), { ...cell, [field]: item });
+    }));
+  };
   const sheet = {
     Name: 'Sheet1',
     Range(address) {
@@ -43,9 +65,21 @@ function runtime() {
         Interior: {},
         Borders: {},
       };
-      for (const prop of ['Value2', 'NumberFormatLocal', 'Formula']) {
-        Object.defineProperty(range, prop, { enumerable: true, get() { return undefined; }, set(value) { writes.push({ address, prop, value }); } });
-      }
+      Object.defineProperty(range, 'Value2', {
+        enumerable: true,
+        get: () => readMatrix(shape, 'value'),
+        set(value) { writes.push({ address, prop: 'Value2', value }); commit(shape, value, 'value'); },
+      });
+      Object.defineProperty(range, 'Formula', {
+        enumerable: true,
+        get: () => readMatrix(shape, 'formula'),
+        set(value) { writes.push({ address, prop: 'Formula', value }); commit(shape, value, 'formula'); },
+      });
+      Object.defineProperty(range, 'NumberFormatLocal', {
+        enumerable: true,
+        get: () => null,
+        set(value) { writes.push({ address, prop: 'NumberFormatLocal', value }); },
+      });
       return range;
     },
   };

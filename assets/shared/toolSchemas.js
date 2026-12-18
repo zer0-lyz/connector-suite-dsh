@@ -177,7 +177,7 @@ export const tools = [
   },
   {
     name: "et.write_range",
-    description: "Write values to a WPS Spreadsheet range. The matrix must fit inside address: a matrix larger than the address region is rejected with ET_RANGE_SIZE_MISMATCH and nothing is written (WPS would silently drop the extra cells). A smaller matrix shrinks the region to the matrix size and the result reports the written address with addressResized true. numberFormats must match the written region exactly. Every matrix is checked before the first write.",
+    description: "Write values to a WPS Spreadsheet range. The matrix must fit inside address: a matrix larger than the address region is rejected with ET_RANGE_SIZE_MISMATCH and nothing is written (WPS would silently drop the extra cells). A smaller matrix shrinks the region to the matrix size and the result reports the written address with addressResized true. numberFormats must match the written region exactly. Every matrix is checked before the first write. Writing into cells that already hold non-empty content is refused with TARGET_RANGE_NOT_EMPTY unless overwriteConfirmed is true. Every write is read back: when the host silently ignores it (a protected sheet, for example) the call fails with SHEET_PROTECTED or WRITE_NOT_APPLIED instead of reporting success, and a read-back that cannot be performed returns verified false with verification.status unverified.",
     inputSchema: {
       type: "object",
       properties: {
@@ -189,6 +189,7 @@ export const tools = [
         formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema }, required: ["address", "formulas"], additionalProperties: false } },
         numberFormats: matrixSchema,
         treatLeadingEqualsAsFormula: { type: "boolean" },
+        overwriteConfirmed: { type: "boolean", description: "Set true to allow overwriting cells that already contain non-empty content." },
       },
       required: ["address"],
       additionalProperties: false,
@@ -325,10 +326,10 @@ export const tools = [
   },
   {
     name: "et.write_blocks",
-    description: "Apply multiple WPS Spreadsheet write and format blocks with per-block results. Each block follows et.write_range size rules: a matrix larger than its address fails that block with ET_RANGE_SIZE_MISMATCH and writes nothing. The run stops at the first failed block unless continueOnError is true. A block that fails after its write step keeps the applied steps in its result.",
+    description: "Apply multiple WPS Spreadsheet write and format blocks with per-block results. Each block follows et.write_range size rules: a matrix larger than its address fails that block with ET_RANGE_SIZE_MISMATCH and writes nothing. The run stops at the first failed block unless continueOnError is true. A block that fails after its write step keeps the applied steps in its result. If any block would overwrite non-empty cells without confirmation, the whole batch writes nothing and returns preflightFailed true (pass overwriteConfirmed at the top level or on that block). Written blocks are read back: a block the host silently ignored is reported ok false with SHEET_PROTECTED, WRITE_NOT_APPLIED or WRITE_VERIFICATION_UNAVAILABLE.",
     inputSchema: {
       type: "object",
-      properties: { sessionId: { type: "string" }, continueOnError: { type: "boolean" }, verifyAfterBatch: { type: "boolean" }, blocks: { type: "array", items: { type: "object", properties: { sheetName: { type: "string" }, address: { type: "string" }, values: matrixSchema, formulas: matrixSchema, formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema }, required: ["address", "formulas"], additionalProperties: false } }, numberFormats: matrixSchema, treatLeadingEqualsAsFormula: { type: "boolean", description: "Set false to write leading-equals strings as text instead of formulas for this block." }, format: { type: "object", additionalProperties: true } }, required: ["address"], additionalProperties: false } } },
+      properties: { sessionId: { type: "string" }, continueOnError: { type: "boolean" }, verifyAfterBatch: { type: "boolean" }, overwriteConfirmed: { type: "boolean", description: "Set true to allow every block in this batch to overwrite non-empty cells." }, blocks: { type: "array", items: { type: "object", properties: { sheetName: { type: "string" }, address: { type: "string" }, values: matrixSchema, formulas: matrixSchema, formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema }, required: ["address", "formulas"], additionalProperties: false } }, numberFormats: matrixSchema, treatLeadingEqualsAsFormula: { type: "boolean", description: "Set false to write leading-equals strings as text instead of formulas for this block." }, overwriteConfirmed: { type: "boolean", description: "Set true to allow this block to overwrite non-empty cells." }, format: { type: "object", additionalProperties: true } }, required: ["address"], additionalProperties: false } } },
       required: ["blocks"],
       additionalProperties: false,
     },

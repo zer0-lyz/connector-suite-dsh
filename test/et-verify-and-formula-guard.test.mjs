@@ -221,7 +221,7 @@ test('formula matrix failure with a partial commit repairs only the missing rows
 
 test('formula matrix failure whose read-back also fails reports not applied and writes nothing extra', () => {
   const r = runtime({ matrixSetThrows: true, formulaReadThrows: true });
-  const out = r.run(`wpsConnectorEtWriteRange({ address: 'A1:B2', formulas: ${JSON.stringify([['=1', '=2'], ['=3', '=4']])} })`);
+  const out = r.run(`wpsConnectorEtWriteRange({ address: 'A1:B2', formulas: ${JSON.stringify([['=1', '=2'], ['=3', '=4']])}, overwriteConfirmed: true })`);
   assert.equal(out.formulasApplied, false, 'an unverifiable partial commit must not be reported as applied');
   const diag = r.run('wpsConnectorEtFormulaDiagnosticsSnapshot()');
   assert.equal(diag.unverifiedFailures, 1);

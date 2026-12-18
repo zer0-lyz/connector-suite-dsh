@@ -1,5 +1,5 @@
 // 0.2.6 起非商业许可定稿：条款生效文本、历史 MIT 保留、README 披露与版本号一致。
-// 版本断言跟着 package.json 走（当前 0.3.3）；许可条款的生效版本仍是 v0.2.6，不要跟着改。
+// 版本断言跟着 package.json 走（当前 0.3.7）；许可条款的生效版本仍是 v0.2.6，不要跟着改。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -27,7 +27,7 @@ test('LICENSE 是已定稿的非商业条款（不是候选稿），保留历史
   // 打包清单与元数据。
   assert.ok(pkg.files.includes('LICENSE-MIT-LEGACY'));
   assert.equal(pkg.license, 'SEE LICENSE IN LICENSE');
-  assert.equal(pkg.version, '0.3.3');
+  assert.equal(pkg.version, '0.3.7');
   // README 必须清楚披露许可（市场要求：安装前可见）。
   assert.match(readme, /个人非商业免费/);
   assert.match(readme, /商业授权/);

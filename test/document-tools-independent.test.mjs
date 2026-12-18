@@ -70,3 +70,21 @@ test('existing independent name is not overwritten and runner errors propagate',
   assert.ok(state.documentToolsSkipped.includes(existing.name));
   await assert.rejects(tools.get('connector_suite_wpp_read_table').execute({}, { agent: { session: { id: 'thread' } } }), /mock error/);
 });
+
+test('verify_range preserves failed verification verdicts but throws execution errors', async () => {
+  const tools = registry();
+  let result = {
+    ok: false,
+    checks: { formulaErrors: false },
+    formulaErrorCount: 1,
+    formulaErrors: [{ address: 'C2', value: '#DIV/0!', formula: '=1/0' }],
+  };
+  await registerDocumentTools(context(tools, 'thread'), {}, { runner: async () => result });
+  const execute = tools.get('connector_suite_et_verify_range').execute;
+  const exec = { agent: { session: { id: 'thread' } } };
+  assert.deepEqual(await execute({ address: 'C2' }, exec), result);
+  result = { ok: false, error: { message: 'host failure' } };
+  await assert.rejects(execute({ address: 'C2' }, exec), /host failure/);
+  result = { ok: false };
+  await assert.rejects(execute({ address: 'C2' }, exec), /et\.verify_range 执行失败/);
+});

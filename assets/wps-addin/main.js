@@ -7,8 +7,8 @@ function resolveWpsConnectorBridgeUrl() {
   }
   return origin;
 }
-const WPS_CONNECTOR_CLIENT_VERSION = "0.3.3";
-const WPS_CONNECTOR_CLIENT_BUILD = "2026.12.10-dsh.1";
+const WPS_CONNECTOR_CLIENT_VERSION = "0.3.7";
+const WPS_CONNECTOR_CLIENT_BUILD = "2026.12.18-dsh.5";
 const WPS_CONNECTOR_SELECTION_PREVIEW_CELL_LIMIT = 256;
 const WPS_CONNECTOR_ET_DISPLAY_TEXT_CELL_LIMIT = 256;
 const WPS_CONNECTOR_ET_SOURCE_MAX_CELLS = 100000;
@@ -144,9 +144,29 @@ function wpsConnectorLargeSelectionContext(shape) {
     warning: "Selection is too large to preview safely; select a smaller range or pass an explicit address to et.read_range.",
   };
 }
+const WPS_CONNECTOR_ET_PREVIEW_ROW_LIMIT = 4;
+const WPS_CONNECTOR_ET_PREVIEW_COLUMN_LIMIT = 6;
+const WPS_CONNECTOR_ET_PREVIEW_CHAR_LIMIT = 500;
 function wpsConnectorPreviewValues(values) {
-  const rows = wpsConnectorNormalizeValues(values).slice(0, 4).map((row) => row.slice(0, 6).map((cell) => String(cell ?? "")).join("\t"));
-  return rows.join("\n").slice(0, 500);
+  const rows = wpsConnectorNormalizeValues(values).slice(0, WPS_CONNECTOR_ET_PREVIEW_ROW_LIMIT).map((row) => row.slice(0, WPS_CONNECTOR_ET_PREVIEW_COLUMN_LIMIT).map((cell) => String(cell ?? "")).join("\t"));
+  return rows.join("\n").slice(0, WPS_CONNECTOR_ET_PREVIEW_CHAR_LIMIT);
+}
+// 预览是裁剪过的：调用方必须能从返回里看出"这不是全量"，否则会把截断当完整数据。
+function wpsConnectorPreviewMeta(values) {
+  const matrix = wpsConnectorNormalizeValues(values);
+  const rowCount = matrix.length;
+  const columnCount = matrix.reduce((max, row) => Math.max(max, Array.isArray(row) ? row.length : 1), 0);
+  const previewRowCount = Math.min(rowCount, WPS_CONNECTOR_ET_PREVIEW_ROW_LIMIT);
+  const previewColumnCount = Math.min(columnCount, WPS_CONNECTOR_ET_PREVIEW_COLUMN_LIMIT);
+  const text = wpsConnectorPreviewValues(values);
+  return {
+    rowCount,
+    columnCount,
+    previewRowCount,
+    previewColumnCount,
+    charLimit: WPS_CONNECTOR_ET_PREVIEW_CHAR_LIMIT,
+    truncated: rowCount > previewRowCount || columnCount > previewColumnCount || text.length >= WPS_CONNECTOR_ET_PREVIEW_CHAR_LIMIT,
+  };
 }
 
 function wpsConnectorColumnName(index) {
@@ -637,9 +657,10 @@ function wpsConnectorEtReadPropertyMatrix(range, shape, properties, options = {}
   return matrix;
 }
 function wpsConnectorEtDisplayValue(value, format = {}, rawText) {
-  if (value === null || value === undefined) return "";
-  const pattern = String(format.numberFormat || "");
   const hostText = rawText === undefined || rawText === null ? "" : String(rawText);
+  // 错误单元格（#DIV/0! 等）在 Value2 上是 null，只有宿主 Text 有内容：不能丢成空串。
+  if (value === null || value === undefined) return hostText;
+  const pattern = String(format.numberFormat || "");
   const numericValue = typeof value === "number"
     ? value
     : typeof value === "string" && /^[-+]?\d+(?:\.\d+)?$/.test(value.trim())
@@ -2108,8 +2129,19 @@ async function wpsConnectorEtReadRange(input = {}) {
   }
   const includeDisplayText = Array.isArray(displayTextMatrix);
   const result = { host: "et", sheetName: String(wpsConnectorMember(sheet, "Name") || input.sheetName || ""), address, values, text: includeDisplayText ? wpsConnectorPreviewValues(displayTextMatrix) : wpsConnectorPreviewValues(values) };
+  result.textPreview = wpsConnectorPreviewMeta(includeDisplayText ? displayTextMatrix : values);
   if (includeDisplayText) result.displayText = displayTextMatrix;
   if (requestedDisplayText && !includeDisplayText) result.displayTextSkipped = true;
+  try {
+    const errorScan = wpsConnectorEtScanFormulaErrors(range, shape, sheet);
+    if (errorScan.skipped) {
+      result.formulaErrorScan = { skipped: true, reason: errorScan.reason, cellCount: errorScan.cellCount, limit: errorScan.limit };
+    } else {
+      result.formulaErrors = errorScan.errors;
+      result.formulaErrorCount = errorScan.errors.length;
+      result.formulaErrorScan = { skipped: false, cellCount: errorScan.cellCount, limit: errorScan.limit };
+    }
+  } catch (error) { result.formulaErrorWarning = error.message; }
   if (input.includeFormulas) {
     try { result.formulas = wpsConnectorMember(range, "Formula") || wpsConnectorMember(range, "FormulaLocal"); } catch (error) { result.formulaWarning = error.message; }
   }
@@ -2140,6 +2172,168 @@ async function wpsConnectorEtReadRange(input = {}) {
   }
   return result;
 }
+const WPS_CONNECTOR_ET_ERROR_TOKENS = new Set(["#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NULL!", "#NUM!", "#GETTING_DATA"]);
+const WPS_CONNECTOR_ET_ERROR_SCAN_CELL_LIMIT = 2000;
+function wpsConnectorEtSheetProtection(sheet) {
+  const value = wpsConnectorSafeGet(sheet, "ProtectContents");
+  if (value === null || value === undefined || value === "") return null;
+  return Boolean(Number(value) || value === true);
+}
+function wpsConnectorEtCountNonEmptyCells(range) {
+  const raw = wpsConnectorMember(range, "Value2");
+  const rawFormulas = wpsConnectorMember(range, "Formula") || wpsConnectorMember(range, "FormulaLocal");
+  const values = raw === undefined || raw === null ? [] : wpsConnectorNormalizeValues(raw);
+  const formulas = rawFormulas === undefined || rawFormulas === null ? [] : wpsConnectorNormalizeValues(rawFormulas);
+  const rowCount = Math.max(values.length, formulas.length);
+  let count = 0;
+  for (let rowIndex = 0; rowIndex < rowCount; rowIndex += 1) {
+    const valueRow = Array.isArray(values[rowIndex]) ? values[rowIndex] : [values[rowIndex]];
+    const formulaRow = Array.isArray(formulas[rowIndex]) ? formulas[rowIndex] : [formulas[rowIndex]];
+    const columnCount = Math.max(valueRow.length, formulaRow.length);
+    for (let columnIndex = 0; columnIndex < columnCount; columnIndex += 1) {
+      const value = valueRow[columnIndex];
+      const formula = formulaRow[columnIndex];
+      const hasValue = value !== null && value !== undefined && !(typeof value === "string" && value.trim() === "");
+      const hasFormula = typeof formula === "string" && formula.trim().startsWith("=");
+      if (hasValue || hasFormula) count += 1;
+    }
+  }
+  return count;
+}
+// 公式错误在 Value2 上表现为 null，只能逐格读宿主 Text 才能看见。
+function wpsConnectorEtScanFormulaErrors(range, shape, worksheet = null, limit = WPS_CONNECTOR_ET_ERROR_SCAN_CELL_LIMIT) {
+  const cellCount = shape.rowCount * shape.columnCount;
+  if (cellCount > limit) {
+    return { skipped: true, reason: `cell count ${cellCount} exceeds the ${limit} cell formula error scan limit`, cellCount, limit, errors: [] };
+  }
+  const startRow = Number(wpsConnectorMember(range, "Row")) || 1;
+  const startColumn = Number(wpsConnectorMember(range, "Column")) || 1;
+  const errors = [];
+  for (let row = 1; row <= shape.rowCount; row += 1) {
+    for (let column = 1; column <= shape.columnCount; column += 1) {
+      const cell = wpsConnectorEtCellAt(range, row, column, worksheet);
+      if (!cell) continue;
+      const text = String(wpsConnectorSafeGet(cell, "Text") ?? "").trim();
+      if (!text || !WPS_CONNECTOR_ET_ERROR_TOKENS.has(text.toUpperCase())) continue;
+      const formula = String(wpsConnectorSafeGet(cell, "Formula") ?? wpsConnectorSafeGet(cell, "FormulaLocal") ?? "");
+      errors.push({ address: wpsConnectorA1(startRow + row - 1, startColumn + column - 1), text, formula });
+    }
+  }
+  return { skipped: false, reason: "", cellCount, limit, errors };
+}
+function wpsConnectorEtOverwritePreview(prepared) {
+  const targets = [];
+  if (prepared.values || prepared.explicitFormulas) targets.push({ address: prepared.address, range: prepared.range });
+  for (const item of prepared.formulaRanges || []) targets.push({ address: item.address, range: prepared.sheet.Range(item.address) });
+  let nonEmptyCellCount = 0;
+  const hitTargets = [];
+  for (const target of targets) {
+    const count = wpsConnectorEtCountNonEmptyCells(target.range);
+    if (count > 0) {
+      nonEmptyCellCount += count;
+      hitTargets.push({ address: target.address, nonEmptyCellCount: count });
+    }
+  }
+  return { willOverwrite: nonEmptyCellCount > 0, nonEmptyCellCount, targets: hitTargets };
+}
+function wpsConnectorEtAssertOverwriteAllowed(prepared, confirmed) {
+  if (confirmed === true) return;
+  const preview = wpsConnectorEtOverwritePreview(prepared);
+  if (!preview.willOverwrite) return;
+  wpsConnectorFail("TARGET_RANGE_NOT_EMPTY", `Target ranges contain non-empty cells (${preview.nonEmptyCellCount}). Set overwriteConfirmed=true to write.`, {
+    address: prepared.address,
+    requestedAddress: prepared.requestedAddress,
+    sheetName: String(wpsConnectorCall(prepared.sheet.Name) || prepared.fallbackSheetName || ""),
+    nonEmptyCellCount: preview.nonEmptyCellCount,
+    targets: preview.targets,
+  });
+}
+// 写后回读比对：宿主"成功"不等于写进去了（受保护表/只读区域会静默忽略）。
+function wpsConnectorEtVerifyPreparedWrite(prepared) {
+  const { sheet, range, address, values, explicitFormulas, formulaRanges, treatLeadingEqualsAsFormula } = prepared;
+  const startRow = Number(wpsConnectorMember(range, "Row")) || 1;
+  const startColumn = Number(wpsConnectorMember(range, "Column")) || 1;
+  const actualValues = wpsConnectorNormalizeValues(wpsConnectorMember(range, "Value2"));
+  const actualFormulas = wpsConnectorNormalizeValues(wpsConnectorMember(range, "Formula") || wpsConnectorMember(range, "FormulaLocal"));
+  const derivedFormulas = values && treatLeadingEqualsAsFormula ? wpsConnectorLeadingEqualsToFormulas(values) : null;
+  const diffs = [];
+  const pushDiff = (row, column, field, expected, actual) => {
+    if (diffs.length >= 20) return;
+    diffs.push({ address: wpsConnectorA1(row, column), field, expected, actual: actual ?? null });
+  };
+  let expectedCount = 0;
+  let checkedCount = 0;
+  if (values) {
+    expectedCount += 1;
+    checkedCount += 1;
+    const expected = wpsConnectorNormalizeValues(values);
+    for (let r = 0; r < expected.length; r += 1) {
+      const row = Array.isArray(expected[r]) ? expected[r] : [expected[r]];
+      for (let c = 0; c < row.length; c += 1) {
+        const expectedFormula = derivedFormulas && Array.isArray(derivedFormulas[r]) ? derivedFormulas[r][c] : "";
+        const absoluteRow = startRow + r;
+        const absoluteColumn = startColumn + c;
+        // 以公式形式写入的单元格只能比公式文本：Value2 回读的是计算结果，不是写入串。
+        if (typeof expectedFormula === "string" && expectedFormula.trim()) {
+          const actualFormula = actualFormulas[r]?.[c] ?? "";
+          if (wpsConnectorEtNormalizeFormulaText(expectedFormula) !== wpsConnectorEtNormalizeFormulaText(actualFormula)) {
+            pushDiff(absoluteRow, absoluteColumn, "formulas", expectedFormula, actualFormula);
+          }
+          continue;
+        }
+        const actualValue = actualValues[r]?.[c] ?? null;
+        if (wpsConnectorEtNormalizeCompareValue(row[c]) !== wpsConnectorEtNormalizeCompareValue(actualValue)) {
+          pushDiff(absoluteRow, absoluteColumn, "values", row[c], actualValue);
+        }
+      }
+    }
+  }
+  if (explicitFormulas) {
+    expectedCount += 1;
+    checkedCount += 1;
+    diffs.push(...wpsConnectorEtCompareFormulaMatrix(explicitFormulas, actualFormulas, address).slice(0, Math.max(0, 20 - diffs.length)));
+  }
+  for (const item of formulaRanges || []) {
+    expectedCount += 1;
+    checkedCount += 1;
+    const sub = sheet.Range(item.address);
+    diffs.push(...wpsConnectorEtCompareFormulaMatrix(item.formulas, wpsConnectorMember(sub, "Formula") || wpsConnectorMember(sub, "FormulaLocal"), item.address).slice(0, Math.max(0, 20 - diffs.length)));
+  }
+  return {
+    expectedCount,
+    checkedCount,
+    mismatchCount: diffs.length,
+    diffs,
+    truncated: diffs.length >= 20,
+    sheetProtected: wpsConnectorEtSheetProtection(sheet),
+  };
+}
+function wpsConnectorEtWriteFailure(prepared, verification, phase) {
+  const sheetProtected = verification.sheetProtected === true;
+  return {
+    code: sheetProtected ? "SHEET_PROTECTED" : "WRITE_NOT_APPLIED",
+    phase,
+    message: sheetProtected
+      ? "The worksheet is protected, so the host silently ignored the write; nothing was applied."
+      : "The host reported success but the read-back does not match what was requested.",
+    details: {
+      address: prepared.address,
+      requestedAddress: prepared.requestedAddress,
+      sheetName: String(wpsConnectorCall(prepared.sheet.Name) || prepared.fallbackSheetName || ""),
+      sheetProtected: verification.sheetProtected,
+      expectedCount: verification.expectedCount,
+      checkedCount: verification.checkedCount,
+      mismatchCount: verification.mismatchCount,
+      diffs: verification.diffs,
+      truncated: verification.truncated,
+    },
+  };
+}
+function wpsConnectorEtAssertWriteApplied(prepared, verification) {
+  if (verification.mismatchCount === 0) return;
+  const failure = wpsConnectorEtWriteFailure(prepared, verification, "write");
+  wpsConnectorFail(failure.code, failure.message, failure.details);
+}
 function wpsConnectorEtPrepareWrite(input = {}) {
   const { sheet, range: requestedRange, address: requestedAddress } = wpsConnectorRange(input);
   const values = input.values !== undefined ? wpsConnectorRequireMatrix(input.values, "values") : null;
@@ -2169,7 +2363,7 @@ function wpsConnectorEtPrepareWrite(input = {}) {
   for (const item of formulaRanges) {
     wpsConnectorRangeForMatrix(sheet, sheet.Range(item.address), item.formulas, "formulaRanges[].formulas");
   }
-  return {
+  const prepared = {
     sheet,
     range,
     address,
@@ -2182,6 +2376,9 @@ function wpsConnectorEtPrepareWrite(input = {}) {
     formulaRanges,
     treatLeadingEqualsAsFormula: input.treatLeadingEqualsAsFormula !== false,
   };
+  // 覆盖确认：目标区域已有内容时必须显式确认，否则这一块 0 写（语义对齐 Office 侧）。
+  wpsConnectorEtAssertOverwriteAllowed(prepared, input.overwriteConfirmed === true);
+  return prepared;
 }
 function wpsConnectorEtApplyPreparedWrite(prepared) {
   const { sheet, range, address, requestedAddress, values, explicitFormulas, numberFormats, formulaRanges, treatLeadingEqualsAsFormula } = prepared;
@@ -2211,7 +2408,26 @@ function wpsConnectorEtApplyPreparedWrite(prepared) {
   };
 }
 function wpsConnectorEtWriteRange(input = {}) {
-  return wpsConnectorEtApplyPreparedWrite(wpsConnectorEtPrepareWrite(input));
+  const prepared = wpsConnectorEtPrepareWrite(input);
+  const output = wpsConnectorEtApplyPreparedWrite(prepared);
+  let verification;
+  try {
+    verification = wpsConnectorEtVerifyPreparedWrite(prepared);
+  } catch (error) {
+    // 回读本身失败（宿主读 Value2/Formula 抛错）时不能声称已验证，但也不能吞掉既有的写入结果语义
+    // （例如 formula 应用失败时的 formulasApplied=false），因此不抛异常，而是显式标记未验证。
+    return {
+      ...output,
+      verified: false,
+      verification: { status: "unverified", ok: false, reason: error?.message || String(error), expectedCount: 0, checkedCount: 0, mismatchCount: 0, diffs: [], truncated: false },
+    };
+  }
+  wpsConnectorEtAssertWriteApplied(prepared, verification);
+  return {
+    ...output,
+    verified: true,
+    verification: { status: "passed", ok: true, expectedCount: verification.expectedCount, checkedCount: verification.checkedCount, mismatchCount: 0, diffs: [], truncated: false },
+  };
 }
 function wpsConnectorColorValue(value) {
   const text = String(value || "").replace("#", "");
@@ -2318,6 +2534,18 @@ function wpsConnectorEtVerifyRange(input = {}) {
       if (errorValues.has(text.toUpperCase())) errors.push({ address: wpsConnectorA1(shape.row + r, shape.column + c), value: text, formula: formulas[r]?.[c] });
     }
   }
+  // Value2 为 null 的错误单元格只能靠逐格宿主 Text 发现，否则 verify 会把错误当通过。
+  let formulaErrorScan = null;
+  try {
+    const scan = wpsConnectorEtScanFormulaErrors(range, shape, sheet);
+    formulaErrorScan = { skipped: scan.skipped, reason: scan.reason, cellCount: scan.cellCount, limit: scan.limit };
+    if (!scan.skipped) {
+      for (const item of scan.errors) {
+        if (errors.some((existing) => existing.address === item.address)) continue;
+        errors.push({ address: item.address, value: item.text, formula: item.formula });
+      }
+    }
+  } catch (error) { formulaErrorScan = { skipped: true, reason: error.message }; }
   const checks = { formulaErrors: errors.length === 0 };
   // 只匹配错误串不足以核对写入：给了期望值/期望公式就逐格比对。
   const expectedValues = input.expectedValues !== undefined ? wpsConnectorRequireMatrix(input.expectedValues, "expectedValues") : null;
@@ -2334,6 +2562,7 @@ function wpsConnectorEtVerifyRange(input = {}) {
     checks,
     formulaErrorCount: errors.length,
     formulaErrors: errors,
+    formulaErrorScan,
     valueMismatchCount: valueDiffs.length,
     valueMismatches: valueDiffs,
     formulaMismatchCount: formulaDiffs.length,
@@ -2464,10 +2693,25 @@ function wpsConnectorEtFindCells(input = {}) {
   const needle = input.matchCase ? query : query.toLowerCase();
   const max = Number(input.maxResults || 50);
   const results = [];
+  // 错误单元格 Value2 为 null：为空值格补一次逐格宿主文本，否则按错误文本搜不到。
+  let textMatrix = null;
+  let textMatrixAttempted = false;
+  const readTextMatrix = () => {
+    if (textMatrixAttempted) return textMatrix;
+    textMatrixAttempted = true;
+    if (shape.rowCount * shape.columnCount > WPS_CONNECTOR_ET_ERROR_SCAN_CELL_LIMIT) return null;
+    textMatrix = wpsConnectorEtRangeMatrix(used, shape, (cell) => String(wpsConnectorSafeGet(cell, "Text") ?? ""), sheet);
+    return textMatrix;
+  };
   for (let r = 0; r < values.length && results.length < max; r += 1) {
     const row = Array.isArray(values[r]) ? values[r] : [values[r]];
     for (let c = 0; c < row.length && results.length < max; c += 1) {
-      const raw = String(row[c] ?? "");
+      let raw = String(row[c] ?? "");
+      if (raw === "" && query) {
+        const texts = readTextMatrix();
+        const alternative = texts?.[r]?.[c];
+        if (alternative) raw = String(alternative);
+      }
       const hay = input.matchCase ? raw : raw.toLowerCase();
       const ok = input.matchEntireCell ? hay === needle : hay.includes(needle);
       if (ok) {
@@ -2479,15 +2723,72 @@ function wpsConnectorEtFindCells(input = {}) {
   }
   return { host: "et", sheetName: String(wpsConnectorMember(sheet, "Name") || input.sheetName || ""), query, count: results.length, results };
 }
+function wpsConnectorEtBlocksOverwritePreflight(blocks, input = {}) {
+  const offending = [];
+  for (const [index, block] of blocks.entries()) {
+    if (!block || !block.address) continue;
+    const hasContent = block.values !== undefined || Boolean(block.formulas) || (Array.isArray(block.formulaRanges) && block.formulaRanges.length > 0);
+    if (!hasContent) continue;
+    if (block.overwriteConfirmed === true || input.overwriteConfirmed === true) continue;
+    let prepared;
+    try {
+      // 以"已确认"绕过本块自己的覆盖检查，这里只做统计；尺寸/地址错误留给该块自己的预检。
+      prepared = wpsConnectorEtPrepareWrite({ ...block, sessionId: input.sessionId, overwriteConfirmed: true });
+    } catch { continue; }
+    const preview = wpsConnectorEtOverwritePreview(prepared);
+    if (!preview.willOverwrite) continue;
+    offending.push({ index, address: prepared.address || block.address, nonEmptyCellCount: preview.nonEmptyCellCount, targets: preview.targets });
+  }
+  return offending;
+}
 function wpsConnectorEtWriteBlocks(input = {}) {
   if (input.verifyAfterBatch === true) return wpsConnectorEtWriteBlocksVerified(input);
+  const blocks = Array.isArray(input.blocks) ? input.blocks : [];
+  // 覆盖确认是整批前置条件：任一块会未授权覆盖就整批 0 写，不允许"前面几块已经写进去"。
+  const offending = wpsConnectorEtBlocksOverwritePreflight(blocks, input);
+  if (offending.length) {
+    const results = blocks.map((block, index) => {
+      const hit = offending.find((item) => item.index === index);
+      return {
+        index,
+        address: block?.address || "",
+        ok: false,
+        skipped: !hit,
+        steps: [],
+        error: hit
+          ? { code: "TARGET_RANGE_NOT_EMPTY", phase: `block:${index}`, message: `Target ranges contain non-empty cells (${hit.nonEmptyCellCount}). Set overwriteConfirmed=true to write.`, details: { address: hit.address, nonEmptyCellCount: hit.nonEmptyCellCount, targets: hit.targets } }
+          : { code: "BATCH_PREFLIGHT_FAILED", phase: `block:${index}`, message: "Batch preflight failed; no block was written.", details: {} },
+      };
+    });
+    return { host: "et", blockCount: blocks.length, okCount: 0, failedCount: results.length, preflightFailed: true, results };
+  }
   const results = [];
-  for (const [index, block] of (input.blocks || []).entries()) {
+  for (const [index, block] of blocks.entries()) {
     const steps = [];
     try {
       if (!block.address) wpsConnectorFail("INVALID_ADDRESS", "blocks[].address is required.", { field: "blocks[].address", index });
       if (block.values !== undefined || block.formulas || block.formulaRanges || block.numberFormats) {
-        steps.push({ step: "write", ok: true, result: wpsConnectorEtWriteRange({ ...block, sessionId: input.sessionId }) });
+        const prepared = wpsConnectorEtPrepareWrite({ ...block, sessionId: input.sessionId, overwriteConfirmed: block.overwriteConfirmed === true || input.overwriteConfirmed === true });
+        steps.push({ step: "write", ok: true, result: wpsConnectorEtApplyPreparedWrite(prepared) });
+        // 写后必须回读：宿主静默忽略（受保护表等）时这一块要报失败，而不是 ok:true。
+        let verification;
+        try {
+          verification = wpsConnectorEtVerifyPreparedWrite(prepared);
+        } catch (error) {
+          // 回读不可用时同样不能报 ok:true：这一块算失败，并说明原因。
+          const failure = { code: "WRITE_VERIFICATION_UNAVAILABLE", phase: `block:${index}`, message: `The write could not be verified: ${error?.message || String(error)}`, details: { address: prepared.address, requestedAddress: block.address, sheetName: block.sheetName } };
+          steps.push({ step: "verify", ok: false, error: failure });
+          results.push({ index, address: block.address, ok: false, steps, error: failure });
+          if (!input.continueOnError) break;
+          continue;
+        }
+        if (verification.mismatchCount > 0) {
+          const failure = wpsConnectorEtWriteFailure(prepared, verification, `block:${index}`);
+          steps.push({ step: "verify", ok: false, error: failure });
+          results.push({ index, address: block.address, ok: false, steps, error: failure });
+          if (!input.continueOnError) break;
+          continue;
+        }
       }
       if (block.format) {
         steps.push({ step: "format", ok: true, result: wpsConnectorEtFormatRange({ ...block.format, sheetName: block.sheetName, address: block.address, sessionId: input.sessionId }) });
@@ -2500,7 +2801,7 @@ function wpsConnectorEtWriteBlocks(input = {}) {
       if (!input.continueOnError) break;
     }
   }
-  return { host: "et", blockCount: (input.blocks || []).length, okCount: results.filter((r) => r.ok).length, failedCount: results.filter((r) => !r.ok).length, results };
+  return { host: "et", blockCount: blocks.length, okCount: results.filter((r) => r.ok).length, failedCount: results.filter((r) => !r.ok).length, results };
 }
 function wpsConnectorEtNormalizeCompareValue(value) {
   if (value === null || value === undefined) return "";
@@ -2609,7 +2910,7 @@ function wpsConnectorEtWriteBlocksVerified(input = {}) {
     try {
       if (!block.address) wpsConnectorFail("INVALID_ADDRESS", "blocks[].address is required.", { field: "blocks[].address", index });
       record.hasWrite = block.values !== undefined || Boolean(block.formulas || block.formulaRanges || block.numberFormats);
-      if (record.hasWrite) record.preparedWrite = wpsConnectorEtPrepareWrite({ ...block, sessionId: input.sessionId });
+      if (record.hasWrite) record.preparedWrite = wpsConnectorEtPrepareWrite({ ...block, sessionId: input.sessionId, overwriteConfirmed: block.overwriteConfirmed === true || input.overwriteConfirmed === true });
       if (block.format) {
         wpsConnectorRange({ sheetName: block.sheetName, address: block.address });
         wpsConnectorAlignment(block.format.horizontalAlignment, "horizontalAlignment");
@@ -2669,9 +2970,40 @@ function wpsConnectorEtWriteBlocksVerified(input = {}) {
   try {
     for (const record of records) {
       if (!record.ok) continue;
-      const counted = wpsConnectorEtVerifyBlockWrite(record, diffs);
+      const blockDiffs = [];
+      let counted;
+      try {
+        counted = wpsConnectorEtVerifyBlockWrite(record, blockDiffs);
+      } catch (error) {
+        // 块级归因：这一块回读不了，同样不能留在 ok:true 里。
+        record.ok = false;
+        record.error = { code: "WRITE_VERIFICATION_UNAVAILABLE", phase: `block:${record.index}`, message: `The block could not be verified: ${error?.message || String(error)}`, details: { address: record.output?.address || record.block.address, requestedAddress: record.block.address, sheetName: record.block.sheetName } };
+        record.steps.push({ step: "verify", ok: false, error: record.error });
+        verificationError = verificationError || record.error;
+        continue;
+      }
       expectedCount += counted.expectedCount;
       checkedCount += counted.checkedCount;
+      diffs.push(...blockDiffs);
+      if (blockDiffs.length === 0) continue;
+      // 块级归因：这一块没写进去就必须 ok:false，不能只在汇总里报 mismatch。
+      const prepared = record.preparedWrite || {
+        address: record.output?.address || record.block.address,
+        requestedAddress: record.block.address,
+        sheet: wpsConnectorSheet({ sheetName: record.block.sheetName }),
+        fallbackSheetName: record.block.sheetName,
+      };
+      const failure = wpsConnectorEtWriteFailure(prepared, {
+        expectedCount: counted.expectedCount,
+        checkedCount: counted.checkedCount,
+        mismatchCount: blockDiffs.length,
+        diffs: blockDiffs.slice(0, 20),
+        truncated: blockDiffs.length > 20,
+        sheetProtected: wpsConnectorEtSheetProtection(prepared.sheet),
+      }, `block:${record.index}`);
+      record.ok = false;
+      record.error = failure;
+      record.steps.push({ step: "verify", ok: false, error: failure });
     }
   } catch (error) {
     verificationError = wpsConnectorErrorDetails(error, "verification");
@@ -2889,14 +3221,14 @@ function wpsConnectorWppNativeToNormalized(model, nativeOffset) {
   for (let i = 0; i < model.normalizedToRaw.length; i += 1) if (model.normalizedToRaw[i] >= rawOffset) return i;
   return model.text.length;
 }
-function wpsConnectorWppRangeDetails(range) {
-  const model = wpsConnectorWppTextModel();
+function wpsConnectorWppRangeDetails(range, options = {}) {
+  const model = options.model || wpsConnectorWppTextModel();
   const nativeStart = Number(wpsConnectorSafeGet(range, "Start"));
   const nativeEnd = Number(wpsConnectorSafeGet(range, "End"));
   const start = Number.isFinite(nativeStart) ? wpsConnectorWppNativeToNormalized(model, nativeStart) : null;
   const end = Number.isFinite(nativeEnd) ? wpsConnectorWppNativeToNormalized(model, nativeEnd) : null;
   const text = wpsConnectorWppNormalizeRangeText(wpsConnectorCall(range?.Text));
-  return { start, end, normalizedStart: start, normalizedEnd: end, nativeStart: Number.isFinite(nativeStart) ? nativeStart : null, nativeEnd: Number.isFinite(nativeEnd) ? nativeEnd : null, text, selectedText: text, length: text.length, ...wpsConnectorWppRangeContext(range) };
+  return { start, end, normalizedStart: start, normalizedEnd: end, nativeStart: Number.isFinite(nativeStart) ? nativeStart : null, nativeEnd: Number.isFinite(nativeEnd) ? nativeEnd : null, text, selectedText: text, length: text.length, ...(options.context || wpsConnectorWppRangeContext(range)) };
 }
 function wpsConnectorWppSelectionRange() {
   const range = wpsConnectorApp().Selection?.Range;
@@ -3389,18 +3721,34 @@ function wpsConnectorWppDeleteExtraBlankParagraphs() {
 }
 
 
-function wpsConnectorWppRangeContext(range) {
+function wpsConnectorWppRangeContext(range, cachedParagraphs = null) {
   const context = { paragraphIndex: null, isInsideTable: false, tableIndex: null, cellRow: null, cellColumn: null };
   try {
-    const paragraphs = wpsConnectorApp().ActiveDocument?.Paragraphs;
-    const count = Number(wpsConnectorSafeGet(paragraphs, "Count") || 0);
+    const paragraphs = cachedParagraphs ? null : wpsConnectorApp().ActiveDocument?.Paragraphs;
+    const count = cachedParagraphs ? cachedParagraphs.length : Number(wpsConnectorSafeGet(paragraphs, "Count") || 0);
     const start = Number(wpsConnectorSafeGet(range, "Start"));
+    let matchStart = -Infinity;
+    let finalParagraphEnd = null;
     for (let i = 1; i <= count; i += 1) {
-      const pr = paragraphs.Item(i).Range;
-      const ps = Number(wpsConnectorSafeGet(pr, "Start"));
-      const pe = Number(wpsConnectorSafeGet(pr, "End"));
-      if (Number.isFinite(start) && start >= ps && start <= pe) { context.paragraphIndex = i; break; }
+      try {
+        const pr = cachedParagraphs ? cachedParagraphs[i - 1] : paragraphs.Item(i).Range;
+        if (!pr) continue;
+        const ps = Number(cachedParagraphs ? pr.start : wpsConnectorSafeGet(pr, "Start"));
+        const pe = Number(cachedParagraphs ? pr.end : wpsConnectorSafeGet(pr, "End"));
+        if (!Number.isFinite(ps) || !Number.isFinite(pe) || pe < ps) continue;
+        if (i === count) finalParagraphEnd = pe;
+        // Paragraph ranges are half-open: at a shared boundary, the next
+        // paragraph owns the caret. Prefer the greatest matching start if the
+        // host reports overlapping ranges.
+        if (Number.isFinite(start) && start >= ps && start < pe && ps >= matchStart) {
+          context.paragraphIndex = i;
+          matchStart = ps;
+        }
+      } catch {}
     }
+    // Word/WPS can place a caret exactly at the document's final End, outside
+    // every half-open paragraph range; attribute that position to the last one.
+    if (!context.paragraphIndex && Number.isFinite(start) && count > 0 && start === finalParagraphEnd) context.paragraphIndex = count;
   } catch {}
   try { context.isInsideTable = Boolean(wpsConnectorMember(range, "Information", 12)); } catch {}
   try {
@@ -3456,11 +3804,12 @@ function wpsConnectorWppCombinedParagraphRange(indexes) {
   if (document?.Range && Number.isFinite(start) && Number.isFinite(end)) return document.Range(start, end);
   return first;
 }
-function wpsConnectorWppParagraphItem(index) {
-  const { paragraphIndex, paragraphCount, range } = wpsConnectorWppParagraphRange(index);
-  const details = wpsConnectorWppRangeDetails(range);
+function wpsConnectorWppParagraphItem(index, options = null) {
+  const { paragraphIndex, paragraphCount, range } = options ? { paragraphIndex: index, paragraphCount: options.count, range: options.paragraphs.Item(index).Range } : wpsConnectorWppParagraphRange(index);
+  const context = options ? wpsConnectorWppRangeContext(range, options.bounds()) : null;
+  const details = wpsConnectorWppRangeDetails(range, options ? { model: options.model(), context } : {});
   const text = details.text.replace(new RegExp("\\n+$", "g"), "");
-  return { index: paragraphIndex, paragraphIndex, paragraphCount, text, preview: text.slice(0, 240), range: details, styleName: String(wpsConnectorSafeGet(range, "Style") || ""), formatSummary: wpsConnectorWppParagraphFormatSummary(range), ...wpsConnectorWppRangeContext(range) };
+  return { index: paragraphIndex, paragraphIndex, paragraphCount, text, preview: text.slice(0, 240), range: details, styleName: String(wpsConnectorSafeGet(range, "Style") || ""), formatSummary: wpsConnectorWppParagraphFormatSummary(range), ...(context || wpsConnectorWppRangeContext(range)) };
 }
 function wpsConnectorWppParagraphLightItem(index, options = {}) {
   const { paragraphIndex, paragraphCount, range } = wpsConnectorWppParagraphRange(index);
@@ -3574,6 +3923,24 @@ function wpsConnectorWppListParagraphs(input = {}) {
     } catch (error) { fastPartTexts = null; fastPathReason = `text-read-failed:${error.message || String(error)}`; }
   }
   const items = [];
+  // Snapshot expensive document-wide data once per listing; never persist host
+  // ranges across calls, as the document can change between pages.
+  let cachedModel = null;
+  let cachedBounds = null;
+  const fullOptions = {
+    paragraphs, count,
+    model: () => cachedModel || (cachedModel = wpsConnectorWppTextModel()),
+    bounds: () => {
+      if (cachedBounds) return cachedBounds;
+      cachedBounds = Array.from({ length: count }, (_, n) => {
+        try {
+          const range = paragraphs.Item(n + 1).Range;
+          return { start: Number(wpsConnectorSafeGet(range, "Start")), end: Number(wpsConnectorSafeGet(range, "End")) };
+        } catch { return null; }
+      });
+      return cachedBounds;
+    },
+  };
   let lastIndex = startIndex - 1;
   let stoppedByTimeout = false;
   for (let i = startIndex; i <= count && i <= endIndex && items.length < maxCount; i += 1) {
@@ -3584,7 +3951,7 @@ function wpsConnectorWppListParagraphs(input = {}) {
         const fastText = fastPartTexts[i - 1].replace(new RegExp("\\n+$", "g"), "");
         full = { index: i, paragraphIndex: i, paragraphCount: count, text: fastText, preview: fastText.slice(0, 240), range: null, styleName: "", indexSource: "content-text-split" };
       } else {
-        full = lightweight ? wpsConnectorWppParagraphLightItem(i, { fields, needRange: fieldsNeedRange }) : wpsConnectorWppParagraphItem(i);
+        full = lightweight ? wpsConnectorWppParagraphLightItem(i, { fields, needRange: fieldsNeedRange }) : wpsConnectorWppParagraphItem(i, fullOptions);
       }
     }
     catch (error) { full = { index: i, paragraphIndex: i, paragraphCount: count, text: "", preview: "", range: null, styleName: "", error: { message: error.message || String(error) } }; }
