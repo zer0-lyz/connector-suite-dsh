@@ -41,7 +41,7 @@ function reset() {
  */
 function addSession(sessionId, host, documentName, { stale = false } = {}) {
   const session = sessionStore.registerSession(store, {
-    sessionId, host, documentName, documentKey: `/tmp/${sessionId}`,
+    sessionId, host, documentName, documentKey: `/tmp/${sessionId}`, commandProtocol: 'execution-id-v1',
   });
   if (stale) session.lastSeenAt = new Date(Date.now() - 120000).toISOString();
   return session;
@@ -55,6 +55,8 @@ async function callViaRunTool(toolName, input) {
   const next = sessionStore.takeNextCommand(store, session);
   const command = store.commands.get(next.command.commandId);
   sessionStore.completeCommand(store, command, {
+    sessionId: session.sessionId, documentKey: next.command.input.__wpsConnectorTarget.documentKey,
+    executionId: next.command.executionId, toolName: next.command.toolName,
     ok: true,
     result: { ok: true, echo: { tool: next.command.toolName, input: next.command.input } },
   });
@@ -526,13 +528,14 @@ await test('tools.register 抛错不影响整体', async () => {
   off();
 });
 
-await test('能登记三个绑定工具并拿到当前对话号', async () => {
+await test('能登记绑定及对账工具并拿到当前对话号', async () => {
   const registered = [];
   const ctx = { get: () => ({ register: (def) => { registered.push(def); return () => {}; } }), workspaceRegistry: {list: () => [{id:'P',path:'/synthetic',title:'P',sessionIds:[T1]}]}, sessionController: {list: async () => ({items:[{sessionId:T1}]})} };
   const off = bind.registerBindTools(ctx);
   assert.deepEqual(registered.map((d) => d.name).sort(), [
     'connector_suite_bind_document',
     'connector_suite_list_documents',
+    'connector_suite_reconcile_command',
     'connector_suite_unbind_document',
   ]);
 

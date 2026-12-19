@@ -121,43 +121,43 @@ await test('会话不存在返回 404', async () => {
 console.log('工具调用链路');
 
 await test('完整链路：调用 → 取命令 → 回传 → 拿结果', async () => {
-  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx', commandProtocol: 'execution-id-v1' } });
   await bindTrusted();
   const pending = trustedCall('et.read_range', { address: 'A1:B2' });
   await new Promise((resolve) => setTimeout(resolve, 20));
   const next = await call('GET', '/api/sessions/S1/commands/next', { token });
   assert.equal(next.data.command.toolName, 'et.read_range');
   assert.equal(next.data.command.input.address, 'A1:B2');
-  await call('POST', `/api/commands/${next.data.command.commandId}/result`, { token, body: { ok: true, result: { values: [[1, 2]] } } });
+  await call('POST', `/api/commands/${next.data.command.commandId}/result`, { token, body: { sessionId: 'S1', documentKey: '/tmp/a.xlsx', executionId: next.data.command.executionId, ok: true, result: { values: [[1, 2]] } } });
   const done = await pending;
   assert.equal(done.status, 200);
   assert.deepEqual(done.data.values, [[1, 2]]);
 });
 
 await test('加载项回传失败时工具调用方收到错误', async () => {
-  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx', commandProtocol: 'execution-id-v1' } });
   await bindTrusted();
   const pending = trustedCall('et.read_range', { address: 'A1' });
   await new Promise((resolve) => setTimeout(resolve, 20));
   const next = await call('GET', '/api/sessions/S1/commands/next', { token });
-  await call('POST', `/api/commands/${next.data.command.commandId}/result`, { token, body: { ok: false, error: { code: 'RANGE_NOT_FOUND', message: '区域不存在' } } });
+  await call('POST', `/api/commands/${next.data.command.commandId}/result`, { token, body: { sessionId: 'S1', documentKey: '/tmp/a.xlsx', executionId: next.data.command.executionId, ok: false, error: { code: 'RANGE_NOT_FOUND', message: '区域不存在' } } });
   const done = await pending;
   assert.equal(done.status, 404);
   assert.equal(done.data.error.code, 'RANGE_NOT_FOUND');
 });
 
 await test('有在途命令时再取返回 busy', async () => {
-  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx' } });
+  await call('POST', '/api/sessions/register', { token, body: { sessionId: 'S1', host: 'et', documentName: 'a.xlsx', documentKey: '/tmp/a.xlsx', commandProtocol: 'execution-id-v1' } });
   await bindTrusted();
   const pending = trustedCall('et.read_range', { address: 'A1' });
   await new Promise((resolve) => setTimeout(resolve, 20));
-  await call('GET', '/api/sessions/S1/commands/next', { token });
+  const taken = await call('GET', '/api/sessions/S1/commands/next', { token });
   const second = await call('GET', '/api/sessions/S1/commands/next', { token });
   assert.equal(second.data.busy, true);
   assert.equal(second.data.command, null);
   const first = await call('GET', '/api/connector/debug/commands', { token });
   const id = first.data.active[0].commandId;
-  await call('POST', `/api/commands/${id}/result`, { token, body: { ok: true, result: {} } });
+  await call('POST', `/api/commands/${id}/result`, { token, body: { sessionId: 'S1', documentKey: '/tmp/a.xlsx', executionId: taken.data.command.executionId, ok: true, result: {} } });
   await pending;
 });
 
@@ -184,10 +184,10 @@ await test('未知工具返回 404', async () => {
 
 console.log('辅助接口');
 
-await test('工具清单返回 135 条', async () => {
+await test('工具清单返回 137 条', async () => {
   const res = await call('GET', '/api/connector/tools/schema', { token });
   assert.equal(res.status, 200);
-  assert.equal(res.data.tools.length, 135);
+  assert.equal(res.data.tools.length, 137);
 });
 
 await test('调试接口统计命令状态', async () => {

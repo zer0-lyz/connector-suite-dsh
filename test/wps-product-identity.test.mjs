@@ -14,10 +14,10 @@ test('DSH WPS identity and cache markers are distinct and consistent', async () 
   assert.match(ribbon, /id="btnShowDshConnectorPane"/);
   assert.doesNotMatch(ribbon, /id="wpsConnectorTab"/);
   assert.match(pane, /<title>Connector Suite DSH<\/title>/);
-  assert.match(main, /WPS_CONNECTOR_CLIENT_VERSION = "0.3.7"/);
+  assert.match(main, /WPS_CONNECTOR_CLIENT_VERSION = "0.3.8"/);
   for (const html of [pane, runtime]) {
     const versions = [...html.matchAll(/<script src="[^"?]+\?v=([^"]+)"/g)].map(m => m[1]);
     assert.ok(versions.length >= 2);
-    assert.ok(versions.every(version => version === '20261218-dsh.14'));
+    assert.ok(versions.every(version => version === '20261219-dsh.17'));
   }
 });

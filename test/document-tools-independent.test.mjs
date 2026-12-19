@@ -59,6 +59,8 @@ test('legacy aliases are not registered by default, so the tool count stays unde
   assert.equal(tools.get('excel_read_range'), undefined);
   assert.equal(tools.get('word_read_selection'), undefined);
   assert.ok(tools.get('connector_suite_et_read_range'));
+  assert.equal(tools.get('connector_suite_et_write_range').parameters.properties.requestId.type, 'string');
+  assert.equal(tools.get('connector_suite_word_replace_text_batch').parameters.properties.requestId.type, 'string');
 });
 
 test('existing independent name is not overwritten and runner errors propagate', async () => {

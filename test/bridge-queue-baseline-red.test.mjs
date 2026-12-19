@@ -3,11 +3,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  createStore, registerSession, enqueueCommand, waitForCommand,
+  createStore, registerSession as registerRawSession, enqueueCommand, waitForCommand,
   takeNextCommand, completeCommand, publicSession,
 } from '../sessionStore.js';
 
 const registration = { sessionId: 'red-session', host: 'et', documentKey: 'red-document' };
+const registerSession = (store, body) => registerRawSession(store, { commandProtocol: 'execution-id-v1', ...body });
 
 test('未领用超时的命令必须作废，且绝不能再被派发', async () => {
   const store = createStore();
@@ -26,23 +27,24 @@ test('已派发超时必须落成 unknown 并一直占着写锁', async () => {
   takeNextCommand(store, session);
   await assert.rejects(wait, (error) => error.details?.phase === 'dispatched' && error.details?.status === 'unknown');
   assert.equal(command.status, 'unknown');
-  const follow = enqueueCommand(store, session, 'et.write_range', { address: 'B2' });
+  assert.throws(() => enqueueCommand(store, session, 'et.write_range', { address: 'B2' }), { code: 'COMMAND_OUTCOME_UNKNOWN' });
   assert.deepEqual(takeNextCommand(store, session), { command: null, busy: true });
   assert.equal(publicSession(store, session).commandPump.inFlightCommandId, command.commandId);
-  assert.equal(follow.status, 'queued');
+  assert.equal(session.queue.length, 0);
 });
 
-test('迟到回执只能独立记账，不得覆盖或重放既有状态', async () => {
+test('身份匹配的迟到回执自动对账，不覆盖或重放既有状态', async () => {
   const store = createStore();
   const session = registerSession(store, registration);
   const command = enqueueCommand(store, session, 'et.write_range', { address: 'A1' });
   const wait = waitForCommand(command, 5);
   takeNextCommand(store, session);
   await assert.rejects(wait);
-  completeCommand(store, command, { ok: true, result: { late: true } });
+  completeCommand(store, command, { sessionId: session.sessionId, documentKey: session.documentKey, executionId: command.executionId, ok: true, result: { late: true } });
   assert.equal(command.status, 'unknown');
   assert.equal(command.result, undefined);
-  assert.deepEqual(takeNextCommand(store, session), { command: null, busy: true });
+  assert.equal(command.reconciled.status, 'completed');
+  assert.deepEqual(takeNextCommand(store, session), { command: null });
 });
 
 test('同一个稳定请求 ID 只能产生一条命令', async () => {

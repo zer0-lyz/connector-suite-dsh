@@ -66,6 +66,18 @@ function runtime(behavior = {}) {
   const sheet = {
     Name: 'Sheet1',
     ProtectContents: behavior.protected === true,
+    get UsedRange() {
+      let minRow = Infinity; let minCol = Infinity; let maxRow = 0; let maxCol = 0;
+      for (const [key, item] of store.entries()) {
+        if (item.value === undefined && item.formula === undefined) continue;
+        const [row, column] = key.split(':').map(Number);
+        minRow = Math.min(minRow, row); minCol = Math.min(minCol, column);
+        maxRow = Math.max(maxRow, row); maxCol = Math.max(maxCol, column);
+      }
+      if (!maxRow) return sheet.Range('A1');
+      const colName = (n) => { let name = ''; let value = n; while (value > 0) { const m = (value - 1) % 26; name = String.fromCharCode(65 + m) + name; value = Math.floor((value - 1) / 26); } return name; };
+      return sheet.Range(`${colName(minCol)}${minRow}:${colName(maxCol)}${maxRow}`);
+    },
     Range(address) {
       const shape = parseAddress(address);
       const single = shape.rowCount * shape.columnCount === 1;
@@ -109,7 +121,8 @@ function runtime(behavior = {}) {
       return range;
     },
   };
-  const app = { Worksheets: { Count: 1, Item: () => sheet }, ActiveSheet: sheet, ActiveWorkbook: { Worksheets: { Count: 1, Item: () => sheet } } };
+  const worksheets = { Count: 1, Item: (key) => (key === 1 || key === 'Sheet1' ? sheet : null) };
+  const app = { Worksheets: worksheets, ActiveSheet: sheet, ActiveWorkbook: { Worksheets: worksheets } };
   const context = vm.createContext({ location: { origin: 'http://127.0.0.1:40260' }, console: { error() {} }, setTimeout, clearTimeout, crypto: { randomUUID: () => 'uuid' } });
   vm.runInContext(source, context);
   context.Application = app;
@@ -296,4 +309,132 @@ test('et.read_range flags a truncated text preview', async () => {
   assert.equal(out.textPreview.columnCount, 7);
   assert.equal(out.textPreview.previewRowCount, 4);
   assert.equal(out.textPreview.previewColumnCount, 6);
+});
+
+// ── 优化 1：公式比较容忍工作表引用引号差异（真实 WPS 回读会省引号）──
+
+test('formula comparison tolerates WPS dropping sheet-name quotes on readback', () => {
+  const r = runtime();
+  const quoted = r.run(`wpsConnectorEtNormalizeFormulaText("=ROUND('复核报告结论表'!B5/10000,2)")`);
+  const unquoted = r.run(`wpsConnectorEtNormalizeFormulaText("=ROUND(复核报告结论表!B5/10000,2)")`);
+  assert.equal(quoted, unquoted);
+  const diffs = r.run(`wpsConnectorEtCompareFormulaMatrix([["=ROUND('复核报告结论表'!B5/10000,2)"]], [["=ROUND(复核报告结论表!B5/10000,2)"]], 'B5')`);
+  assert.equal(Array.isArray(diffs), true, JSON.stringify(diffs));
+  assert.deepEqual(Array.from(diffs), [], '只少了工作表引用引号，应判定为同一公式');
+});
+
+test('formula comparison still distinguishes real differences and keeps string literals intact', () => {
+  const r = runtime();
+  // 字面量里的 'a'!b 不是工作表引用，不能被去掉引号。
+  const literalWithQuotes = '="\'a\'!b"';
+  assert.notEqual(
+    r.run(`wpsConnectorEtNormalizeFormulaText(${JSON.stringify(literalWithQuotes)})`),
+    r.run(`wpsConnectorEtNormalizeFormulaText('="a!b"')`),
+  );
+  // 归属工作表不同必须是差异。
+  const diffs = r.run(`wpsConnectorEtCompareFormulaMatrix([["='复核报告结论表'!B5"]], [["='复核报告结论表-万元表'!B5"]], 'B5')`);
+  assert.equal(diffs.length, 1, JSON.stringify(diffs));
+  // 大小写与空白仍不敏感。
+  assert.equal(r.run(`wpsConnectorEtNormalizeFormulaText('= SUM ( A1 : A2 )')`), r.run(`wpsConnectorEtNormalizeFormulaText('=sum(a1:a2)')`));
+});
+
+// ── 优化 2：批量格式 et.format_range_batch ─────────────────────────────
+
+test('et.format_range_batch applies several ranges in one call and reports applied fields', () => {
+  const r = runtime();
+  const out = r.run(`wpsConnectorEtFormatRangeBatch({ items: [
+    { address: 'A1:D1', bold: true, fontSize: 14, horizontalAlignment: 'center', fillColor: '#D9E1F2' },
+    { address: 'B5:D16', numberFormat: '#,##0.00', border: true },
+    { address: 'A2', wrapText: false, fontColor: '#666666' }
+  ] })`);
+  assert.equal(out.__error, undefined, JSON.stringify(out));
+  assert.equal(out.itemCount, 3);
+  assert.equal(out.okCount, 3, JSON.stringify(out));
+  assert.equal(out.failedCount, 0);
+  assert.equal(out.results[0].applied.includes('bold'), true);
+  assert.equal(out.results[0].applied.includes('fillColor'), true);
+  assert.equal(out.results[0].applied.includes('horizontalAlignment'), true);
+  assert.equal(out.results[1].applied.includes('numberFormat'), true);
+  assert.equal(out.results[1].applied.includes('border'), true);
+  assert.equal(out.results[2].applied.includes('wrapText'), true);
+});
+
+test('et.format_range_batch preflight rejects the whole batch on unknown field (no partial apply)', () => {
+  const r = runtime();
+  const out = r.run(`wpsConnectorEtFormatRangeBatch({ items: [
+    { address: 'A1', bold: true },
+    { address: 'A2', font: { bold: true } }
+  ] })`);
+  assert.equal(out.__error, undefined, JSON.stringify(out));
+  assert.equal(out.preflightFailed, true, JSON.stringify(out));
+  assert.equal(out.okCount, 0);
+  assert.equal(out.results[0].skipped, true, '第一项必须被跳过，整批 0 应用');
+  assert.equal(out.results[1].error.code, 'INVALID_ARGUMENT');
+  assert.equal(out.results[1].error.details.unknownFields[0], 'font');
+});
+
+test('et.format_range_batch preflight rejects a missing worksheet before applying any item', () => {
+  const r = runtime();
+  const out = r.run(`wpsConnectorEtFormatRangeBatch({ items: [
+    { sheetName: 'Sheet1', address: 'A1', bold: true },
+    { sheetName: '不存在的表', address: 'A1', bold: true }
+  ] })`);
+  assert.equal(out.__error, undefined, JSON.stringify(out));
+  assert.equal(out.preflightFailed, true, JSON.stringify(out));
+  assert.equal(out.okCount, 0);
+  assert.equal(out.results[0].skipped, true);
+  assert.equal(out.results[1].error.code, 'SHEET_NOT_FOUND');
+});
+
+test('et.format_range_batch rejects invalid alignment in preflight and empty items', () => {
+  const r = runtime();
+  const bad = r.run(`wpsConnectorEtFormatRangeBatch({ items: [{ address: 'A1', horizontalAlignment: 'middle' }] })`);
+  assert.equal(bad.preflightFailed, true, JSON.stringify(bad));
+  assert.equal(bad.results[0].error.code, 'INVALID_ARGUMENT');
+  const empty = r.run(`wpsConnectorEtFormatRangeBatch({ items: [] })`);
+  assert.equal(empty.__error, true, JSON.stringify(empty));
+  assert.equal(empty.code, 'INVALID_ARGUMENT');
+  const noFormat = r.run(`wpsConnectorEtFormatRangeBatch({ items: [{ address: 'A1' }] })`);
+  assert.equal(noFormat.preflightFailed, true, JSON.stringify(noFormat));
+  assert.equal(noFormat.results[0].error.code, 'INVALID_ARGUMENT');
+});
+
+
+test('et.read_used_range returns the used bounding range with values and metadata', async () => {
+  const r = runtime();
+  r.seed({ A1: { value: '标题' }, C2: { value: -12.5 } });
+  const out = await r.runAsync(`wpsConnectorEtReadUsedRange({})`);
+  assert.equal(out.__error, undefined, JSON.stringify(out));
+  assert.equal(out.sheetName, 'Sheet1');
+  assert.equal(out.address, 'A1:C2');
+  assert.deepEqual(out.values, [['标题', null, null], [null, null, -12.5]]);
+  assert.deepEqual(out.usedRange, { address: 'A1:C2', row: 1, column: 1, rowCount: 2, columnCount: 3 });
+});
+
+test('et.write_blocks still refuses an unconfirmed overwrite after the preflight optimization', () => {
+  const r = runtime();
+  r.seed({ A1: { value: 'keep' } });
+  const out = r.run(`wpsConnectorEtWriteBlocks({ blocks: [
+    { address: 'B1', values: [['x']] },
+    { address: 'A1', values: [['y']] },
+  ] })`);
+  assert.equal(out.__error, undefined, JSON.stringify(out));
+  assert.equal(out.preflightFailed, true, JSON.stringify(out));
+  assert.equal(r.writes.length, 0, '整批预检失败时一个单元格都不能写');
+  assert.equal(r.valueOf('A1'), 'keep');
+  assert.equal(r.valueOf('B1'), undefined);
+});
+
+test('et.write_blocks writes and verifies value-only blocks', () => {
+  const r = runtime();
+  const out = r.run(`wpsConnectorEtWriteBlocks({ blocks: [
+    { address: 'A1', values: [['中文']] },
+    { address: 'B1', values: [[-3]] },
+  ], verifyAfterBatch: true })`);
+  assert.equal(out.__error, undefined, JSON.stringify(out));
+  assert.equal(out.okCount, 2, JSON.stringify(out));
+  assert.equal(out.failedCount, 0, JSON.stringify(out));
+  assert.equal(out.verification.ok, true, JSON.stringify(out));
+  assert.equal(r.valueOf('A1'), '中文');
+  assert.equal(r.valueOf('B1'), -3);
 });

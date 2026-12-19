@@ -42,12 +42,19 @@ async function post(path, body) {
     body: JSON.stringify(body),
   }), { origin });
 }
+async function postResult(command, body) {
+  const response = await post(`/api/commands/${command.commandId}/result`, {
+    sessionId: command.sessionId, documentKey: command.target.documentKey, executionId: command.executionId, ...body,
+  });
+  assert.equal(response.status, 200);
+  return response;
+}
 
 let counter = 0;
 function freshSession() {
   counter += 1;
   return registerSession(_store, {
-    sessionId: `wait-queue-${counter}`, host: 'et', documentKey: `wait-queue-document-${counter}`,
+    sessionId: `wait-queue-${counter}`, host: 'et', documentKey: `wait-queue-document-${counter}`, commandProtocol: 'execution-id-v1',
   });
 }
 
@@ -66,7 +73,7 @@ test('入队立刻唤醒长轮询等待者，并记录唤醒延迟', async () =>
   assert.ok(after.wakeCount > before.wakeCount, '唤醒次数应当增加');
   assert.ok(after.wakeLatencyMsMax < 1000, `唤醒延迟应当很短，实际 ${after.wakeLatencyMsMax}ms`);
   // 收尾：把命令结掉，避免它占着写锁影响后续用例。
-  await post(`/api/commands/${command.commandId}/result`, { ok: true, result: { rows: 1 } });
+  await postResult(command, { ok: true, result: { rows: 1 } });
 });
 
 test('长轮询超时返回 waited:true，不派发任何命令', async () => {
@@ -94,7 +101,7 @@ test('等待期间客户端断开：等待者立刻撤销，命令仍然留在�
   assert.equal(command.status, COMMAND_STATUS.QUEUED, '断开的等待者不能把命令带走');
   const fresh = await (await nextRequest(session.sessionId, 0)).json();
   assert.equal(fresh.command.commandId, command.commandId);
-  await post(`/api/commands/${command.commandId}/result`, { ok: true, result: { rows: 1 } });
+  await postResult(command, { ok: true, result: { rows: 1 } });
 });
 
 test('命令已标记派发但响应未写出时客户端断开：命令放回队列，不悬成 unknown', async () => {
@@ -112,7 +119,7 @@ test('命令已标记派发但响应未写出时客户端断开：命令放回�
 
   const again = await (await nextRequest(session.sessionId, 0)).json();
   assert.equal(again.command.commandId, command.commandId, '放回队列的命令必须还能被正常领取');
-  await post(`/api/commands/${command.commandId}/result`, { ok: true, result: { rows: 1 } });
+  await postResult(command, { ok: true, result: { rows: 1 } });
 });
 
 test('已有结论的命令绝不会被放回队列', async () => {
@@ -120,7 +127,7 @@ test('已有结论的命令绝不会被放回队列', async () => {
   const command = enqueueCommand(_store, session, 'et.write_range', { address: 'A4', values: [[4]] });
   const taken = await (await nextRequest(session.sessionId, 0)).json();
   assert.equal(taken.command.commandId, command.commandId);
-  await post(`/api/commands/${command.commandId}/result`, { ok: true, result: { rows: 1 } });
+  await postResult(command, { ok: true, result: { rows: 1 } });
   assert.equal(command.status, COMMAND_STATUS.COMPLETED);
   assert.equal(requeueDispatchedCommand(_store, session, command.commandId), false);
   assert.equal(command.status, COMMAND_STATUS.COMPLETED);
@@ -140,7 +147,7 @@ test('同一会话两个长轮询只服务一个消费者', async () => {
   const withoutCommand = [a, b].filter((body) => !body.command);
   assert.equal(withoutCommand.length, 1);
   assert.equal(withoutCommand[0].waited, true, '另一个等待者应当继续等到超时，而不是被唤醒');
-  await post(`/api/commands/${command.commandId}/result`, { ok: true, result: { rows: 1 } });
+  await postResult(command, { ok: true, result: { rows: 1 } });
 });
 
 test('会话有在途命令时立即返回 busy，不挂起等待', async () => {

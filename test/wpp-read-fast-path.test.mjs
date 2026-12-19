@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../assets/wps-addin/main.js', import.meta.url), 'utf8');
 
-function runtime({ texts = ['第一段', '第二段', '第三段'], contentText = null, count = null, format = {}, maths = null, structure = {} } = {}) {
+function runtime({ texts = ['第一段', '第二段', '第三段'], contentText = null, count = null, format = {}, maths = null, structure = {}, style = '正文' } = {}) {
   const state = { contentTextReads: 0, itemCalls: 0, paragraphFormatGets: [] };
   const counts = { tables: 0, omaths: 0, fields: 0, revisions: 0, ...structure };
   const collection = (value) => (value === null ? undefined : { Count: value });
@@ -21,7 +21,7 @@ function runtime({ texts = ['第一段', '第二段', '第三段'], contentText 
       Start: index * 10,
       End: (index + 1) * 10,
       Text: text + '\r',
-      Style: '正文',
+      Style: style,
       ParagraphFormat: pf,
       Font: {},
       Information: () => false,
@@ -80,6 +80,14 @@ test('wpp.list_paragraphs reads Content.Text once and only samples native paragr
   assert.equal(r.state.contentTextReads, 1);
   assert.ok(r.state.itemCalls >= 1);
   assert.ok(r.state.itemCalls <= out.fastPathProof.sampledIndexes.length);
+});
+
+test('wpp.list_paragraphs returns the style name when the host exposes Style as an object', () => {
+  const r = runtime({ style: { NameLocal: '标题 1', Name: 'Heading 1' } });
+  const out = r.run('wpsConnectorWppListParagraphs({ fields: ["index", "styleName"], maxCount: 10 })');
+  assert.equal(out.__error, undefined, JSON.stringify(out));
+  assert.deepEqual(out.paragraphs.map((item) => item.styleName), ['标题 1', '标题 1', '标题 1']);
+  assert.ok(!JSON.stringify(out).includes('[object Object]'));
 });
 
 test('wpp.list_paragraphs falls back per-paragraph when Content.Text splits disagree with Count', () => {

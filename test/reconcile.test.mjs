@@ -86,3 +86,47 @@ test('empty valid list removes only the exact owned scope', () => {
   assert.deepEqual(reconcileSessions(store, { host: 'et', clientId: 'a', documents: [] }).removed, ['mine']);
   assert.ok(store.sessions.has('foreign'));
 });
+
+
+test('reconcile carries binding and DeepSeek thread when a document is saved under a new name', () => {
+  const store = createStore();
+  store.bindings = { bindings: [] };
+  store.agentProviderState = { version: 1, threads: {} };
+  const oldIdentity = { name: 'old.xlsx', fullPath: '/tmp/old.xlsx', runtimeKey: 'runtime-abc' };
+  registerSession(store, { sessionId: 'et-old', host: 'et', clientId: 'a', documentKey: '/tmp/old.xlsx', documentName: 'old.xlsx', documentIdentity: oldIdentity });
+  store.bindings.bindings.push({ bindingId: 'b1', host: 'et', documentKey: '/tmp/old.xlsx', documentName: 'old.xlsx', documentIdentity: oldIdentity, threadId: 't1' });
+  const oldStateKey = `deepseek:v2::${JSON.stringify(['et', '/tmp/old.xlsx'])}`;
+  store.agentProviderState.threads[oldStateKey] = { host: 'et', documentKey: '/tmp/old.xlsx', sessionId: 'et-old', projectId: 'p1', threadId: 't1' };
+  const newIdentity = { name: 'new.xlsx', fullPath: '/tmp/new.xlsx', runtimeKey: 'runtime-abc' };
+  const result = reconcileSessions(store, { host: 'et', clientId: 'a', documents: [{ sessionId: 'et-new', documentKey: '/tmp/new.xlsx', documentName: 'new.xlsx', documentIdentity: newIdentity }] });
+  assert.equal(result.carriedBindings.length, 1);
+  const moved = result.carriedBindings[0];
+  assert.equal(moved.fromSessionId, 'et-old');
+  assert.equal(moved.toSessionId, 'et-new');
+  assert.equal(moved.carriedBinding, true);
+  assert.equal(moved.carriedAgentThread, true);
+  assert.equal(store.bindings.bindings.length, 1);
+  assert.equal(store.bindings.bindings[0].bindingId, 'b1');
+  assert.equal(store.bindings.bindings[0].documentKey, '/tmp/new.xlsx');
+  assert.equal(store.bindings.bindings[0].documentName, 'new.xlsx');
+  const newStateKey = `deepseek:v2::${JSON.stringify(['et', '/tmp/new.xlsx'])}`;
+  assert.equal(store.agentProviderState.threads[oldStateKey], undefined);
+  assert.equal(store.agentProviderState.threads[newStateKey].threadId, 't1');
+  assert.equal(store.agentProviderState.threads[newStateKey].sessionId, 'et-new');
+  assert.equal(store.agentProviderState.threads[newStateKey].projectId, 'p1');
+  assert.equal(store.sessions.has('et-old'), false);
+  assert.equal(store.sessions.get('et-new').binding.bindingId, 'b1');
+  assert.equal(result.sessions[0].binding.bindingId, 'b1');
+});
+
+test('reconcile does not carry a binding when runtimeKey differs (two different documents)', () => {
+  const store = createStore();
+  store.bindings = { bindings: [] };
+  store.agentProviderState = { version: 1, threads: {} };
+  registerSession(store, { sessionId: 'et-old', host: 'et', clientId: 'a', documentKey: '/tmp/old.xlsx', documentName: 'old.xlsx', documentIdentity: { fullPath: '/tmp/old.xlsx', runtimeKey: 'runtime-abc' } });
+  store.bindings.bindings.push({ bindingId: 'b1', host: 'et', documentKey: '/tmp/old.xlsx', documentIdentity: { fullPath: '/tmp/old.xlsx', runtimeKey: 'runtime-abc' } });
+  const result = reconcileSessions(store, { host: 'et', clientId: 'a', documents: [{ sessionId: 'et-new', documentKey: '/tmp/new.xlsx', documentName: 'new.xlsx', documentIdentity: { fullPath: '/tmp/new.xlsx', runtimeKey: 'runtime-xyz' } }] });
+  assert.equal(result.carriedBindings.length, 0);
+  assert.equal(store.bindings.bindings[0].documentKey, '/tmp/old.xlsx');
+  assert.deepEqual(result.removed, ['et-old']);
+});

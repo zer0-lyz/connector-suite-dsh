@@ -3,13 +3,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  createStore, registerSession, enqueueCommand, waitForCommand,
-  takeNextCommand, completeCommand, submitReceipt, reconcileLateReceipt,
+  createStore, registerSession as registerRawSession, enqueueCommand, waitForCommand,
+  takeNextCommand, submitReceipt as submitRawReceipt, reconcileLateReceipt,
   publicSession, pruneCommands, config, COMMAND_STATUS,
   commandIsActive, commandHoldsWriteLock, canonicalRequestDigest, buildIdempotencyKey,
 } from '../sessionStore.js';
 
 const registration = { sessionId: 'synthetic-session', host: 'et', documentKey: 'synthetic-document' };
+const registerSession = (store, body, options) => registerRawSession(store, { commandProtocol: 'execution-id-v1', ...body }, options);
+const submitReceipt = (store, command, body) => submitRawReceipt(store, command, {
+  ...(command.executionId ? { sessionId: command.sessionId, documentKey: command.target.documentKey, executionId: command.executionId } : {}),
+  ...body,
+});
+const completeCommand = (store, command, body) => submitReceipt(store, command, body).status;
 
 /** 临时改配置，测完还原，避免测试之间互相污染。 */
 async function withConfig(patch, run) {
@@ -65,10 +71,9 @@ test('same-id registration preserves dispatched and unknown in-flight exclusion'
   // 已派发超时之后写锁必须一直占着：换会话号重注册也不能把锁洗掉。
   assert.deepEqual(takeNextCommand(store, session), { command: null, busy: true });
   completeCommand(store, first, { ok: true, result: { synthetic: true } });
-  // 迟到回执只记账，不放锁。
+  // 迟到回执只记账，不改写已经返回的 unknown；身份匹配时自动对账。
   assert.equal(first.status, COMMAND_STATUS.UNKNOWN);
-  assert.deepEqual(takeNextCommand(store, session), { command: null, busy: true });
-  reconcileLateReceipt(store, first, { decision: 'accept' });
+  assert.equal(first.reconciled.status, COMMAND_STATUS.COMPLETED);
   assert.equal(first.status, COMMAND_STATUS.UNKNOWN);
   assert.equal(commandHoldsWriteLock(first), false);
   assert.equal(takeNextCommand(store, session).command.commandId, second.commandId);
@@ -110,7 +115,8 @@ test('late result after timeout is recorded in its own ledger without replay', a
   assert.deepEqual(command.lateReceipts[0].result, { late: true });
   session = store.sessions.get(session.sessionId);
   assert.equal(session.queue.length, 0);
-  assert.deepEqual(takeNextCommand(store, session), { command: null, busy: true });
+  assert.equal(outcome.autoReconciled, true);
+  assert.deepEqual(takeNextCommand(store, session), { command: null });
   assert.equal(store.commands.get(command.commandId).lateReceipts[0].result.late, true);
 });
 
@@ -154,15 +160,17 @@ test('dispatched timeout keeps the write lock until an explicit reconciliation',
   assert.equal(commandHoldsWriteLock(command), true);
   assert.deepEqual(takeNextCommand(store, session), { command: null, busy: true });
 
-  // 上层收到 unknown 之后不能继续自动写入：新命令只能排队，不能被执行。
-  const follow = enqueueCommand(store, session, 'et.write_range', { address: 'B2' });
-  assert.equal(follow.status, COMMAND_STATUS.QUEUED);
+  // 上层收到 unknown 后新命令必须快速拒绝，不得排队。
+  assert.throws(() => enqueueCommand(store, session, 'et.write_range', { address: 'B2' }), { code: 'COMMAND_OUTCOME_UNKNOWN' });
   assert.deepEqual(takeNextCommand(store, session), { command: null, busy: true });
-  assert.equal(session.queue.length, 1);
-
-  const reconciled = reconcileLateReceipt(store, command, { decision: 'abandon', reason: '宿主已确认未执行' });
+  assert.equal(session.queue.length, 0);
+  assert.throws(() => reconcileLateReceipt(store, command, { decision: 'abandon', reason: '宿主已确认未执行' }), { code: 'RECONCILE_UNSAFE_ABANDON' });
+  assert.equal(commandHoldsWriteLock(command), true);
+  submitReceipt(store, command, { ok: true, result: { wrote: true } });
+  const reconciled = reconcileLateReceipt(store, command, { decision: 'accept' });
   assert.equal(reconciled.writeLockReleased, true);
   assert.equal(command.status, COMMAND_STATUS.UNKNOWN);
+  const follow = enqueueCommand(store, session, 'et.write_range', { address: 'B2' });
   assert.equal(takeNextCommand(store, session).command.commandId, follow.commandId);
 });
 
@@ -173,10 +181,11 @@ test('reconciliation is refused when the session now points at another document'
   const wait = waitForCommand(command, 5);
   takeNextCommand(store, session);
   await assert.rejects(wait, { code: 'COMMAND_TIMEOUT' });
-  submitReceipt(store, command, { ok: true, result: { wrote: true } });
-
   session.documentKey = 'another-document';
   session.documentIdentity = { fullPath: '/tmp/another-document' };
+  const receipt = submitReceipt(store, command, { ok: true, result: { wrote: true } });
+  assert.equal(receipt.autoReconciled, false);
+  assert.equal(receipt.reconcileError, 'RECONCILE_SESSION_MISMATCH');
   assert.throws(
     () => reconcileLateReceipt(store, command, { decision: 'accept' }),
     (error) => error.code === 'RECONCILE_SESSION_MISMATCH' && error.status === 409,
@@ -193,7 +202,7 @@ test('reconciliation is refused when the session now points at another document'
   assert.equal(command.status, COMMAND_STATUS.UNKNOWN);
 });
 
-test('reconciliation requires an unknown command and cannot be run twice', async () => {
+test('reconciliation requires an unknown command and identical retry is idempotent', async () => {
   const store = createStore();
   const session = registerSession(store, registration);
   const done = enqueueCommand(store, session, 'et.read_range', {});
@@ -209,7 +218,8 @@ test('reconciliation requires an unknown command and cannot be run twice', async
   submitReceipt(store, unknown, { ok: false, error: { code: 'HOST_ERROR', message: 'boom' } });
   reconcileLateReceipt(store, unknown, { decision: 'accept' });
   assert.equal(unknown.reconciled.status, COMMAND_STATUS.FAILED);
-  assert.throws(() => reconcileLateReceipt(store, unknown, { decision: 'accept' }), { code: 'RECONCILE_ALREADY_DONE' });
+  assert.equal(reconcileLateReceipt(store, unknown, { decision: 'accept' }).duplicate, true);
+  assert.throws(() => reconcileLateReceipt(store, unknown, { decision: 'abandon' }), { code: 'RECONCILE_ALREADY_DONE' });
 });
 
 // ── 回执幂等 ────────────────────────────────────────────────────────────
@@ -339,7 +349,7 @@ test('the same key with a different payload is refused instead of silently repla
   assert.equal(session.queue.length, 1);
 });
 
-test('a different auth scope, session, document or tool is a different call', () => {
+test('auth scope and document distinguish calls, tool changes conflict', () => {
   const store = createStore();
   const session = registerSession(store, registration);
   const other = registerSession(store, { sessionId: 'other-session', host: 'et', documentKey: 'other-document' });
@@ -347,8 +357,8 @@ test('a different auth scope, session, document or tool is a different call', ()
   const base = enqueueIdempotent(store, session, 'et.write_range', input);
   assert.notEqual(enqueueIdempotent(store, session, 'et.write_range', input, 'binding:other').commandId, base.commandId);
   assert.notEqual(enqueueIdempotent(store, other, 'et.write_range', input).commandId, base.commandId);
-  assert.notEqual(enqueueIdempotent(store, session, 'et.read_range', input).commandId, base.commandId);
-  assert.equal(store.commands.size, 4);
+  assert.throws(() => enqueueIdempotent(store, session, 'et.read_range', input), { code: 'IDEMPOTENCY_CONFLICT' });
+  assert.equal(store.commands.size, 3);
 });
 
 test('without a stable request id nothing is de-duplicated and no auth scope is required', () => {
@@ -401,12 +411,11 @@ test('results are evicted by TTL, count and bytes, never touching in-flight or w
   finished.forEach((command, index) => { command.completedAt = new Date(base + index * 1000).toISOString(); });
   const inFlight = enqueueCommand(store, session, 'et.write_range', {});
   takeNextCommand(store, session);
-  const locked = enqueueCommand(store, session, 'et.write_range', {});
-  takeNextCommand(store, session);
-  submitReceipt(store, locked, { ok: true, result: { late: true } });
-  locked.status = COMMAND_STATUS.UNKNOWN;
-  locked.reconciled = undefined;
   const queued = enqueueCommand(store, session, 'et.read_range', {});
+  const lockedSession = registerSession(store, { sessionId: 'locked-session', host: 'et', documentKey: 'locked-document' });
+  const locked = enqueueCommand(store, lockedSession, 'et.write_range', {});
+  takeNextCommand(store, lockedSession);
+  await assert.rejects(waitForCommand(locked, 5), { code: 'COMMAND_TIMEOUT' });
 
   await withConfig({ maxRetainedCommands: 2 }, () => { pruneCommands(store); });
   assert.equal(store.commands.has(finished[0].commandId), false);

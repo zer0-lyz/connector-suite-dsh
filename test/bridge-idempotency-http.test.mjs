@@ -38,12 +38,15 @@ async function get(path) {
     method: 'GET', headers: { 'x-connector-token': token },
   }), { origin });
 }
+function receipt(command, body) {
+  return { sessionId: command.sessionId, documentKey: command.target.documentKey, executionId: command.executionId, ...body };
+}
 
 let counter = 0;
 function freshSession() {
   counter += 1;
   return registerSession(_store, {
-    sessionId: `http-bridge-${counter}`, host: 'et', documentKey: `http-document-${counter}`,
+    sessionId: `http-bridge-${counter}`, host: 'et', documentKey: `http-document-${counter}`, commandProtocol: 'execution-id-v1',
   });
 }
 
@@ -54,11 +57,11 @@ test('重送同一份回执只返回已记账结论，不会让宿主再写一�
   const dispatched = await (await get(`/api/sessions/${session.sessionId}/commands/next`)).json();
   assert.equal(dispatched.command.commandId, command.commandId);
 
-  const first = await post(`/api/commands/${command.commandId}/result`, { ok: true, result: { rows: 1 } });
+  const first = await post(`/api/commands/${command.commandId}/result`, receipt(command, { ok: true, result: { rows: 1 } }));
   assert.equal(first.status, 200);
   assert.deepEqual(await first.json(), { ok: true, commandId: command.commandId, status: 'completed', duplicate: false, late: false });
 
-  const again = await post(`/api/commands/${command.commandId}/result`, { result: { rows: 1 }, ok: true });
+  const again = await post(`/api/commands/${command.commandId}/result`, receipt(command, { result: { rows: 1 }, ok: true }));
   assert.equal(again.status, 200);
   const payload = await again.json();
   assert.equal(payload.duplicate, true);
@@ -67,13 +70,13 @@ test('重送同一份回执只返回已记账结论，不会让宿主再写一�
   assert.deepEqual(await wait, { rows: 1 });
 
   // 换一份内容就不是"同一份回执"了：必须拒绝，而不是覆盖已经记账的结论。
-  const conflict = await post(`/api/commands/${command.commandId}/result`, { ok: true, result: { rows: 999 } });
+  const conflict = await post(`/api/commands/${command.commandId}/result`, receipt(command, { ok: true, result: { rows: 999 } }));
   assert.equal(conflict.status, 409);
   assert.equal((await conflict.json()).error.code, 'RECEIPT_CONFLICT');
   assert.deepEqual(command.result, { rows: 1 });
 });
 
-test('已派发超时后回执只能进迟到账本，写锁要等显式对账才放', async () => {
+test('已派发超时后身份匹配的迟到回执自动对账', async () => {
   const session = freshSession();
   const command = enqueueCommand(_store, session, 'et.write_range', { address: 'A1', values: [[1]] });
   const wait = waitForCommand(command, 5);
@@ -81,19 +84,18 @@ test('已派发超时后回执只能进迟到账本，写锁要等显式对账�
   await assert.rejects(wait, { code: 'COMMAND_TIMEOUT' });
   assert.equal(command.status, COMMAND_STATUS.UNKNOWN);
 
-  const late = await post(`/api/commands/${command.commandId}/result`, { ok: true, result: { rows: 1 } });
+  assert.throws(() => enqueueCommand(_store, session, 'et.write_range', { address: 'B2', values: [[2]] }), { code: 'COMMAND_OUTCOME_UNKNOWN' });
+  const busy = await (await get(`/api/sessions/${session.sessionId}/commands/next`)).json();
+  assert.equal(busy.busy, true);
+  assert.equal(busy.command, null);
+
+  const late = await post(`/api/commands/${command.commandId}/result`, receipt(command, { ok: true, result: { rows: 1 } }));
   assert.equal(late.status, 200);
   assert.deepEqual(await late.json(), { ok: true, commandId: command.commandId, status: 'unknown', duplicate: false, late: true });
   assert.equal(command.status, COMMAND_STATUS.UNKNOWN);
   assert.equal(command.result, undefined);
   assert.equal(command.lateReceipts.length, 1);
-
-  // 写锁还在：加载项再来领命令必须拿到 busy，而不是把队列里的下一条写操作放出去。
-  const follow = enqueueCommand(_store, session, 'et.write_range', { address: 'B2', values: [[2]] });
-  const busy = await (await get(`/api/sessions/${session.sessionId}/commands/next`)).json();
-  assert.equal(busy.busy, true);
-  assert.equal(busy.command, null);
-  assert.equal(follow.status, COMMAND_STATUS.QUEUED);
+  assert.equal(command.reconciled.status, 'completed');
 
   const reconciled = await post(`/api/commands/${command.commandId}/reconcile`, { decision: 'accept' });
   assert.equal(reconciled.status, 200);
@@ -101,17 +103,19 @@ test('已派发超时后回执只能进迟到账本，写锁要等显式对账�
   assert.equal(outcome.status, 'unknown');
   assert.equal(outcome.reconciledStatus, 'completed');
   assert.equal(outcome.writeLockReleased, true);
+  assert.equal(outcome.duplicate, true);
 
+  const follow = enqueueCommand(_store, session, 'et.write_range', { address: 'B2', values: [[2]] });
   const next = await (await get(`/api/sessions/${session.sessionId}/commands/next`)).json();
   assert.equal(next.command.commandId, follow.commandId);
 
-  // 对账只能做一次，重复对账必须被拒绝。
+  // 相同对账请求重复不会重复执行。
   const twice = await post(`/api/commands/${command.commandId}/reconcile`, { decision: 'accept' });
-  assert.equal(twice.status, 409);
-  assert.equal((await twice.json()).error.code, 'RECONCILE_ALREADY_DONE');
+  assert.equal(twice.status, 200);
+  assert.equal((await twice.json()).duplicate, true);
 });
 
-test('对账前必须先有迟到回执，且放弃对账必须说明原因', async () => {
+test('对账须有回执，不能仅凭说明放弃未知执行', async () => {
   const session = freshSession();
   const command = enqueueCommand(_store, session, 'et.write_range', { address: 'A1', values: [[1]] });
   const wait = waitForCommand(command, 5);
@@ -123,13 +127,13 @@ test('对账前必须先有迟到回执，且放弃对账必须说明原因', as
   assert.equal((await missing.json()).error.code, 'RECONCILE_RECEIPT_NOT_FOUND');
 
   const noReason = await post(`/api/commands/${command.commandId}/reconcile`, { decision: 'abandon' });
-  assert.equal(noReason.status, 400);
-  assert.equal((await noReason.json()).error.code, 'INVALID_ARGUMENT');
+  assert.equal(noReason.status, 409);
+  assert.equal((await noReason.json()).error.code, 'RECONCILE_UNSAFE_ABANDON');
 
   const abandoned = await post(`/api/commands/${command.commandId}/reconcile`, { decision: 'abandon', reason: '宿主确认未执行' });
-  assert.equal(abandoned.status, 200);
-  assert.equal((await abandoned.json()).writeLockReleased, true);
-  assert.equal(command.reconciled.status, 'cancelled');
+  assert.equal(abandoned.status, 409);
+  assert.equal((await abandoned.json()).error.code, 'RECONCILE_UNSAFE_ABANDON');
+  assert.equal(command.reconciled, undefined);
 });
 
 test('没派发过的命令收到回执必须作废，不能之后又被派发一次', async () => {
@@ -175,7 +179,8 @@ test('同一个稳定请求 ID 在 HTTP 层只会被派发一次', async () => {
   assert.equal(Object.hasOwn(dispatched.command.input, 'requestId'), false);
   assert.equal(Object.hasOwn(dispatched.command.input, 'idempotencyKey'), false);
 
-  await post(`/api/commands/${first.commandId}/result`, { ok: true, result: { rows: 1 } });
+  const completed = await post(`/api/commands/${first.commandId}/result`, receipt(first, { ok: true, result: { rows: 1 } }));
+  assert.equal(completed.status, 200);
   const again = await (await get(`/api/sessions/${session.sessionId}/commands/next`)).json();
   assert.equal(again.command, null);
 

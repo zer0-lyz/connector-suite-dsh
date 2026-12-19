@@ -10,7 +10,7 @@ function fixture() {
   store.bindings = { bindings: [] };
   store.agentProviderState = { threads: {} };
   const add = (id, thread, host = 'et') => {
-    const s = registerSession(store, { sessionId: id, host, documentKey: `/synthetic/${id}`, documentName: id });
+    const s = registerSession(store, { sessionId: id, host, documentKey: `/synthetic/${id}`, documentName: id, commandProtocol: 'execution-id-v1' });
     s.binding = { threadId: thread, projectId: 'shared', projectPath: '/shared', bindingId: id };
     if (thread) saveAgentThread(store, s, 'deepseek', { threadId: thread, projectId: 'shared' });
     return s;
@@ -21,7 +21,11 @@ async function success(store, session, tool, input, thread) {
   const pending = dispatchToAgentSession(store, tool, input, {threadId: thread, projectId: 'shared'});
   const next = takeNextCommand(store, session).command;
   assert.ok(next);
-  completeCommand(store, store.commands.get(next.commandId), { ok: true, result: { input: next.input } });
+  completeCommand(store, store.commands.get(next.commandId), {
+    sessionId: session.sessionId, documentKey: next.input.__wpsConnectorTarget.documentKey,
+    executionId: next.executionId, toolName: next.toolName,
+    ok: true, result: { input: next.input },
+  });
   return pending;
 }
 const denied = (fn, code) => assert.rejects(fn, (e) => e.code === code);
@@ -62,7 +66,8 @@ test('missing trusted identity, unbound session, offline and wrong host fail clo
   stale.lastSeenAt = new Date(Date.now() - 60000).toISOString();
   add('word', 'T1', 'word');
   for (const id of [undefined, '', '   ', 42]) await denied(() => dispatchToAgentSession(store, 'et.read_range', { threadId: 'T1', sessionId: 'own' }, id), 'AGENT_THREAD_BINDING_REQUIRED');
-  for (const id of ['unbound', 'offline', 'word', 'unknown']) await denied(() => dispatchToAgentSession(store, 'et.read_range', { sessionId: id }, {threadId:'T1', projectId:'shared'}), 'DEEPSEEK_BOUND_SESSION_NOT_FOUND');
+  for (const id of ['unbound', 'word', 'unknown']) await denied(() => dispatchToAgentSession(store, 'et.read_range', { sessionId: id }, {threadId:'T1', projectId:'shared'}), 'DEEPSEEK_BOUND_SESSION_NOT_FOUND');
+  await denied(() => dispatchToAgentSession(store, 'et.read_range', { sessionId: 'offline' }, {threadId:'T1', projectId:'shared'}), 'SESSION_OFFLINE');
   assert.equal(store.commands.size, 0);
 });
 
@@ -92,4 +97,12 @@ test('binding in another provider or project alone does not authorize', async ()
   s.binding = { threadId: 'T1', projectId: 'shared' };
   saveAgentThread(store, s, 'codex', { threadId: 'T1' });
   await denied(() => dispatchToAgentSession(store, 'et.read_range', { sessionId: 's', projectId: 'shared' }, {threadId:'T1', projectId:'shared'}), 'DEEPSEEK_BOUND_SESSION_NOT_FOUND');
+});
+
+test('old command protocol is refused before enqueue', async () => {
+  const { store, add } = fixture();
+  const session = add('legacy', 'T1');
+  session.commandProtocol = '';
+  await denied(() => dispatchToAgentSession(store, 'et.read_range', { sessionId: 'legacy' }, { threadId: 'T1', projectId: 'shared' }), 'COMMAND_PROTOCOL_UNSUPPORTED');
+  assert.equal(store.commands.size, 0);
 });

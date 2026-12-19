@@ -108,6 +108,30 @@ test('apply_cell_format still rejects an out-of-bounds cell', () => {
   assert.equal(out.code, 'INVALID_ARGUMENT');
 });
 
+test('format_table_range applies flat aliases instead of silently dropping them', () => {
+  const r = runtime();
+  const cell = r.table.Cell(1, 1);
+  const out = r.run(`wpsConnectorWppFormatTableRange({ tableIndex: 1, startRow: 1, endRow: 1, startColumn: 1, endColumn: 1, format: {
+    bold: true, fontColor: '#FF0000', horizontalAlignment: 'center', shadingColor: '#00FF00',
+  } })`);
+  assert.equal(out.__error, undefined, JSON.stringify(out));
+  assert.equal(out.applied, true);
+  assert.deepEqual(out.unknownFields, []);
+  assert.equal(cell.Range.Font.Bold, -1);
+  assert.equal(cell.Range.Font.Color, 255);
+  assert.equal(cell.Range.ParagraphFormat.Alignment, 1);
+  assert.equal(cell.Range.Shading.BackgroundPatternColor, 65280);
+});
+
+test('format_table_range reports unknown flat keys instead of dropping them silently', () => {
+  const r = runtime();
+  const out = r.run(`wpsConnectorWppFormatTableRange({ tableIndex: 1, startRow: 1, endRow: 1, startColumn: 1, endColumn: 1, format: { bold: true, notAFormatKey: 1 } })`);
+  assert.equal(out.__error, undefined, JSON.stringify(out));
+  assert.deepEqual(out.unknownFields, ['notAFormatKey']);
+  assert.ok(out.unsupportedFields.includes('cells.notAFormatKey'));
+  assert.equal(r.table.Cell(1, 1).Range.Font.Bold, -1);
+});
+
 test('read_table_format_sample expands group names and reports unknown fields', () => {
   const r = runtime();
   const out = r.run(`wpsConnectorWppReadTableFormatSample({ tableIndex: 1, cells: [{ row: 1, col: 1 }], fields: ['font', 'verticalAlignment', 'nope'] })`);

@@ -23,6 +23,8 @@ function harness(options = {}) {
     console: { error: (...args) => { errors.push(args.map(String).join(' ')); } },
     setTimeout: (fn, ms) => { const id = ++seq; timers.push({ id, fn, ms: Number(ms) || 0, cancelled: false, ran: false }); return id; },
     clearTimeout: (id) => { const timer = timers.find(t => t.id === id); if (timer) timer.cancelled = true; },
+    setInterval: (fn, ms) => { const id = ++seq; timers.push({ id, fn, ms: Number(ms) || 0, cancelled: false, ran: false }); return id; },
+    clearInterval: (id) => { const timer = timers.find(t => t.id === id); if (timer) timer.cancelled = true; },
     crypto: { randomUUID: (() => { let n = 0; return () => `uuid-${++n}`; })() },
   });
   vm.runInContext(source, context);
@@ -51,6 +53,8 @@ function harness(options = {}) {
 async function ready(h) {
   await h.exec('wpsConnectorRegister({background:true})');
   await h.exec('wpsConnectorReconcile()');
+  assert.equal(h.calls.find(c => c.path.endsWith('/register')).body.commandProtocol, 'execution-id-v1');
+  assert.equal(h.calls.find(c => c.path.endsWith('/reconcile')).body.commandProtocol, 'execution-id-v1');
   h.calls.length = 0;
 }
 
@@ -117,7 +121,7 @@ test('处理完命令立刻再挂一次 next，并回写结果', async () => {
     items: [{ Name: 'one' }],
     next: async () => {
       n += 1;
-      if (n === 1) return { command: { commandId: 'c1', toolName: 'et.read_selection', input: {} } };
+      if (n === 1) return { command: { commandId: 'c1', executionId: 'e1', toolName: 'et.read_selection', input: { __wpsConnectorTarget: { documentKey: '/tmp/one.xlsx' } } } };
       return { command: null, waited: true };
     },
   });
@@ -126,6 +130,8 @@ test('处理完命令立刻再挂一次 next，并回写结果', async () => {
   assert.equal(h.nextCalls().length, 2);
   const result = h.calls.find(c => c.path.includes('/result'));
   assert.equal(result.body.ok, true);
+  assert.equal(result.body.executionId, 'e1');
+  assert.equal(result.body.documentKey, '/tmp/one.xlsx');
   assert.deepEqual(result.body.result, { echo: 'et.read_selection' });
   const stats = h.exec('wpsConnectorPollStatsSnapshot()');
   assert.equal(stats.commandsHandled, 1);
@@ -167,7 +173,7 @@ test('命令到达延迟计入唤醒延迟统计', async () => {
       n += 1;
       if (n === 1) {
         await new Promise((resolve) => setTimeout(resolve, 30));
-        return { command: { commandId: 'c1', toolName: 'et.read_selection', input: {} } };
+        return { command: { commandId: 'c1', executionId: 'e1', toolName: 'et.read_selection', input: { __wpsConnectorTarget: { documentKey: '/tmp/one.xlsx' } } } };
       }
       return { command: null, waited: true };
     },
