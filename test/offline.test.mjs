@@ -184,10 +184,10 @@ await test('未知工具返回 404', async () => {
 
 console.log('辅助接口');
 
-await test('工具清单返回 137 条', async () => {
+await test('工具清单返回 141 条', async () => {
   const res = await call('GET', '/api/connector/tools/schema', { token });
   assert.equal(res.status, 200);
-  assert.equal(res.data.tools.length, 137);
+  assert.equal(res.data.tools.length, 141);
 });
 
 await test('调试接口统计命令状态', async () => {
