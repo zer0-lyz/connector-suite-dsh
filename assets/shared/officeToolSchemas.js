@@ -587,6 +587,54 @@ export const tools = [
     },
   },
   {
+    name: "excel.format_range_batch",
+    description: "Apply multiple Excel format blocks in one batch. Each item takes the same flat format fields as excel.format_range (bold, fillColor, numberFormat, horizontalAlignment, borderStyle, columnWidth, autofitColumns, ...); all items are preflighted for basic validity (count cap 50, address required) and each item is synced individually so one failure does not abort the others. Returns per-item applied fields and errors.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string" }, documentKey: { type: "string" }, bindingId: { type: "string" },
+        items: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              sheetName: { type: "string" },
+              address: { type: "string" },
+              fillColor: { type: "string" },
+              fontColor: { type: "string" },
+              fontName: { type: "string" },
+              fontSize: { type: "number" },
+              bold: { type: "boolean" },
+              horizontalAlignment: { type: "string" },
+              verticalAlignment: { type: "string" },
+              wrapText: { type: "boolean" },
+              rowHeight: { type: "number" },
+              columnWidth: { type: "number" },
+              columnWidthUnit: { type: "string", enum: ["officeJs", "excelUi", "auto"] },
+              borderStyle: { type: "string" },
+              borderColor: { type: "string" },
+              numberFormat: { type: "array" },
+              merge: { type: "boolean" },
+              unmerge: { type: "boolean" },
+              autoFilter: { type: "boolean" },
+              freezePanes: { anyOf: [{ type: "boolean" }, { type: "string" }] },
+              formatAsTable: { type: "boolean" },
+              tableHasHeaders: { type: "boolean" },
+              tableName: { type: "string" },
+              tableStyle: { type: "string" },
+              autofitColumns: { type: "boolean" },
+              autofitRows: { type: "boolean" },
+            },
+            required: ["address"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["items"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "excel.merge_cells",
     description: "Merge an Excel range and verify by native readback (getMergedAreasOrNullObject, ExcelApi 1.13). Fails with MERGE_OVERLAP on partial overlap with an existing merged region; refuses to merge multiple non-empty cells with MERGE_WOULD_DISCARD_VALUES unless allowDataLoss=true. Returns A1 address, bounds (indexBase 1), verified and mergedCells. Default does not change alignment; center=true sets horizontalAlignment=Center after merging and verifies it.",
     inputSchema: {
@@ -1056,6 +1104,17 @@ export const tools = [
   {
     name: "word.read_document_identity",
     description: "Read the current Word document identity, including name, URL/path when available, and active window title.",
+    inputSchema: {
+      type: "object",
+      properties: { sessionId: { type: "string" },
+        documentKey: { type: "string" },
+        bindingId: { type: "string" } },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "word.save_document",
+    description: "Save the current Word document to disk (context.document.save). Returns saved:true, or SAVE_UNSUPPORTED when the host lacks document.save().",
     inputSchema: {
       type: "object",
       properties: { sessionId: { type: "string" },
@@ -1708,7 +1767,7 @@ export const tools = [
   },
   {
     name: "word.format_paragraphs",
-    description: "Format or edit Word paragraphs by index, role, style, heading text, or contained text.",
+    description: "Format or edit Word paragraphs by index, role, style, heading text, or contained text. Paragraphs inside table cells are refused unless allowTableParagraph:true; expectedTexts guards against index drift.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1728,6 +1787,12 @@ export const tools = [
         insertAfter: { type: "string" },
         insertAfterParagraph: { type: "string" },
         ensureNewParagraph: { type: "boolean" },
+        allowTableParagraph: { type: "boolean", description: "Allow editing paragraphs located inside a table cell (default false)." },
+        expectedTexts: {
+          type: "object",
+          description: "Map of paragraph index (string key) to expected text prefix-before-edit; a mismatch skips that paragraph with ok:false instead of writing.",
+          additionalProperties: { type: "string" },
+        },
         format: { type: "object" },
       },
       additionalProperties: false,
@@ -1735,7 +1800,7 @@ export const tools = [
   },
   {
     name: "word.apply_document_preset",
-    description: "Apply a high-level document formatting preset to the whole Word document or current selection.",
+    description: "Apply a high-level document formatting preset to the whole Word document or current selection. Paragraphs inside table cells are skipped unless allowTableParagraph:true.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1748,6 +1813,7 @@ export const tools = [
         subtitleParagraphs: { type: "number" },
         leadParagraphs: { type: "number" },
         detectHeadings: { type: "boolean" },
+        allowTableParagraph: { type: "boolean", description: "Apply the preset to paragraphs inside table cells too (default false: they are skipped with a reason)." },
         fontName: { type: "string" },
         titleFontSize: { type: "number" },
         subtitleFontSize: { type: "number" },

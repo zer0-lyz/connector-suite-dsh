@@ -7,13 +7,14 @@ import {
 import {
   bindingMatches, crossThreadSessionAccessAllowed, findBindingForSession,
   hasBindingSelector, requestedBinding, savedAgentThread, deepseekBindingStatus,
+  acquireDocumentLock, releaseDocumentLock, recordDocumentWriteAudit,
 } from './bindingStore.js';
 
 /** 状态码映射：和旧 bridge 一致。 */
 export function statusForError(error) {
   if (Number.isFinite(Number(error?.status))) return Number(error.status);
   const code = String(error?.code || '');
-  if (code === 'AGENT_ORIGIN_REFUSED') return 403;
+  if (code === 'AGENT_ORIGIN_REFUSED' || code.startsWith('SUBAGENT_')) return 403;
   if ([
     'SESSION_HOST_MISMATCH', 'SESSION_BINDING_MISMATCH', 'BINDING_MISMATCH',
     'SESSION_BINDING_REQUIRED', 'PROJECT_BINDING_REQUIRED', 'SESSION_OFFLINE',
@@ -25,6 +26,8 @@ export function statusForError(error) {
     'COMMAND_SESSION_MISMATCH', 'COMMAND_DOCUMENT_MISMATCH', 'COMMAND_TOOL_MISMATCH',
     'RECONCILE_NOT_APPLICABLE', 'RECONCILE_ALREADY_DONE', 'RECONCILE_RECEIPT_NOT_FOUND',
     'RECONCILE_SESSION_MISSING', 'RECONCILE_SESSION_MISMATCH', 'COMMAND_ABANDONED',
+    // 文档正被另一个对话或子智能体写入：这次调用没有执行，等持有者完成后再试。
+    'DOCUMENT_BUSY',
   ].includes(code) || code.endsWith('_REFUSED')) return 409;
   if (code === 'INVALID_ARGUMENT' || code === 'INVALID_ADDRESS' || code === 'ET_RANGE_SIZE_MISMATCH') return 400;
   if (code.endsWith('_NOT_FOUND') || code === 'AGENT_TURN_NOT_FOUND') return 404;
@@ -272,16 +275,71 @@ export async function dispatchToAgentSession(store, toolName, input = {}, identi
     };
   }
   const session = matches[0];
+  // 发起人：identity 是根对话的身份；子智能体调用时 actingThreadId 是它自己的会话号。
+  const actor = {
+    actingThreadId: String(identity?.actingThreadId || trustedThreadId),
+    rootThreadId: trustedThreadId,
+    delegationDepth: Number(identity?.delegationDepth) || 0,
+    inherited: identity?.inherited === true,
+  };
+  const writesDocument = !isReadOnlyDocumentTool(toolName);
+  let keepLockAfterSettle = false;
   const safeInput = Object.fromEntries(Object.entries(input).filter(([key]) => !AGENT_ROUTING_KEYS.has(key)));
-  const command = enqueueCommand(store, session, toolName, { ...safeInput, sessionId: session.sessionId, threadId: trustedThreadId }, {
-    authScope: `agent:${trustedThreadId}`,
-  });
-  const result = await waitForCommand(command);
-  return { commandId: command.commandId, sessionId: session.sessionId, ...result };
+  if (writesDocument) acquireDocumentLock(store, session, actor);
+  try {
+    const command = enqueueCommand(store, session, toolName, { ...safeInput, sessionId: session.sessionId, threadId: trustedThreadId }, {
+      authScope: `agent:${trustedThreadId}`,
+    });
+    if (writesDocument) {
+      command.actor = actor;
+      recordDocumentWriteAudit(store, {
+        commandId: command.commandId,
+        toolName,
+        sessionId: session.sessionId,
+        documentName: session.documentName || '',
+        ...actor,
+      });
+    }
+    try {
+      const result = await waitForCommand(command);
+      return { commandId: command.commandId, sessionId: session.sessionId, ...result };
+    } catch (error) {
+      // 已派发但没等到回执：加载项可能还在写，锁留给 TTL 收回，不在这里放。
+      keepLockAfterSettle = error?.code === 'COMMAND_TIMEOUT' && error?.details?.phase === 'dispatched';
+      throw error;
+    }
+  } finally {
+    if (writesDocument && !keepLockAfterSettle) releaseDocumentLock(store, session, actor.actingThreadId);
+  }
+}
+
+/**
+ * 哪些工具只读、不需要文档写锁。
+ * 按前缀白名单判断：名字不在只读前缀里的一律当写（含格式、保存、选区、批注、修订接受），
+ * 宁可多锁一次，也不漏掉会改文档的命令。
+ */
+const READ_ONLY_TOOL_PATTERN = /^(?:et|wpp|excel|word)\.(?:read_|list_|find_|get_|inspect_|verify_|resolve_|compare_|capture_)/;
+
+export function isReadOnlyDocumentTool(toolName) {
+  return READ_ONLY_TOOL_PATTERN.test(String(toolName || ''));
+}
+
+// 对账会放弃或追认超时未知的命令，只让根对话做：子智能体看不到全局，误 abandon 会让
+// 两个写入同时落到文档上。子智能体遇到结果未知的命令应回主对话处理。
+export function assertCanReconcile(identity) {
+  if (identity?.inherited) {
+    throw {
+      code: 'SUBAGENT_RECONCILE_NOT_ALLOWED',
+      status: 403,
+      message: '子智能体不能对账超时未知的命令。请回到主对话，用 connector_suite_status 查看回执后再对账。',
+      details: { actingThreadId: identity.actingThreadId, rootThreadId: identity.rootThreadId || identity.threadId },
+    };
+  }
 }
 
 // Only commands dispatched by this exact agent thread and still bound to it are visible.
 export function agentCommands(store, identity) {
+  // 子智能体继承根对话的命令可见性；对账入口另行限制（见 assertCanReconcile）。
   if (!identity?.threadId || !identity?.projectId) return [];
   return [...store.commands.values()].filter((command) => {
     const session = store.sessions.get(command.sessionId);
@@ -291,6 +349,7 @@ export function agentCommands(store, identity) {
 }
 
 export function reconcileAgentCommand(store, identity, args = {}) {
+  assertCanReconcile(identity);
   if (!args || typeof args !== 'object' || Array.isArray(args)
     || typeof args.commandId !== 'string' || !args.commandId.trim()
     || !['accept', 'abandon'].includes(args.decision)

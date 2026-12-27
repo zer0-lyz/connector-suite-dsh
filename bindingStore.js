@@ -1,10 +1,11 @@
 // 文档绑定：记录"哪个文档属于哪个项目 / 哪个对话"。
 // 默认使用插件独立目录，避免与旧 bridge 并行写入时覆盖其绑定。
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { canonicalDocumentKey, documentKeyFor, normalizeHost, normalizeText } from './sessionStore.js';
+import { setDocumentLockProvider } from './sessionStore.js';
 
 // 默认目录：macOS / Linux 沿用 ~/.local/share；Windows 用 %LOCALAPPDATA%，
 // 环境变量缺失时回退到 <homedir>/AppData/Local。WPS_CONNECTOR_RUNTIME_ROOT 优先级最高。
@@ -208,6 +209,139 @@ export function deleteAgentThread(store, session, provider) {
   delete store.agentProviderState.threads[agentStateKey(session, provider)];
 }
 
+// ── 文档互斥锁 ──────────────────────────────────────────────────────────
+// 同一根对话下的多个子智能体并发写同一个文档时，命令通道本身不排队：两条写命令会先后
+// 送达加载项，后一条可能覆盖前一条刚写的内容。写命令进入前按文档键加锁，持有者用
+// 发起写入的会话号（子智能体是它自己的号）；读命令不加锁。
+// 锁只在本进程内存里，带 TTL：持有者异常退出没释放时，到期自动失效，不会把文档锁死。
+const DEFAULT_DOCUMENT_LOCK_TTL_MS = 30000;
+const WRITE_AUDIT_LIMIT = 500;
+
+/** 锁的默认保持时长（毫秒）。WPS_CONNECTOR_DOCUMENT_LOCK_TTL_MS 可改。 */
+export function documentLockTtlMs() {
+  const configured = Number(process.env.WPS_CONNECTOR_DOCUMENT_LOCK_TTL_MS);
+  return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_DOCUMENT_LOCK_TTL_MS;
+}
+
+function documentLocks(store) {
+  if (!(store.documentLocks instanceof Map)) store.documentLocks = new Map();
+  return store.documentLocks;
+}
+
+function lockKeyFor(session) {
+  // 既接受文档会话，也接受已规范化的文档键（命令结算时只有命令上的目标键）。
+  return canonicalDocumentKey(typeof session === 'string' ? session : documentKeyFor(session));
+}
+
+/** 这个文档当前的写锁；没有或已过期返回 null。 */
+export function readDocumentLock(store, session) {
+  const key = lockKeyFor(session);
+  const lock = documentLocks(store).get(key);
+  if (!lock) return null;
+  if (lock.expiresAt <= Date.now()) {
+    documentLocks(store).delete(key);
+    return null;
+  }
+  return {
+    documentKey: key,
+    holderThreadId: lock.holderThreadId,
+    rootThreadId: lock.rootThreadId || '',
+    delegationDepth: lock.delegationDepth || 0,
+    acquiredAt: lock.acquiredAt,
+    expiresAt: new Date(lock.expiresAt).toISOString(),
+    ttlMs: lock.ttlMs,
+  };
+}
+
+/**
+ * 不清理、只查看文档当前的写锁，供命令出队层判断能不能派发。
+ * 返回 { lock, stale }：没有锁时两者都为空；stale 表示锁在但已过 TTL（查看方自行决定是否越过）。
+ */
+export function peekDocumentLock(store, session) {
+  const key = lockKeyFor(session);
+  const lock = documentLocks(store).get(key);
+  if (!lock) return { lock: null, stale: false };
+  const stale = lock.expiresAt <= Date.now();
+  if (stale) documentLocks(store).delete(key);
+  const view = {
+    documentKey: key,
+    holderThreadId: lock.holderThreadId,
+    rootThreadId: lock.rootThreadId || '',
+    delegationDepth: lock.delegationDepth || 0,
+    acquiredAt: lock.acquiredAt,
+    expiresAt: new Date(lock.expiresAt).toISOString(),
+    ttlMs: lock.ttlMs,
+  };
+  return { lock: stale ? null : view, stale };
+}
+
+/** 续期自己持有的锁：命令真正被加载项领走时延长到完整 TTL，避免长命令执行途中锁先到期。 */
+export function renewDocumentLock(store, session, holderThreadId) {
+  const key = lockKeyFor(session);
+  const lock = documentLocks(store).get(key);
+  if (!lock || (holderThreadId && lock.holderThreadId !== String(holderThreadId))) return false;
+  if (lock.expiresAt <= Date.now()) return false;
+  lock.expiresAt = Date.now() + lock.ttlMs;
+  return true;
+}
+
+/**
+ * 给文档加写锁。actor = { actingThreadId, rootThreadId, delegationDepth }。
+ * 同一个持有者重复进入只续期（同一会话的连续写不算冲突）；别人持有时抛 DOCUMENT_BUSY，
+ * 不排队也不覆盖。返回加锁后的记录。
+ */
+export function acquireDocumentLock(store, session, actor = {}) {
+  const holderThreadId = String(actor.actingThreadId || actor.rootThreadId || '');
+  const current = readDocumentLock(store, session);
+  if (current && current.holderThreadId !== holderThreadId) {
+    throw {
+      code: 'DOCUMENT_BUSY',
+      status: 409,
+      message: `这个文档正在被另一个对话或子智能体写入（持有者 ${current.holderThreadId || '未知'}），本次没有执行，请等它完成后再试。`,
+      details: { ...current, replay: true },
+    };
+  }
+  const ttlMs = documentLockTtlMs();
+  const lock = {
+    holderThreadId,
+    rootThreadId: String(actor.rootThreadId || ''),
+    delegationDepth: Number(actor.delegationDepth) || 0,
+    acquiredAt: current?.acquiredAt || new Date().toISOString(),
+    expiresAt: Date.now() + ttlMs,
+    ttlMs,
+  };
+  documentLocks(store).set(lockKeyFor(session), lock);
+  return lock;
+}
+
+/** 释放自己持有的写锁；持有者不是自己时不动（过期后由 TTL 收回）。 */
+export function releaseDocumentLock(store, session, holderThreadId) {
+  const key = lockKeyFor(session);
+  const lock = documentLocks(store).get(key);
+  if (!lock || (holderThreadId && lock.holderThreadId !== String(holderThreadId))) return false;
+  return documentLocks(store).delete(key);
+}
+
+// 命令出队层（sessionStore）通过这个口子查锁和放锁，避免两个模块互相 import。
+setDocumentLockProvider({
+  peek: peekDocumentLock,
+  release: releaseDocumentLock,
+  renew: renewDocumentLock,
+  // takeNextCommand 越过过期锁重新派发时，给写命令补一把自己的锁。
+  acquire: acquireDocumentLock,
+});
+
+/**
+ * 写命令审计：谁（actingThreadId）、替哪个根对话（rootThreadId）、第几层子智能体（delegationDepth）
+ * 对哪个文档写了什么。只在内存里留最近 WRITE_AUDIT_LIMIT 条，供状态工具和排查用。
+ */
+export function recordDocumentWriteAudit(store, entry) {
+  if (!Array.isArray(store.writeAudit)) store.writeAudit = [];
+  store.writeAudit.push({ ...entry, at: new Date().toISOString() });
+  if (store.writeAudit.length > WRITE_AUDIT_LIMIT) store.writeAudit.splice(0, store.writeAudit.length - WRITE_AUDIT_LIMIT);
+  return store.writeAudit[store.writeAudit.length - 1];
+}
+
 // 旧规则下的 DSH 记录按文档路径存，键是 deepseek::<文档键>。它没有项目编号，认不出属于哪个对话；
 // 用当前对话重新绑定或解绑时一起清掉，否则面板会一直显示「旧绑定」。
 export function clearLegacyDeepseekRecord(store, session) {
@@ -218,35 +352,68 @@ export function clearLegacyDeepseekRecord(store, session) {
 }
 
 // ── 持久化 ──────────────────────────────────────────────────────────────
-export async function loadBindings(store) {
+async function atomicWriteJson(filePath, value) {
+  const dir = dirname(filePath);
+  await mkdir(dir, { recursive: true });
+  const text = JSON.stringify(value, null, 2);
+  const temp = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
-    const raw = await readFile(bindingsPath, 'utf8');
-    const json = JSON.parse(raw);
-    store.bindings = { bindings: Array.isArray(json.bindings) ? json.bindings : [] };
-  } catch {
+    await writeFile(temp, text, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    if (process.platform === 'win32') {
+      let lastError;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try { await rename(temp, filePath); return; }
+        catch (error) {
+          lastError = error;
+          if (error.code !== 'EPERM' && error.code !== 'EBUSY' && error.code !== 'EACCES') throw error;
+          await new Promise((r) => setTimeout(r, 50 * (attempt + 1)));
+        }
+      }
+      throw lastError;
+    }
+    await rename(temp, filePath);
+  } finally {
+    await unlink(temp).catch(() => {});
+  }
+}
+
+export async function loadBindings(store) {
+  const [bindingsRes, agentRes] = await Promise.allSettled([
+    readFile(bindingsPath, 'utf8'),
+    readFile(agentProviderStatePath, 'utf8'),
+  ]);
+  if (bindingsRes.status === 'fulfilled') {
+    try {
+      const json = JSON.parse(bindingsRes.value);
+      store.bindings = { bindings: Array.isArray(json.bindings) ? json.bindings : [] };
+    } catch {
+      store.bindings = { bindings: [] };
+    }
+  } else {
     store.bindings = { bindings: [] };
   }
-  try {
-    const raw = await readFile(agentProviderStatePath, 'utf8');
-    const json = JSON.parse(raw);
-    store.agentProviderState = {
-      version: 1,
-      threads: json?.threads && typeof json.threads === 'object' ? json.threads : {},
-    };
-  } catch {
+  if (agentRes.status === 'fulfilled') {
+    try {
+      const json = JSON.parse(agentRes.value);
+      store.agentProviderState = {
+        version: 1,
+        threads: json?.threads && typeof json.threads === 'object' ? json.threads : {},
+      };
+    } catch {
+      store.agentProviderState = { version: 1, threads: {} };
+    }
+  } else {
     store.agentProviderState = { version: 1, threads: {} };
   }
   return store;
 }
 
 export async function persistBindings(store) {
-  await mkdir(dirname(bindingsPath), { recursive: true });
-  await writeFile(bindingsPath, JSON.stringify(store.bindings, null, 2), 'utf8');
+  await atomicWriteJson(bindingsPath, store.bindings);
 }
 
 export async function persistAgentProviderState(store) {
-  await mkdir(dirname(agentProviderStatePath), { recursive: true });
-  await writeFile(agentProviderStatePath, JSON.stringify(store.agentProviderState, null, 2), 'utf8');
+  await atomicWriteJson(agentProviderStatePath, store.agentProviderState);
 }
 
 // ── 增删改 ──────────────────────────────────────────────────────────────
@@ -296,14 +463,14 @@ export async function upsertBinding(store, session, inputBinding) {
 }
 
 /** 解除绑定：按文档键删，同时清掉会话上记着的绑定编号对应的条目。 */
-export async function removeBinding(store, session) {
+export async function removeBinding(store, session, { persist = true } = {}) {
   const key = canonicalDocumentKey(documentKeyFor(session));
   const before = store.bindings.bindings.length;
   store.bindings.bindings = store.bindings.bindings.filter(
     (binding) => canonicalDocumentKey(binding.documentKey) !== key && binding.bindingId !== session.binding?.bindingId,
   );
   const removed = store.bindings.bindings.length !== before;
-  if (removed) await persistBindings(store);
+  if (removed && persist) await persistBindings(store);
   session.binding = null;
   return removed;
 }

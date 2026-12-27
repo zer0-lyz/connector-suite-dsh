@@ -11,14 +11,15 @@
 import { ensureLoaded, _store as store } from './routes.js';
 import { pruneOfflineSessions } from './sessionStore.js';
 import {
-  upsertBinding, removeBinding, persistAgentProviderState,
+  upsertBinding, removeBinding, persistBindings, persistAgentProviderState,
   saveAgentThread, deleteAgentThread, savedAgentThread, findBindingForSession,
   agentStateKey, trustedDocumentIdentity, clearLegacyDeepseekRecord,
 } from './bindingStore.js';
 import { bridgeIdForHost } from './legacyBridge.js';
-import { resolveThreadIdentity } from './deepseekCatalog.js';
+import { resolveThreadIdentity, lineageHintOf } from './deepseekCatalog.js';
 import { deepseekBindingStatus } from './bindingStore.js';
 import { reconcileAgentCommand } from './toolRunner.js';
+import { withStructuredFailure } from './toolFailure.js';
 
 const HOST_LABEL = { et: 'WPS 表格', wpp: 'WPS 文字', excel: 'Excel', word: 'Word' };
 
@@ -84,38 +85,46 @@ async function listBoundDocuments(identity) {
 
 /** 列出当前在线、且可绑定的文档，并标出哪些已绑定到本对话。 */
 export async function listDocuments({ threadId, identity, claimedProjectId, catalog = null }) {
-  const [online, bound] = await Promise.all([
-    listOnlineDocuments(),
-    listBoundDocuments(identity),
-  ]);
-  const boundIds = new Set(bound.map((item) => item.sessionId));
+  await ensureLoaded();
+  const sessions = onlineSessions();
   const threadTitles = new Map((catalog?.threads || []).map((t) => [String(t.threadId), t.threadTitle]));
-  const documents = online.map((document) => withLabel({
-    ...document,
-    boundToThisThread: boundIds.has(document.sessionId),
-    ownership: deepseekBindingStatus(store, store.sessions.get(document.sessionId), identity),
-    ...(identity?.threadId && identity?.projectId && identity.threadId === threadId
-      && deepseekBindingStatus(store, store.sessions.get(document.sessionId), identity) === 'legacy'
-      ? { bindingDiagnostic: {
-        code: 'LEGACY_BINDING_BLOCKED',
-        reason: '检测到旧版、缺失必要信息或已失效的绑定记录；无法验证其归属，因此不能自动接管。',
-        hint: '请先停止相关加载项及连接器，备份插件绑定状态；由有权限的用户检查记录及所属对话。旧版或失效记录可能无法通过普通解绑工具解除；请联系管理员核实，勿直接删除、迁移或覆盖绑定文件。处理后重新打开文档并列出，再尝试绑定。',
-      } } : {}),
-    claimedOwnership: (() => {
-      const session = store.sessions.get(document.sessionId);
-      const saved = savedAgentThread(store, session, 'deepseek');
-      if (!saved?.projectId) return deepseekBindingStatus(store, session, null);
-      if (!claimedProjectId || !threadId) return 'unknown';
-      return saved.threadId === String(threadId) && saved.projectId === String(claimedProjectId) ? 'this-claimed-thread' : 'other-thread';
-    })(),
-    // 被别的对话绑走时，把那个对话的标题一并给出，面板据此显示"被哪个对话绑定"。
-    ownerThreadLabel: (() => {
-      const session = store.sessions.get(document.sessionId);
-      const saved = savedAgentThread(store, session, 'deepseek');
-      if (!saved?.projectId || !saved.threadId) return '';
-      return threadTitles.get(String(saved.threadId)) || String(saved.threadId);
-    })(),
-  }));
+  // 子智能体条目的标记也从目录透传：面板优先认字段，标题后缀只是兜底。
+  const subagentThreads = new Set((catalog?.threads || [])
+    .filter((t) => t?.subagent === true)
+    .map((t) => String(t.threadId)));
+  const canDiagnoseLegacy = Boolean(identity?.threadId && identity?.projectId && identity.threadId === threadId);
+  const wantedThreadId = String(threadId || '');
+  const wantedProjectId = String(claimedProjectId || '');
+  const documents = sessions.map((session) => {
+    const ownership = deepseekBindingStatus(store, session, identity);
+    const saved = savedAgentThread(store, session, 'deepseek');
+    // 当 saved?.projectId 缺失时，deepseekBindingStatus(store, session, null) 与 ownership 等价。
+    const claimedOwnership = !saved?.projectId
+      ? ownership
+      : (!wantedProjectId || !wantedThreadId
+        ? 'unknown'
+        : (saved.threadId === wantedThreadId && saved.projectId === wantedProjectId ? 'this-claimed-thread' : 'other-thread'));
+    const ownerThreadLabel = (!saved?.projectId || !saved.threadId)
+      ? ''
+      : (threadTitles.get(String(saved.threadId)) || String(saved.threadId));
+    return withLabel({
+      ...toBrief(session),
+      boundToThisThread: ownership === 'this-thread',
+      ownership,
+      ...(canDiagnoseLegacy && ownership === 'legacy'
+        ? { bindingDiagnostic: {
+          code: 'LEGACY_BINDING_BLOCKED',
+          reason: '检测到旧版、缺失必要信息或已失效的绑定记录；无法验证其归属，因此不能自动接管。',
+          hint: '请先停止相关加载项及连接器，备份插件绑定状态；由有权限的用户检查记录及所属对话。旧版或失效记录可能无法通过普通解绑工具解除；请联系管理员核实，勿直接删除、迁移或覆盖绑定文件。处理后重新打开文档并列出，再尝试绑定。',
+        } } : {}),
+      claimedOwnership,
+      // 被别的对话绑走时，把那个对话的标题一并给出，面板据此显示"被哪个对话绑定"。
+      ownerThreadLabel,
+      // 归属对话是子智能体条目时带标记（deepseekCatalog.js 的 threads 里 subagent:true），
+      // 面板据此缩进并标继承；标题后缀是目录缺字段时的兜底判据。
+      subagent: subagentThreads.has(String(saved?.threadId || '')),
+    });
+  });
   return { ok: true, threadId, documents, count: documents.length };
 }
 
@@ -125,16 +134,14 @@ export async function listDocuments({ threadId, identity, claimedProjectId, cata
  * 绑定记录本身只有文档标识（主机 + 路径/网址），没有文件名，文件名从在线会话补；
  * 文档已经关掉时补不到，面板就只显示文档标识。
  */
-function bindingEntry(store, key, saved, online, catalog) {
+function bindingEntry(store, key, saved, onlineByDocKey, threads, projects) {
   let documentKey = saved.documentKey || '';
   try {
     const parsed = JSON.parse(String(key).slice('deepseek:v2::'.length));
     if (Array.isArray(parsed) && parsed[1]) documentKey = String(parsed[1]);
   } catch (_) {}
   const host = String(saved.host || '').toLowerCase();
-  const session = online.find((s) => trustedDocumentIdentity(s)?.documentKey === documentKey) || null;
-  const threads = new Map((catalog?.threads || []).map((t) => [String(t.threadId), t]));
-  const projects = new Map((catalog?.projects || []).map((p) => [String(p.projectId), p]));
+  const session = onlineByDocKey.get(documentKey) || null;
   const projectId = saved.projectId ? String(saved.projectId) : '';
   const threadId = saved.threadId ? String(saved.threadId) : '';
   // 没有项目编号的记录是新规则之前的旧绑定，归属无法确认。
@@ -168,6 +175,13 @@ function bindingEntry(store, key, saved, online, catalog) {
 export async function listThreadBindings({ threadId, identity, catalog }) {
   await ensureLoaded();
   const online = onlineSessions();
+  const onlineByDocKey = new Map();
+  for (const session of online) {
+    const docKey = trustedDocumentIdentity(session)?.documentKey;
+    if (docKey && !onlineByDocKey.has(docKey)) onlineByDocKey.set(docKey, session);
+  }
+  const threads = new Map((catalog?.threads || []).map((t) => [String(t.threadId), t]));
+  const projects = new Map((catalog?.projects || []).map((p) => [String(p.projectId), p]));
   const wanted = String(threadId || '');
   const entries = [];
   for (const [key, saved] of Object.entries(store.agentProviderState.threads || {})) {
@@ -175,9 +189,8 @@ export async function listThreadBindings({ threadId, identity, catalog }) {
     // 只看 DSH 对话这一种绑定；v2 记录的键是 deepseek:v2::["host","documentKey"]
     if (!key.startsWith('deepseek:v2::')) continue;
     if (String(saved.threadId || '') !== wanted || !saved.projectId) continue;
-    const entry = bindingEntry(store, key, saved, online, catalog);
     if (identity?.projectId && String(saved.projectId) !== String(identity.projectId)) continue;
-    entries.push(entry);
+    entries.push(bindingEntry(store, key, saved, onlineByDocKey, threads, projects));
   }
   entries.sort((a, b) => String(b.boundAt).localeCompare(String(a.boundAt)));
   return { ok: true, threadId: wanted, bindings: entries, count: entries.length };
@@ -191,9 +204,25 @@ function serializeBindingMutation(operation) {
   return result;
 }
 
+/**
+ * 绑定和解绑只由根对话做。
+ * 子智能体继承根对话的绑定，不自己持有一条：让它新建绑定，等于绕过"一个文档只认一个对话"；
+ * 让它解绑，会在任务收尾时顺手拆掉主对话还在用的绑定。两种都明确拒绝，并说明该怎么办。
+ */
+function assertRootThreadCanBind(identity) {
+  if (!identity?.inherited) return;
+  throw {
+    code: 'SUBAGENT_BIND_NOT_ALLOWED',
+    status: 403,
+    message: '子智能体不能绑定或解绑文档：它自动继承父对话已经绑定的文档，可以直接读写。需要绑定新文档或解绑时，请回到主对话操作。',
+    details: { actingThreadId: identity.actingThreadId, rootThreadId: identity.rootThreadId || identity.threadId },
+  };
+}
+
 /** 把指定文档绑定到当前对话。sessionId 省略时要求当前只开着一个文档。 */
 export function bindDocument(args) { return serializeBindingMutation(() => bindDocumentInternal(args)); }
 async function bindDocumentInternal({ threadId, sessionId, threadTitle, identity, takeOver = false }) {
+  assertRootThreadCanBind(identity);
   if (!identity?.threadId || !identity?.projectId || identity.threadId !== threadId) throw { code: 'TRUSTED_IDENTITY_REQUIRED', status: 403, message: '请在当前 DSH 对话中使用绑定工具。' };
   const online = await listOnlineDocuments();
 
@@ -329,6 +358,7 @@ function findOwnRecordBySessionId(store, threadId, identity, sessionId) {
  */
 export function unbindDocument(args) { return serializeBindingMutation(() => unbindDocumentInternal(args)); }
 async function unbindDocumentInternal({ threadId, sessionId, documentKey, identity, releaseOccupied = false }) {
+  assertRootThreadCanBind(identity);
   if (!identity?.threadId || !identity?.projectId || identity.threadId !== threadId) throw { code: 'TRUSTED_IDENTITY_REQUIRED', status: 403, message: '请在当前 DSH 对话中使用解绑工具。' };
   const bound = await listBoundDocuments(identity);
 
@@ -413,19 +443,25 @@ async function unbindDocumentInternal({ threadId, sessionId, documentKey, identi
   }
 
   const cleared = [];
+  let bindingsDirty = false;
+  let agentDirty = false;
   for (const target of targets) {
     const session = store.sessions.get(target.sessionId);
     if (!session) continue;
     try {
-      await removeBinding(store, session);
+      if (await removeBinding(store, session, { persist: false })) bindingsDirty = true;
       deleteAgentThread(store, session, 'deepseek');
       clearLegacyDeepseekRecord(store, session);
-      await persistAgentProviderState(store);
+      agentDirty = true;
       cleared.push({ sessionId: target.sessionId, documentName: target.documentName || '' });
     } catch {
       // 单个解绑失败不影响其它文档。
     }
   }
+  await Promise.all([
+    bindingsDirty ? persistBindings(store) : null,
+    agentDirty ? persistAgentProviderState(store) : null,
+  ]);
 
   // 解完之后本对话还剩几个：剩多个时工具调用仍然必须带 sessionId，
   // 把这句话一起返回，用户不用等到报错才知道。
@@ -460,7 +496,9 @@ export function registerBindTools(ctx, state = {}) {
   // 单个工具登记失败不能连累其它工具，所以逐个包起来。
   const add = (definition) => {
     try {
-      offs.push(tools.register(definition));
+      // 子智能体被拒绝时错误要结构化回传（见 toolFailure.js）：命中四个已知错误码
+      // 就返回 { ok:false, code, ... } 而不是抛裸 Error，其余错误行为不变。
+      offs.push(tools.register({ ...definition, execute: withStructuredFailure(definition.execute) }));
     } catch (error) {
       ctx.logger?.warn?.(`connector-suite: 登记工具 ${definition.name} 失败：${error?.message || error}`);
     }
@@ -482,10 +520,10 @@ export function registerBindTools(ctx, state = {}) {
       },
       required: ['commandId', 'decision', 'confirmed'], additionalProperties: false,
     },
-    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
-    async execute(args, exec) {
+    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
+    async execute(args, exec, call = {}) {
       await ensureLoaded();
-      const identity = await resolveThreadIdentity(ctx, threadIdOf(exec));
+      const identity = call.identity = await resolveThreadIdentity(ctx, threadIdOf(exec), undefined, lineageHintOf(exec));
       return reconcileAgentCommand(store, identity, args);
     },
   });
@@ -495,9 +533,9 @@ export function registerBindTools(ctx, state = {}) {
     isConcurrencySafe: () => true,
     description: '列出当前打开着的 WPS / Office 文档，并标出哪些已经绑定到本对话。用户想绑定文档、操作文档、或问"现在打开了什么"时先用它。',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
-    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
-    async execute(_args, exec) {
-      const identity = await resolveThreadIdentity(ctx, threadIdOf(exec));
+    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
+    async execute(_args, exec, call = {}) {
+      const identity = call.identity = await resolveThreadIdentity(ctx, threadIdOf(exec), undefined, lineageHintOf(exec));
       const result = await listDocuments({ threadId: identity.threadId, identity });
       if (!result.count) {
         result.hint = '没有检测到打开的文档。请先在 WPS 或 Office 里打开一个表格或文档，再回来绑定。';
@@ -520,9 +558,9 @@ export function registerBindTools(ctx, state = {}) {
       },
       additionalProperties: false,
     },
-    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
-    async execute(args, exec) {
-      const identity = await resolveThreadIdentity(ctx, threadIdOf(exec));
+    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
+    async execute(args, exec, call = {}) {
+      const identity = call.identity = await resolveThreadIdentity(ctx, threadIdOf(exec), undefined, lineageHintOf(exec));
       const result = await bindDocument({
         identity, threadId: identity.threadId,
         sessionId: args?.sessionId,
@@ -546,9 +584,9 @@ export function registerBindTools(ctx, state = {}) {
       },
       additionalProperties: false,
     },
-    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
-    async execute(args, exec) {
-      const identity = await resolveThreadIdentity(ctx, threadIdOf(exec));
+    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
+    async execute(args, exec, call = {}) {
+      const identity = call.identity = await resolveThreadIdentity(ctx, threadIdOf(exec), undefined, lineageHintOf(exec));
       return unbindDocument({ identity, threadId: identity.threadId, sessionId: args?.sessionId });
     },
   });

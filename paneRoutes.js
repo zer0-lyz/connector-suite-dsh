@@ -13,6 +13,46 @@ import { loadManifestText, checkWpsRegistrationTarget, checkOfficeRegistrationTa
 // 版本号只有一个来源：routes.js 从 package.json 读出来的 PRODUCT_VERSION。
 // 面板显示的和加载项「检查更新」看到的是同一个值，改版本号不用改两处。
 import { PRODUCT_VERSION } from './routes.js';
+import { queryBool } from './sessionStore.js';
+
+// 本机配置检查涉及证书与清单校验，默认缓存 15 秒并对并发请求去重，避免每次面板刷新或切换对话都重复扫描磁盘和系统命令。
+// 测试注入自定义 setup.inspectSetup 时自动跳过缓存，确保断言看到实时 mock 状态。
+const SETUP_CHECK_CACHE_TTL_MS = 15000;
+let setupCheckCache = { key: '', at: 0, status: null, inFlight: null };
+
+function clearSetupCheckCache() {
+  setupCheckCache = { key: '', at: 0, status: null, inFlight: null };
+}
+
+async function inspectSetupCached(inspect, { useCache, wpsAddinUrl, officeBaseUrl, manifestText }) {
+  if (!useCache) {
+    return inspect({ wpsAddinUrl, officeBaseUrl, manifestText });
+  }
+  const key = `${wpsAddinUrl || ''}|${officeBaseUrl || ''}|${manifestText || ''}`;
+  const now = Date.now();
+  if (setupCheckCache.status && setupCheckCache.key === key && now - setupCheckCache.at < SETUP_CHECK_CACHE_TTL_MS) {
+    return setupCheckCache.status;
+  }
+  if (setupCheckCache.inFlight && setupCheckCache.key === key) {
+    return setupCheckCache.inFlight;
+  }
+  const promise = Promise.resolve()
+    .then(() => inspect({ wpsAddinUrl, officeBaseUrl, manifestText }))
+    .then((status) => {
+      if (setupCheckCache.inFlight === promise) {
+        setupCheckCache = { key, at: Date.now(), status, inFlight: null };
+      }
+      return status;
+    })
+    .catch((error) => {
+      if (setupCheckCache.inFlight === promise) {
+        setupCheckCache = { key: '', at: 0, status: null, inFlight: null };
+      }
+      throw error;
+    });
+  setupCheckCache = { key, at: 0, status: null, inFlight: promise };
+  return promise;
+}
 
 const json = (status, body) => new Response(JSON.stringify(body), {
   status,
@@ -161,6 +201,7 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
   try {
     // 配置读写默认走真实实现；测试时传 setup 进来顶替，避免真的写本机文件。
     const inspect = setup?.inspectSetup || inspectSetup;
+    const useSetupCache = !setup?.inspectSetup;
     const run = setup?.runSetup || runSetup;
     const loadManifest = setup?.loadManifestText || loadManifestText;
     const trust = setup?.trustRootCert || trustRootCert;
@@ -205,9 +246,11 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
     }
 
     if (path === '/pane/documents' && method === 'POST') {
-      const threadId = requireThreadId(await readJson(request));
+      const declaredThreadId = requireThreadId(await readJson(request));
       // 目录仅核对声明的对话与项目关系，不证明请求来自该对话。
-      const resolved = await resolveThreadIdentity(dshContext, threadId, request.signal);
+      const resolved = await resolveThreadIdentity(dshContext, declaredThreadId, request.signal);
+      // 面板挂在子智能体会话上时，按它继承的根对话列出绑定。
+      const threadId = resolved.rootThreadId || declaredThreadId;
       // 对话标题从 DSH 目录补，用来显示"被哪个对话绑定"；目录读不到时只显示对话号。
       const catalog = await readDeepseekCatalog(dshContext, request.signal).catch(() => null);
       const result = await listDocuments({ threadId, identity: paneIdentity(resolved), claimedProjectId: resolved.projectId, catalog });
@@ -215,8 +258,10 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
     }
 
     if (path === '/pane/bindings' && method === 'POST') {
-      const threadId = requireThreadId(await readJson(request));
-      const resolved = await resolveThreadIdentity(dshContext, threadId, request.signal);
+      const declaredThreadId = requireThreadId(await readJson(request));
+      const resolved = await resolveThreadIdentity(dshContext, declaredThreadId, request.signal);
+      // 面板挂在子智能体会话上时，按它继承的根对话列出和操作绑定。
+      const threadId = resolved.rootThreadId || declaredThreadId;
       // 对话标题从 DSH 目录补；目录读不到时照样返回绑定，只是对话名显示为对话号。
       const catalog = await readDeepseekCatalog(dshContext, request.signal).catch(() => null);
       const result = await listThreadBindings({ threadId, identity: paneIdentity(resolved), catalog });
@@ -225,8 +270,10 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
 
     if (path === '/pane/bind' && method === 'POST') {
       const body = await readJson(request);
-      const threadId = requireThreadId(body);
-      const resolved = await resolveThreadIdentity(dshContext, threadId, request.signal);
+      const declaredThreadId = requireThreadId(body);
+      const resolved = await resolveThreadIdentity(dshContext, declaredThreadId, request.signal);
+      // 面板挂在子智能体会话上时，按它继承的根对话列出和操作绑定。
+      const threadId = resolved.rootThreadId || declaredThreadId;
       const result = await bindDocument({
         threadId,
         sessionId: body?.sessionId ? String(body.sessionId) : undefined,
@@ -242,8 +289,10 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
 
     if (path === '/pane/unbind' && method === 'POST') {
       const body = await readJson(request);
-      const threadId = requireThreadId(body);
-      const resolved = await resolveThreadIdentity(dshContext, threadId, request.signal);
+      const declaredThreadId = requireThreadId(body);
+      const resolved = await resolveThreadIdentity(dshContext, declaredThreadId, request.signal);
+      // 面板挂在子智能体会话上时，按它继承的根对话列出和操作绑定。
+      const threadId = resolved.rootThreadId || declaredThreadId;
       // 给了 sessionId 就只解这一个文档；不给才全解（面板上的"全部解绑"按钮）。
       return json(200, await unbindDocument({
         threadId,
@@ -274,6 +323,7 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
       const target = checkWpsRegistrationTarget(state, config.wpsAddinUrl);
       if (body?.dryRun !== true && !target.ok) return fail(409, target.code, target.message);
       const result = await run({ scope: 'wps', wpsAddinUrl: config.wpsAddinUrl, dryRun: body?.dryRun === true });
+      if (body?.dryRun !== true) clearSetupCheckCache();
       if (!target.ok) result.wpsTargetWarning = target;
       state.lastSetupAt = new Date().toISOString();
       state.lastSetupOk = result.ok;
@@ -283,7 +333,14 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
 
     // 只读：当前配置到位情况。面板每次刷新都会调，所以不做任何写入。
     if (path === '/pane/setup/check' && method === 'GET') {
-      const status = await inspect({ wpsAddinUrl: config.wpsAddinUrl, officeBaseUrl: config.officeBaseUrl, manifestText: await loadManifest() });
+      const forceRefresh = queryBool(url.searchParams.get('refresh') || url.searchParams.get('force'), false);
+      const manifestText = await loadManifest();
+      const status = await inspectSetupCached(inspect, {
+        useCache: useSetupCache && !forceRefresh,
+        wpsAddinUrl: config.wpsAddinUrl,
+        officeBaseUrl: config.officeBaseUrl,
+        manifestText,
+      });
       const summary = summarizeSetup(status);
       const wpsTarget = checkWpsRegistrationTarget(state, config.wpsAddinUrl);
       const officeTarget = checkOfficeRegistrationTarget(state, config.officeBaseUrl);
@@ -308,6 +365,7 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
         dryRun: body?.dryRun === true,
       });
       if (body?.dryRun !== true) {
+        clearSetupCheckCache();
         if (result.steps?.some((s) => s.step === '证书' && s.changed)) state.httpsRestartRequired = true;
         // 先重试监听，再算 officeTarget：证书刚生成时 40261 能在这一轮就起来，
         // 面板拿到的就是「已就绪」，而不是一句「请重启」。
@@ -336,6 +394,7 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
         return fail(400, 'TRUST_THUMBPRINT_REQUIRED', '缺少有效的根证书 SHA-1 指纹（应为 40 位十六进制），已拒绝写入根存储。');
       }
       const result = await trust({ thumbprint });
+      clearSetupCheckCache();
       state.lastTrustAt = new Date().toISOString();
       state.lastTrustOk = result.ok === true;
       // 信任之后证书链才完整，监听可能从「证书缺失/不受信任」变成可启动，这里重试一次。

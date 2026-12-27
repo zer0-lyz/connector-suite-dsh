@@ -4,9 +4,9 @@
 //   2. 校验目标并备份需要覆盖的内容；跨步骤或跨进程失败可能留下部分结果，必须如实报告。
 //   3. 只写本机用户目录并尝试登录钥匙串信任；如需额外授权则提示用户。
 //   4. Office 目标固定绑定本插件的本机 HTTPS 地址，WPS 目标须由调用入口验证。
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createHash } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, X509Certificate } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, basename, dirname, resolve, isAbsolute, relative, sep } from 'node:path';
 import { existsSync, realpathSync } from 'node:fs';
@@ -368,6 +368,14 @@ async function inspectCertWindows(home) {
   return { state, reason: r.reason || null, rootThumbprint: r.rootThumbprint ?? null, leafThumbprint: r.leafThumbprint ?? null };
 }
 
+function spkiDerFromPrivateKey(pem) {
+  return createPublicKey(createPrivateKey(pem)).export({ type: 'spki', format: 'der' });
+}
+
+function spkiDerFromCert(certObj) {
+  return certObj.publicKey.export({ type: 'spki', format: 'der' });
+}
+
 /** 检查证书是否齐全、私钥与证书是否配对、证书链是否有效、是否快过期。 */
 async function inspectCertDarwin(home, certDir) {
   const dir = certDir || resolvePaths(home).certDir;
@@ -378,28 +386,62 @@ async function inspectCertDarwin(home, certDir) {
 
   if (!CERT_FILES.every((f) => existsSync(join(dir, f)))) return { state: 'missing' };
 
-  const pubOfKey = await tryRun('openssl', ['pkey', '-in', key, '-pubout']);
-  const pubOfCert = await tryRun('openssl', ['x509', '-in', cert, '-pubkey', '-noout']);
-  if (!pubOfKey.ok || !pubOfCert.ok) return { state: 'invalid', reason: '无法读取证书或私钥' };
+  let keyPem, certPem, caKeyPem, caCertPem;
+  try {
+    [keyPem, certPem, caKeyPem, caCertPem] = await Promise.all([
+      readFile(key, 'utf8'),
+      readFile(cert, 'utf8'),
+      readFile(caKey, 'utf8'),
+      readFile(caCert, 'utf8'),
+    ]);
+  } catch {
+    return { state: 'invalid', reason: '无法读取证书或私钥' };
+  }
 
-  const keyHash = createHash('sha256').update(pubOfKey.stdout).digest('hex');
-  const certHash = createHash('sha256').update(pubOfCert.stdout).digest('hex');
-  if (keyHash !== certHash) return { state: 'invalid', reason: 'localhost 私钥与证书不配对' };
+  let leafKeyDer, leafCert, leafCertDer;
+  try {
+    leafKeyDer = spkiDerFromPrivateKey(keyPem);
+    leafCert = new X509Certificate(certPem);
+    leafCertDer = spkiDerFromCert(leafCert);
+  } catch {
+    return { state: 'invalid', reason: '无法读取证书或私钥' };
+  }
+  if (!leafKeyDer.equals(leafCertDer)) return { state: 'invalid', reason: 'localhost 私钥与证书不配对' };
 
-  const caPubKey = await tryRun('openssl', ['pkey', '-in', caKey, '-pubout']);
-  const caPubCert = await tryRun('openssl', ['x509', '-in', caCert, '-pubkey', '-noout']);
-  if (!caPubKey.ok || !caPubCert.ok) return { state: 'invalid', reason: '无法读取根证书' };
-  if (createHash('sha256').update(caPubKey.stdout).digest('hex') !== createHash('sha256').update(caPubCert.stdout).digest('hex')) {
+  let caKeyDer, caCertObj, caCertDer;
+  try {
+    caKeyDer = spkiDerFromPrivateKey(caKeyPem);
+    caCertObj = new X509Certificate(caCertPem);
+    caCertDer = spkiDerFromCert(caCertObj);
+  } catch {
+    return { state: 'invalid', reason: '无法读取根证书' };
+  }
+  if (!caKeyDer.equals(caCertDer)) {
     return { state: 'invalid', reason: '根证书私钥与证书不配对' };
   }
 
-  const chain = await tryRun('openssl', ['verify', '-CAfile', caCert, cert]);
-  if (!chain.ok) return { state: 'invalid', reason: '证书链校验失败' };
+  let chainValid = false;
+  try {
+    const now = Date.now();
+    const leafFrom = Date.parse(leafCert.validFrom);
+    const caFrom = Date.parse(caCertObj.validFrom);
+    chainValid = (!Number.isFinite(leafFrom) || leafFrom <= now)
+      && (!Number.isFinite(caFrom) || caFrom <= now)
+      && leafCert.checkIssued(caCertObj)
+      && leafCert.verify(caCertObj.publicKey)
+      && caCertObj.verify(caCertObj.publicKey);
+  } catch {
+    chainValid = false;
+  }
+  if (!chainValid) return { state: 'invalid', reason: '证书链校验失败' };
 
   // 86400 秒内过期视为不可用
-  for (const [label, file] of [['根证书', caCert], ['localhost 证书', cert]]) {
-    const fresh = await tryRun('openssl', ['x509', '-checkend', '86400', '-noout', '-in', file]);
-    if (!fresh.ok) return { state: 'invalid', reason: `${label}已过期或 24 小时内过期` };
+  const now = Date.now();
+  for (const [label, certObj] of [['根证书', caCertObj], ['localhost 证书', leafCert]]) {
+    const validTo = Date.parse(certObj.validTo);
+    if (!Number.isFinite(validTo) || validTo - now <= 86400_000) {
+      return { state: 'invalid', reason: `${label}已过期或 24 小时内过期` };
+    }
   }
 
   const trusted = await tryRun('security', ['verify-cert', '-c', cert, '-p', 'ssl', '-s', 'localhost']);
@@ -795,23 +837,11 @@ const xmlUnescape = (text) => text.replace(/&quot;/g, '"').replace(/&apos;/g, "'
 /** 生成 authaddin.json 里某个加载项的键：名称与地址的 sha256 前 32 位。 */
 export const wpsItemKey = (name, url) => createHash('sha256').update(`${name}|${url}`).digest('hex').slice(0, 32);
 
-// 系统 xmllint 验证完整 XML；拒绝 DTD/实体声明，避免读取外部资源。
-// Windows 没有 xmllint，改用随插件分发的零依赖校验器（同样拒绝 DOCTYPE/ENTITY）。
+// 零依赖纯 JS XML 校验（跨平台一致，拒绝 DOCTYPE/ENTITY，避免读取外部资源且无子进程开销）。
 async function validWpsXml(text) {
+  if (typeof text !== 'string' || !text) return false;
   if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(text)) return false;
-  if (IS_WINDOWS) return isWellFormedXml(text);
-  return new Promise((resolve) => {
-    let child;
-    try { child = spawn('/usr/bin/xmllint', ['--nonet', '--noout', '-'], { stdio: ['pipe', 'ignore', 'ignore'] }); }
-    catch { resolve(false); return; }
-    let settled = false;
-    const finish = (ok) => { if (!settled) { settled = true; clearTimeout(timer); resolve(ok); } };
-    const timer = setTimeout(() => { child.kill(); finish(false); }, 5000);
-    child.on('error', () => finish(false));
-    child.on('close', (code) => finish(code === 0));
-    child.stdin.on('error', () => finish(false));
-    child.stdin.end(text);
-  });
+  return isWellFormedXml(text);
 }
 async function readOptional(path) {
   try {
@@ -1027,8 +1057,10 @@ async function runSetupUnlocked(opts = {}) {
   }
 
   // Validate both shared-host targets before any certificate or registration writes.
-  const officePreflight = await installOfficeManifest({ manifestText: opts.manifestText, officeBaseUrl, home: opts.home, dryRun: true });
-  const wpsPreflight = await installWpsAddin({ wpsAddinUrl, home: opts.home, dryRun: true });
+  const [officePreflight, wpsPreflight] = await Promise.all([
+    installOfficeManifest({ manifestText: opts.manifestText, officeBaseUrl, home: opts.home, dryRun: true }),
+    installWpsAddin({ wpsAddinUrl, home: opts.home, dryRun: true }),
+  ]);
   if (!officePreflight.ok || !wpsPreflight.ok) return { ok: false, dryRun, steps: [
     { step: 'Office 预检', ok: officePreflight.ok, note: officePreflight.reason || '通过' },
     { step: 'WPS 预检', ok: wpsPreflight.ok, note: wpsPreflight.reason || '通过' },
@@ -1106,52 +1138,67 @@ export function runSetup(opts = {}) {
 /** 只检查当前状态，不做任何写入。给状态工具用。 */
 export async function inspectSetup(opts = {}) {
   const p = opts.scope === 'wps' ? resolveWpsPaths(opts.home) : resolvePaths(opts.home);
-  const wpsPublish = join(p.wpsJsaddons, 'publish.xml');
-  const wpsAuth = join(p.wpsJsaddons, 'authaddin.json');
-  let wpsRegistered = false;
-  const wpsLoaded = { wps: false, et: false };
-  if (existsSync(wpsPublish)) {
-    try {
-      const base = (opts.wpsAddinUrl || DEFAULT_WPS_ADDIN_URL).replace(/\/$/, '');
-      const xml = await readOptional(wpsPublish);
-      const valid = xml && await validWpsXml(xml);
-      // 注册是否成立只看 publish.xml —— WPS 启动时读的就是它。
-      // authaddin.json 是 WPS 自己的运行状态缓存：加载后它会把条目键换成自己生成的
-      // 随机串、只保留当前用到的组件段、把 et 条目的 enable 写成 enable_dev。
-      // 所以它不能当注册依据，只能用来报告"是否已加载"。
-      wpsRegistered = Boolean(valid && ['et', 'wps'].every((section) => {
-        const def = WPS_DEFS[section];
-        const entries = [...xml.matchAll(/<jspluginonline\b[^>]*\/>/g)].filter(([entry]) =>
-          entry.includes(`name="${def.name}"`) && entry.includes(`url="${xmlEscape(base)}/"`)
-          && entry.includes(`type="${section}"`) && /\benable="enable(?:_dev)?"/.test(entry));
-        return entries.length === 1;
-      }));
-      if (wpsRegistered && existsSync(wpsAuth)) {
-        try {
-          const data = JSON.parse(await readOptional(wpsAuth));
-          for (const section of ['et', 'wps']) {
-            const sec = data?.[section];
-            if (!sec || typeof sec !== 'object') continue;
-            const namelist = String(sec.namelist || '').split(';');
-            // "已加载"必须是 WPS 自己提升后的状态：它加载完成才把 isload 置 true。
-            // 本插件写入的种子条目也是 enable:true，只看 enable 会把"刚注册、还没被 WPS 加载"
-            // 误报成"已加载"。
-            wpsLoaded[section] = Object.entries(sec).some(([key, item]) => key !== 'namelist'
-              && item && typeof item === 'object' && item.name === WPS_DEFS[section].name
-              && item.path === base && item.enable === true && item.isload === true && namelist.includes(key));
-          }
-        } catch { /* cache damage must not invalidate publish.xml registration */ }
-      }
-    } catch { wpsRegistered = false; }
+  const inspectWps = async () => {
+    const wpsPublish = join(p.wpsJsaddons, 'publish.xml');
+    const wpsAuth = join(p.wpsJsaddons, 'authaddin.json');
+    const publishExists = existsSync(wpsPublish);
+    const authExists = existsSync(wpsAuth);
+    let wpsRegistered = false;
+    const wpsLoaded = { wps: false, et: false };
+    if (publishExists) {
+      try {
+        const base = (opts.wpsAddinUrl || DEFAULT_WPS_ADDIN_URL).replace(/\/$/, '');
+        const xml = await readOptional(wpsPublish);
+        const valid = xml && await validWpsXml(xml);
+        // 注册是否成立只看 publish.xml —— WPS 启动时读的就是它。
+        // authaddin.json 是 WPS 自己的运行状态缓存：加载后它会把条目键换成自己生成的
+        // 随机串、只保留当前用到的组件段、把 et 条目的 enable 写成 enable_dev。
+        // 所以它不能当注册依据，只能用来报告"是否已加载"。
+        wpsRegistered = Boolean(valid && ['et', 'wps'].every((section) => {
+          const def = WPS_DEFS[section];
+          const entries = [...xml.matchAll(/<jspluginonline\b[^>]*\/>/g)].filter(([entry]) =>
+            entry.includes(`name="${def.name}"`) && entry.includes(`url="${xmlEscape(base)}/"`)
+            && entry.includes(`type="${section}"`) && /\benable="enable(?:_dev)?"/.test(entry));
+          return entries.length === 1;
+        }));
+        if (wpsRegistered && authExists) {
+          try {
+            const data = JSON.parse(await readOptional(wpsAuth));
+            for (const section of ['et', 'wps']) {
+              const sec = data?.[section];
+              if (!sec || typeof sec !== 'object') continue;
+              const namelist = String(sec.namelist || '').split(';');
+              // "已加载"必须是 WPS 自己提升后的状态：它加载完成才把 isload 置 true。
+              // 本插件写入的种子条目也是 enable:true，只看 enable 会把"刚注册、还没被 WPS 加载"
+              // 误报成"已加载"。
+              wpsLoaded[section] = Object.entries(sec).some(([key, item]) => key !== 'namelist'
+                && item && typeof item === 'object' && item.name === WPS_DEFS[section].name
+                && item.path === base && item.enable === true && item.isload === true && namelist.includes(key));
+            }
+          } catch { /* cache damage must not invalidate publish.xml registration */ }
+        }
+      } catch { wpsRegistered = false; }
+    }
+    return { publishExists, authExists, registered: wpsRegistered, loaded: wpsLoaded };
+  };
+
+  if (opts.scope === 'wps') {
+    return { scope: 'wps', wps: await inspectWps() };
   }
-  const wps = { publishExists: existsSync(wpsPublish), authExists: existsSync(wpsAuth), registered: wpsRegistered, loaded: wpsLoaded };
-  if (opts.scope === 'wps') return { scope: 'wps', wps };
-  const cert = await inspectCert(opts.home);
-  const expectedManifest = opts.manifestText ? applyManifestBase(opts.manifestText.replace(ADDIN_ID_RE, `<Id>${OFFICE_ID}</Id>`), opts.officeBaseUrl || DEFAULT_OFFICE_BASE_URL) : null;
-  const office = await Promise.all(p.officeWef.map(async (dir) => ({
-    dir,
-    installed: expectedManifest !== null && (await readOptional(join(dir, OFFICE_FILE))) === expectedManifest,
-  })));
+
+  const expectedManifest = opts.manifestText
+    ? applyManifestBase(opts.manifestText.replace(ADDIN_ID_RE, `<Id>${OFFICE_ID}</Id>`), opts.officeBaseUrl || DEFAULT_OFFICE_BASE_URL)
+    : null;
+
+  const [wps, cert, office] = await Promise.all([
+    inspectWps(),
+    inspectCert(opts.home),
+    Promise.all(p.officeWef.map(async (dir) => ({
+      dir,
+      installed: expectedManifest !== null && (await readOptional(join(dir, OFFICE_FILE))) === expectedManifest,
+    }))),
+  ]);
+
   // Windows：清单落盘不算注册完成，注册表里那条值必须正好指向这份清单。
   if (IS_WINDOWS && office.length && p.officeRegistryKey) {
     const manifestPath = join(p.officeWef[0], OFFICE_FILE);

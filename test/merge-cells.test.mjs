@@ -464,11 +464,19 @@ function createExcelMock() {
       },
       getMergedAreasOrNullObject() {
         const areas = state.merges.filter((region) => rectsOverlap(region, rect));
+        // 真实宿主行为（OfficeDev/office-js #1590/#3611）：RangeAreas 顶层 address
+        // 只报每个合并区域的左上角单元格；完整矩形要从 areas 集合逐项取。
+        const anchorAddress = (region) =>
+          `${columnName(region.startColumn)}${region.startRow}`;
         return {
           isNullObject: areas.length === 0,
-          address: areas.map((region) => `${state.sheetName}!${region.address}`).join(","),
+          address: areas.map((region) => `${state.sheetName}!${anchorAddress(region)}`).join(","),
           areaCount: areas.length,
           load() {},
+          areas: {
+            load() {},
+            items: areas.map((region) => ({ address: `${state.sheetName}!${region.address}` })),
+          },
         };
       },
       merge() {
@@ -631,6 +639,21 @@ test("Excel: merge/read/unmerge verifies merged areas, blocks overlap and protec
   const unformatted = await api.excelFormatRange({ sheetName: "Sheet1", address: "F1:G2", unmerge: true });
   assert.equal(unformatted.formatted, true);
   assert.ok(!mock.state.merges.some((region) => region.address === "F1:G2"), "legacy excel.format_range unmerge=true must still unmerge");
+});
+
+test("Excel: without the areas collection the readback falls back to top-left addresses instead of crashing", async () => {
+  const { sandbox, context } = createOfficeSandbox();
+  const mock = createExcelMock();
+  sandbox.Excel = mock.Excel;
+  vm.runInContext("globalThis.__api = { excelReadMergedCells, excelUnmergeCells };", context);
+  const api = sandbox.__api;
+  mock.state.merges.push(parseA1("B2:D4"));
+  const merged = await api.excelReadMergedCells({ sheetName: "Sheet1", address: "B2:D4" });
+  assert.equal(merged.count, 1);
+  assert.ok(merged.mergedCells[0].address.startsWith("B2"));
+  const unmerged = await api.excelUnmergeCells({ sheetName: "Sheet1", address: "B2:D4" });
+  assert.equal(unmerged.unmerged, true);
+  assert.equal(mock.state.merges.length, 0);
 });
 
 test("Word: merge/read/unmerge uses 0-based tableIndex and row/column indices, verifies by OOXML", async () => {

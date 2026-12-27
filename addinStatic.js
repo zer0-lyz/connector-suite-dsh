@@ -39,10 +39,44 @@ const CONTENT_TYPES = {
 
 const contentTypeFor = (filePath) => CONTENT_TYPES[extname(filePath).toLowerCase()] || 'application/octet-stream';
 
-const jsonResponse = (status, body) => new Response(JSON.stringify(body, null, 2), {
+const jsonResponse = (status, body) => new Response(JSON.stringify(body), {
   status,
   headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...CORS_HEADERS },
 });
+
+// 静态文件内存缓存：按 mtimeMs + size 校验失效，避免 500KB main.js / 380KB taskpane.js
+// 每次加载都重复 readFile，同时配合 ETag 支持 304 Not Modified。
+const STATIC_FILE_CACHE_MAX_ENTRIES = 64;
+const STATIC_FILE_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+const staticFileCache = new Map();
+
+function etagMatches(ifNoneMatch, etag) {
+  if (!ifNoneMatch) return false;
+  const trimmed = String(ifNoneMatch).trim();
+  if (trimmed === '*') return true;
+  return trimmed.split(',').some((part) => {
+    const token = part.trim();
+    return token === etag || token === `W/${etag}` || token.slice(2) === etag;
+  });
+}
+
+function getCachedBuffer(absolutePath, mtimeMs, size) {
+  const entry = staticFileCache.get(absolutePath);
+  if (entry && entry.mtimeMs === mtimeMs && entry.size === size) {
+    return entry.buffer;
+  }
+  return null;
+}
+
+function setCachedBuffer(absolutePath, mtimeMs, size, buffer) {
+  if (size > STATIC_FILE_CACHE_MAX_BYTES) return;
+  if (staticFileCache.has(absolutePath)) staticFileCache.delete(absolutePath);
+  staticFileCache.set(absolutePath, { mtimeMs, size, buffer });
+  if (staticFileCache.size > STATIC_FILE_CACHE_MAX_ENTRIES) {
+    const oldestKey = staticFileCache.keys().next().value;
+    if (oldestKey !== undefined) staticFileCache.delete(oldestKey);
+  }
+}
 
 const notFound = (pathname) => jsonResponse(404, {
   ok: false,
@@ -155,16 +189,30 @@ export async function handleAddinStatic(request, { assetsRoot = ASSETS_ROOT } = 
   // 白名单里的名字理论上都是文件；命中目录也当没找到，保持"不列目录"的口径。
   if (!info.isFile()) return notFound(pathname);
 
-  const headers = {
-    'content-type': contentTypeFor(absolutePath),
-    'content-length': String(info.size),
+  const etag = `"${info.size.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}"`;
+  const baseHeaders = {
+    etag,
     // manifest 的地址带 ?v= 版本号，浏览器缓存不会拿到旧文件；这里只要求每次回源确认。
     'cache-control': 'no-cache',
     'x-content-type-options': 'nosniff',
     ...CORS_HEADERS,
   };
+  if (etagMatches(request.headers.get('if-none-match'), etag)) {
+    return new Response(null, { status: 304, headers: baseHeaders });
+  }
+
+  const headers = {
+    'content-type': contentTypeFor(absolutePath),
+    'content-length': String(info.size),
+    ...baseHeaders,
+  };
   if (method === 'HEAD') return new Response(null, { status: 200, headers });
-  return new Response(await readFile(absolutePath), { status: 200, headers });
+  let content = getCachedBuffer(absolutePath, info.mtimeMs, info.size);
+  if (!content) {
+    content = await readFile(absolutePath);
+    setCachedBuffer(absolutePath, info.mtimeMs, info.size, content);
+  }
+  return new Response(content, { status: 200, headers });
 }
 
 /** 这个请求该不该走静态服务：接口路径（/api 及其子路径）不算。 */

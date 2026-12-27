@@ -42,7 +42,10 @@ const TRUSTED_HANDSHAKE_ORIGINS = new Set([
 
 function isLoopbackHostHeader(value, port) {
   const host = String(value || '').toLowerCase();
-  return new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]).has(host);
+  const suffix = `:${port}`;
+  if (!host.endsWith(suffix)) return false;
+  const name = host.slice(0, host.length - suffix.length);
+  return name === '127.0.0.1' || name === 'localhost' || name === '[::1]';
 }
 
 
@@ -69,7 +72,7 @@ const CORS_HEADERS = {
   'access-control-allow-headers': 'content-type, authorization, x-connector-token',
 };
 
-const json = (status, body) => new Response(JSON.stringify(body, null, 2), {
+const json = (status, body) => new Response(JSON.stringify(body), {
   status,
   headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...CORS_HEADERS },
 });
@@ -114,13 +117,19 @@ function requestToken(request) {
 
 /** 读请求体；空体返回空对象，坏 JSON 抛 400。 */
 const MAX_JSON_BODY_BYTES = 1024 * 1024;
+// 大范围 Excel 读取回执（含单元格格式矩阵）可能超过 1MB，回执与转发通道放宽到 8MB。
+const MAX_RESULT_JSON_BODY_BYTES = 8 * 1024 * 1024;
 
-async function readJson(request) {
+async function readJson(request, maxBytes = MAX_JSON_BODY_BYTES) {
+  return (await readJsonWithBytes(request, maxBytes)).value;
+}
+
+async function readJsonWithBytes(request, maxBytes = MAX_JSON_BODY_BYTES) {
   const declaredLength = Number(request.headers.get('content-length'));
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_JSON_BODY_BYTES) {
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
     throw { code: 'BODY_TOO_LARGE', status: 413, message: 'JSON 请求体超过大小限制' };
   }
-  if (!request.body) return {};
+  if (!request.body) return { value: {}, bytes: 0 };
   const reader = request.body.getReader();
   const chunks = [];
   let size = 0;
@@ -129,7 +138,7 @@ async function readJson(request) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > MAX_JSON_BODY_BYTES) {
+      if (size > maxBytes) {
         await reader.cancel();
         throw { code: 'BODY_TOO_LARGE', status: 413, message: 'JSON 请求体超过大小限制' };
       }
@@ -139,8 +148,8 @@ async function readJson(request) {
     reader.releaseLock();
   }
   const text = new TextDecoder().decode(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))));
-  if (!text.trim()) return {};
-  try { return JSON.parse(text); } catch { throw { code: 'BAD_JSON', status: 400, message: '请求内容不是合法的 JSON' }; }
+  if (!text.trim()) return { value: {}, bytes: size };
+  try { return { value: JSON.parse(text), bytes: size }; } catch { throw { code: 'BAD_JSON', status: 400, message: '请求内容不是合法的 JSON' }; }
 }
 
 /** 面板来源检查：只在带 origin 时比对，和原版一致（不带 origin 直接放行）。 */
@@ -174,6 +183,7 @@ export function getStore() { return store; }
 
 /** 工具清单：直接复用原版的定义，加载项和 DSH 看到的是同一份。 */
 let toolCache = null;
+let toolNameSet = null;
 export async function loadTools() {
   if (toolCache) return toolCache;
   const candidates = [
@@ -184,10 +194,15 @@ export async function loadTools() {
   for (const spec of candidates) {
     try {
       const mod = await import(spec);
-      if (Array.isArray(mod.tools)) { toolCache = mod.tools; return toolCache; }
+      if (Array.isArray(mod.tools)) {
+        toolCache = mod.tools;
+        toolNameSet = new Set(mod.tools.map((tool) => tool.name));
+        return toolCache;
+      }
     } catch { /* 试下一个 */ }
   }
   toolCache = [];
+  toolNameSet = new Set();
   return toolCache;
 }
 
@@ -199,6 +214,7 @@ export async function loadTools() {
 const FALLBACK_TOOL_PATTERN = /^(wps|et|wpp)\.[a-z_]+$/;
 const FALLBACK_OFFICE_PATTERN = /^(office|excel|word)\.[a-z_]+$/;
 let officeToolCache = null;
+let officeToolNameSet = null;
 async function loadOfficeTools() {
   if (officeToolCache) return officeToolCache;
   for (const spec of [
@@ -207,16 +223,21 @@ async function loadOfficeTools() {
   ].filter(Boolean)) {
     try {
       const mod = await import(spec);
-      if (Array.isArray(mod.tools)) { officeToolCache = mod.tools; return officeToolCache; }
+      if (Array.isArray(mod.tools)) {
+        officeToolCache = mod.tools;
+        officeToolNameSet = new Set(mod.tools.map((tool) => tool.name));
+        return officeToolCache;
+      }
     } catch { /* 试下一个 */ }
   }
   officeToolCache = [];
+  officeToolNameSet = new Set();
   return officeToolCache;
 }
 async function toolExists(name) {
   const [tools, officeTools] = await Promise.all([loadTools(), loadOfficeTools()]);
-  if (tools.some((tool) => tool.name === name)) return true;
-  if (officeTools.some((tool) => tool.name === name)) return true;
+  if (toolNameSet?.has(name)) return true;
+  if (officeToolNameSet?.has(name)) return true;
   // 两份清单都读不到时才退化放行，否则未知工具必须 404，不能靠名字猜。
   if (!tools.length && !officeTools.length) {
     return FALLBACK_TOOL_PATTERN.test(name) || FALLBACK_OFFICE_PATTERN.test(name);
@@ -365,11 +386,14 @@ async function dispatch(request, url, path, method, dshContext) {
   // ── 通用转发：DSH 端口上没法登记带会话号/命令号的路径，用这一条代转 ──
   // 用法：POST /api/connector/call  {"method":"POST","path":"/api/sessions/S1/heartbeat","body":{}}
   if (path === '/api/call' && method === 'POST') {
-    const input = await readJson(request);
+    const { value: input, bytes } = await readJsonWithBytes(request, MAX_RESULT_JSON_BODY_BYTES);
     const targetMethod = String(input.method || 'GET').toUpperCase();
     const targetPath = normalizePath(String(input.path || ''));
     if (!targetPath.startsWith('/api/') || targetPath === '/api/call') {
       throw { code: 'INVALID_ARGUMENT', status: 400, message: 'call 只能转发 /api 下的其他接口', details: { path: targetPath } };
+    }
+    if (bytes > MAX_JSON_BODY_BYTES && !/^\/api\/commands\/[^/]+\/result$/.test(targetPath)) {
+      throw { code: 'BODY_TOO_LARGE', status: 413, message: 'JSON 请求体超过大小限制' };
     }
     if (!['GET', 'POST', 'DELETE'].includes(targetMethod)) {
       throw { code: 'INVALID_ARGUMENT', status: 400, message: '不支持的请求方法', details: { method: targetMethod } };
@@ -437,8 +461,7 @@ async function dispatch(request, url, path, method, dshContext) {
     const result = reconcileSessions(store, body);
     if (Array.isArray(result.carriedBindings) && result.carriedBindings.length) {
       // 另存为改名后把旧文档键上的绑定迁到新文档键，落盘后才能跨重启保留。
-      await persistBindings(store);
-      await persistAgentProviderState(store);
+      await Promise.all([persistBindings(store), persistAgentProviderState(store)]);
     }
     for (const session of result.sessions) paneViews.delete(session.sessionId);
     return json(200, { ok: true, ...result, count: result.sessions.length });
@@ -471,9 +494,9 @@ async function dispatch(request, url, path, method, dshContext) {
         session.documentKey = documentKeyFor(session);
       }
       // upsertBinding 在解除绑定时返回的是"是否删掉了"的布尔值，不是绑定本身。
-      // 统一从会话上取，取不到就是 null。
+      // 统一从会话上取，取不到就是 null。upsertBinding 内部已经落盘（bindingStore.js persistBindings），
+      // 这里不再重复写一遍绑定文件。
       const saved = await upsertBinding(store, session, body.binding || body);
-      await persistBindings(store);
       return json(200, { ok: true, session: publicSession(store, session), binding: session.binding || null, cleared: saved === false || saved === true ? saved : false });
     }
     if (method === 'DELETE') {
@@ -578,7 +601,7 @@ async function dispatch(request, url, path, method, dshContext) {
   if (commandResult && method === 'POST') {
     const command = store.commands.get(commandResult[1]);
     if (!command) throw { code: 'COMMAND_NOT_FOUND', message: `Command not found: ${commandResult[1]}` };
-    const body = await readJson(request);
+    const body = await readJson(request, MAX_RESULT_JSON_BODY_BYTES);
     // 回执只认"同一份"：重送同一份直接返回已记账结论，不会让宿主把写操作再执行一遍。
     const outcome = submitReceipt(store, command, body);
     return json(200, {

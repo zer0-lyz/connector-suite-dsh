@@ -98,12 +98,31 @@ window.__ModuleLoader__.load({
       stepName: { width: 78, flexShrink: 0, fontSize: 12 },
       stepNote: { flex: 1, minWidth: 0, fontSize: 12, color: 'var(--dsw-alias-label-secondary,#999)', wordBreak: 'break-word' },
       manualList: { margin: '2px 0 0', paddingLeft: 16, fontSize: 12, color: 'var(--dsw-alias-label-secondary,#999)' },
+      // 子智能体继承行：换一层底色把它和普通行区分开。用主题里真实存在的 bg-layer-1 token，
+      // 缺失时退回浅灰，深浅色主题都按同一条路走，不会出现黑底黑字。
+      inheritedRow: { marginTop: 4, padding: '3px 6px', borderRadius: 4, fontSize: 12, background: 'var(--dsw-alias-bg-layer-1,#f3f3f3)', color: 'var(--dsw-alias-label-secondary,#777)' },
     };
 
     const HOST_LABEL = { et: 'WPS 表格', wpp: 'WPS 文字', excel: 'Excel', word: 'Word' };
     function hostLabel(host) {
       const key = String(host || '').split('.')[0].toLowerCase();
       return HOST_LABEL[key] || String(host || '未知');
+    }
+
+    // ---------- 子智能体继承显示 ----------
+    // 绑定记在根对话上，子智能体是借根对话的身份在操作。面板要把这层继承亮出来，
+    // 不然用户在子智能体的侧栏里看到「项目/对话」会以为它自己持有一条绑定。
+    // class 与 className 同给：h 是 React.createElement，props 原样透传，真 React DOM 认
+    // className，宿主的精简 shim 渲染器认 class；两边指向同一个值不会打架。
+    const INHERITED_CLASS = 'cs-inherited';
+    // 子智能体条目标题固定以这个后缀收尾（deepseekCatalog.js 拼 "<父标题> · 子智能体"）。
+    const SUBAGENT_TITLE_SUFFIX = ' · 子智能体';
+    function isSubagentTitle(label) {
+      return typeof label === 'string' && label.endsWith(SUBAGENT_TITLE_SUFFIX);
+    }
+    // 会话号很长，展示只留前 8 位，够区分即可。
+    function id8(value) {
+      return String(value || '').slice(0, 8);
     }
 
     // ---------- 后端调用 ----------
@@ -122,7 +141,8 @@ window.__ModuleLoader__.load({
     }
 
     // 只有这三条 setup 调用点允许「业务失败结果」原样返回，其余调用点保持严格。
-    const EXECUTION_RESULT = { allowExecutionResult: true };
+    const EXECUTION_RESULT = { allowExecutionResult: true, timeoutMs: 60000 };
+    const DEFAULT_PANE_TIMEOUT_MS = 15000;
 
     async function fetchOnce(base, path, init, options) {
       const response = await fetch(base + PREFIX + path, init);
@@ -142,12 +162,24 @@ window.__ModuleLoader__.load({
     async function callPane(path, body, options) {
       const init = { method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json' } };
       if (body !== undefined) init.body = JSON.stringify(body);
+      const timeoutMs = Number(options && options.timeoutMs) > 0 ? Number(options.timeoutMs) : DEFAULT_PANE_TIMEOUT_MS;
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      let timer = null;
+      if (controller) {
+        init.signal = controller.signal;
+        timer = setTimeout(() => { try { controller.abort(); } catch (_) {} }, timeoutMs);
+      }
       try {
         return await fetchOnce('', path, init, options);
       } catch (error) {
         // 接口已经应答（哪怕是业务拒绝）就原样透出服务端的话；只有网络层失败才说连不上。
         if (error && error.answered) throw error;
+        if (controller && controller.signal && controller.signal.aborted) {
+          throw new Error('连接 DSH 同源插件接口超时');
+        }
         throw new Error('连不上 DSH 同源插件接口：' + String((error && error.message) || error));
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
 
@@ -368,75 +400,114 @@ window.__ModuleLoader__.load({
         return () => { try { off(); } catch (_) {} };
       }, []);
 
+      const refreshSeq = useRef(0);
+
       const refresh = useCallback(async (tid) => {
         const id = tid === undefined ? threadId : tid;
+        const seq = ++refreshSeq.current;
         setBusy(true);
         setError('');
         setSetupError('');
-        try {
-          const st = await callPane('/pane/status');
-          setStatus(st);
-          if (id) {
-            const list = await callPane('/pane/documents', { threadId: id });
-            // 总览和当前对话的文档列表一起取：切换对话时两边要同时换过来。
-            const overview = await callPane('/pane/bindings', { threadId: id }).catch(() => null);
-            if (currentThread.current === id) {
+        // 四个接口互不强依赖，并发发起以消除 4 段串行 RTT；
+        // 各自用 allSettled 隔离错误，配置检查失败不影响文档列表显示。
+        const [statusRes, docsRes, bindingsRes, setupRes] = await Promise.allSettled([
+          callPane('/pane/status'),
+          id ? callPane('/pane/documents', { threadId: id }) : Promise.resolve(null),
+          id ? callPane('/pane/bindings', { threadId: id }) : Promise.resolve(null),
+          callPane('/pane/setup/check'),
+        ]);
+        if (seq !== refreshSeq.current) return;
+
+        if (statusRes.status === 'fulfilled') {
+          setStatus(statusRes.value);
+        } else {
+          diag({ refreshError: String(statusRes.reason && statusRes.reason.message || statusRes.reason).slice(0, 400) });
+        }
+
+        if (id) {
+          if (currentThread.current === id) {
+            if (docsRes.status === 'fulfilled' && docsRes.value) {
+              const list = docsRes.value;
               setDocuments(Array.isArray(list.documents) ? list.documents : []);
               setIdentity(list.identity || null);
-              setBindings(Array.isArray(overview?.bindings) ? overview.bindings : []);
+              setBindings(bindingsRes.status === 'fulfilled' && Array.isArray(bindingsRes.value?.bindings) ? bindingsRes.value.bindings : []);
+            } else {
+              setDocuments([]);
+              setIdentity(null);
+              setBindings([]);
+              setError(String(docsRes.reason && docsRes.reason.message || docsRes.reason));
+              diag({ refreshError: String(docsRes.reason && docsRes.reason.message || docsRes.reason).slice(0, 400) });
             }
-          } else {
-            setDocuments([]);
-            setIdentity(null);
-            setBindings([]);
           }
-          // 配置检查和上面两项互不依赖，单独失败不该让文档列表也显示不出来。
-          try {
-            setSetup(await callPane('/pane/setup/check'));
-            // 状态重取之后，证书可能已经就绪了；留着旧的确认态会让用户对着已解决的提示再点一次。
-            setTrustConfirm(false);
-          } catch (err) {
-            setSetup(null);
-            setSetupError(String(err && err.message || err));
-          }
-        } catch (err) {
-          if (currentThread.current === id) {
-            setDocuments([]);
-            setIdentity(null);
-            setBindings([]);
-            setError(String(err && err.message || err));
-          }
-          diag({ refreshError: String(err && err.message || err).slice(0, 400) });
+        } else {
+          setDocuments([]);
+          setIdentity(null);
+          setBindings([]);
+        }
+
+        if (setupRes.status === 'fulfilled') {
+          setSetup(setupRes.value);
+          // 状态重取之后，证书可能已经就绪了；留着旧的确认态会让用户对着已解决的提示再点一次。
+          setTrustConfirm(false);
+        } else {
+          setSetup(null);
+          setSetupError(String(setupRes.reason && setupRes.reason.message || setupRes.reason));
+        }
+
+        if (statusRes.status === 'rejected' && (!id || docsRes.status === 'fulfilled')) {
+          setError(String(statusRes.reason && statusRes.reason.message || statusRes.reason));
         }
         setBusy(false);
       }, [threadId]);
 
       useEffect(() => { setDocuments([]); setIdentity(null); refresh(threadId); }, [threadId, refresh]);
       // Session inventory changes when documents are closed or saved under a new
-      // name. Refresh the panel periodically, but never stack slow pane requests.
+      // name. Refresh the panel periodically, but never stack slow pane requests,
+      // pause when the tab/window is hidden, and resume immediately when visible.
       // 总览也要跟着刷：旧会话离线后，总览里的「已打开」和按钮走法都会变。
       useEffect(() => {
         let active = true;
         let inFlight = false;
-        const timer = setInterval(async () => {
+        const pollNow = async () => {
           if (!active || inFlight || !threadId) return;
+          if (typeof document !== 'undefined' && document.hidden) return;
           inFlight = true;
+          const targetThreadId = threadId;
           try {
-            const list = await callPane('/pane/documents', { threadId });
-            if (active && currentThread.current === threadId) {
+            const [docsRes, bindingsRes] = await Promise.allSettled([
+              callPane('/pane/documents', { threadId: targetThreadId }),
+              callPane('/pane/bindings', { threadId: targetThreadId }),
+            ]);
+            if (!active || currentThread.current !== targetThreadId) return;
+            if (docsRes.status === 'fulfilled' && docsRes.value) {
+              const list = docsRes.value;
               setDocuments(Array.isArray(list.documents) ? list.documents : []);
               setIdentity(list.identity || null);
+              // 上一次失败留下的红字不会自己消失：轮询一旦成功就清掉，否则修好后面板仍显示旧错误。
+              setError('');
+            } else if (docsRes.status === 'rejected') {
+              diag({ documentsRefreshError: String(docsRes.reason && docsRes.reason.message || docsRes.reason).slice(0, 400) });
             }
             // 总览取不到不算失败，下一轮再试。
-            const overview = await callPane('/pane/bindings', { threadId }).catch(() => null);
-            if (active && currentThread.current === threadId && Array.isArray(overview?.bindings)) {
-              setBindings(overview.bindings);
+            if (bindingsRes.status === 'fulfilled' && Array.isArray(bindingsRes.value?.bindings)) {
+              setBindings(bindingsRes.value.bindings);
             }
-          } catch (err) {
-            if (active) diag({ documentsRefreshError: String(err && err.message || err).slice(0, 400) });
           } finally { inFlight = false; }
-        }, 8000);
-        return () => { active = false; clearInterval(timer); };
+        };
+        const timer = setInterval(pollNow, 8000);
+        const onVisibilityChange = () => {
+          if (typeof document !== 'undefined' && !document.hidden) pollNow();
+        };
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVisibilityChange);
+        }
+        return () => {
+          active = false;
+          clearInterval(timer);
+          if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('visibilitychange', onVisibilityChange);
+          }
+        };
       }, [threadId, refresh]);
 
       const bind = async (sessionId, options) => {
@@ -596,7 +667,13 @@ window.__ModuleLoader__.load({
               h('span', { style: { ...S.statNote, color: 'inherit' } }, identity.projectName || identity.projectId || '未知')),
             h('div', { style: { ...S.statRow, padding: 0 } },
               h('span', { style: S.statName }, '对话'),
-              h('span', { style: { ...S.statNote, color: 'inherit' } }, identity.threadTitle || identity.threadId || '未知')))
+              h('span', { style: { ...S.statNote, color: 'inherit' } }, identity.threadTitle || identity.threadId || '未知')),
+            // 子智能体面板：身份字段来自 /pane/documents 响应里 resolveThreadIdentity 的全量透传。
+            // inherited 不存在或为 false 时这里渲染 null，行和空白都不留。
+            identity.inherited ? h('div', {
+              class: INHERITED_CLASS, className: INHERITED_CLASS, style: S.inheritedRow,
+            }, '子智能体 ' + id8(identity.actingThreadId) + ' · 继承自 ' + id8(identity.rootThreadId) + ' · 深度 ' + String(identity.delegationDepth ?? 0))
+              : null)
             : h('div', { style: S.hint }, '尚未取得项目与对话信息。')),
 
         h('div', { style: S.section },
@@ -632,7 +709,15 @@ window.__ModuleLoader__.load({
                   onClick: () => bind(d.sessionId, { takeOver: true }),
                 }, '改绑到这里'));
             }
-            return h('div', { key: d.sessionId, style: S.row },
+            // 绑定归属是子智能体条目（标题后缀或 subagent 标记）时：不丢、缩进一点并打上继承标记，
+            // 让人看得出这条绑定是继承来的身份在显示。
+            const inheritedOwner = d.subagent === true || isSubagentTitle(d.ownerThreadLabel);
+            return h('div', {
+              key: d.sessionId,
+              style: inheritedOwner ? { ...S.row, paddingLeft: 14 } : S.row,
+              class: inheritedOwner ? INHERITED_CLASS : undefined,
+              className: inheritedOwner ? INHERITED_CLASS : undefined,
+            },
               h('span', { style: S.tag }, d.hostLabel || hostLabel(d.host)),
               h('span', { style: S.docName, title: d.documentKey || d.documentName || '' }, d.documentName || '（未命名）'),
               statusTag,

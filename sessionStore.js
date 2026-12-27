@@ -51,6 +51,142 @@ export const commandIsActive = (command) => ACTIVE_STATUSES.has(command?.status)
 export const commandHoldsWriteLock = (command) => command?.status === COMMAND_STATUS.DISPATCHED
   || (command?.status === COMMAND_STATUS.UNKNOWN && !command.reconciled);
 
+/**
+ * 只读工具白名单（canonical 定义，toolRunner.js 只是 re-export，避免循环 import）。
+ * 名字不匹配只读前缀的一律当写（含格式、保存、选区、批注、修订接受）：宁可多锁，不漏写。
+ */
+const READ_ONLY_TOOL_PATTERN = /^(?:et|wpp|excel|word)\.(?:read_|list_|find_|get_|inspect_|verify_|resolve_|compare_|capture_)/;
+
+export const isReadOnlyDocumentTool = (toolName) => READ_ONLY_TOOL_PATTERN.test(String(toolName || ''));
+
+/**
+ * 这条命令是不是"要动文档"的写命令——与命令状态无关：
+ * queued 状态也要按写命令对待，出队层靠它在派发前挡住别人的写锁；
+ * 只读命令（read_/list_/find_/get_/inspect_/verify_/resolve_/compare_/capture_ 前缀）直接放行。
+ */
+export const commandIsDocumentWrite = (command) => !isReadOnlyDocumentTool(command?.toolName);
+
+// ── 文档写锁（由 bindingStore 提供，避免循环 import）─────────────────────
+let documentLockProvider = null;
+
+/** bindingStore 加载时登记查锁 / 放锁 / 续期实现；没登记时出队层不查锁（与旧行为一致）。 */
+export function setDocumentLockProvider(provider) {
+  documentLockProvider = provider && typeof provider.peek === 'function' ? provider : null;
+}
+
+const DOCUMENT_LOCK_TERMINAL_STATUSES = new Set([COMMAND_STATUS.COMPLETED, COMMAND_STATUS.FAILED, COMMAND_STATUS.CANCELLED]);
+
+function documentLockTargetKey(command) {
+  return canonicalDocumentKey(command?.target?.documentKey || '');
+}
+
+/**
+ * 这条写命令此刻是否被别人持有的文档写锁挡住。
+ * 锁的持有者就是命令自己的发起人（或没有登记过锁）时不算挡；过期锁不算挡。
+ */
+function documentLockBlocking(store, command) {
+  if (!documentLockProvider || !commandIsDocumentWrite(command)) return { lock: null, stale: false };
+  const key = documentLockTargetKey(command);
+  if (!key) return { lock: null, stale: false };
+  const peeked = documentLockProvider.peek(store, key);
+  const actorThreadId = String(command.actor?.actingThreadId || '');
+  if (peeked.lock && actorThreadId && peeked.lock.holderThreadId === actorThreadId) return { lock: null, stale: false };
+  return peeked;
+}
+
+function pushCommandLog(command, entry) {
+  if (!Array.isArray(command.dispatchLog)) command.dispatchLog = [];
+  command.dispatchLog.push({ at: nowIso(), ...entry });
+  if (command.dispatchLog.length > 50) command.dispatchLog.splice(0, command.dispatchLog.length - 50);
+}
+
+/**
+ * 命令到达终态（或对账完结）时释放它发起人持有的文档写锁。
+ * store 优先用调用方传入的；调用链手里没有 store 时（waitForCommand 的超时回调等）
+ * 用 toolRunner 派发时盖在命令上的 documentLockStore。
+ * 结论未知（UNKNOWN）且未对账的命令不放锁；对账 accept/abandon 之后命令仍停在
+ * UNKNOWN 状态，靠 command.reconciled 判定放行。
+ */
+function releaseDocumentLockOnSettle(store, command) {
+  if (!documentLockProvider || command?.documentLockReleased) return;
+  if (!DOCUMENT_LOCK_TERMINAL_STATUSES.has(command?.status) && !command?.reconciled) return;
+  const effectiveStore = store || command?.documentLockStore || null;
+  if (!effectiveStore) return;
+  const holderThreadId = String(command.actor?.actingThreadId || '');
+  const key = documentLockTargetKey(command);
+  if (!holderThreadId || !key) return;
+  command.documentLockReleased = true;
+  documentLockProvider.release(effectiveStore, key, holderThreadId);
+}
+
+// ── 执行中的写命令周期性续期 ────────────────────────────────────────────
+// 写命令执行时间可能超过锁 TTL（默认 30 秒）：只在派发那一刻续期一次的话，长命令
+// 执行途中锁会先到期，另一个会话对同一文档的写命令会被放行，互斥失效。派发后启动
+// 一个周期定时器按 TTL 的约 1/3（不小于 1 秒）续期；命令到终态（含 UNKNOWN 超时）
+// 或等待结束（无等待方且心跳已断）时清掉定时器，不再续期。
+const DEFAULT_DOCUMENT_LOCK_TTL_MS = 30000;
+
+function documentLockTtlMs() {
+  // 与 bindingStore.documentLockTtlMs 读同一个环境变量；这里不 import 是为了保持
+  // sessionStore ↔ bindingStore 之间只走 setDocumentLockProvider 的单向依赖。
+  const configured = Number(process.env.WPS_CONNECTOR_DOCUMENT_LOCK_TTL_MS);
+  return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_DOCUMENT_LOCK_TTL_MS;
+}
+
+/** 执行中写命令的续期间隔：约 TTL 的 1/3，且不小于 1 秒。 */
+function documentLockRenewIntervalMs() {
+  return Math.max(Math.floor(documentLockTtlMs() / 3), 1000);
+}
+
+/** 清掉执行中写命令的续期定时器；没启动过也要把字段归位，终态后不留任何句柄。 */
+function stopDocumentLockRenewal(command) {
+  if (command?.documentLockRenewTimer) {
+    clearTimeout(command.documentLockRenewTimer);
+  }
+  if (command) command.documentLockRenewTimer = null;
+}
+
+/** 续期一次执行中的锁。失败不让命令本身失败，只留一条 dispatchLog 诊断记录。 */
+function renewExecutionDocumentLock(command, store) {
+  const holderThreadId = String(command.actor?.actingThreadId || '');
+  const key = documentLockTargetKey(command);
+  if (!holderThreadId || !key) return;
+  try {
+    if (documentLockProvider.renew(store, key, holderThreadId)) return;
+    // 续期返回 false 多半是锁已过期被 TTL 收回：补一把自己的锁恢复互斥；
+    // 补不上（已被别人持有）时 acquire 会抛错，走下面的诊断记录。
+    documentLockProvider.acquire(store, key, command.actor);
+    pushCommandLog(command, { event: 'document-lock-renewed', reacquired: true });
+  } catch (error) {
+    pushCommandLog(command, {
+      event: 'document-lock-renew-failed',
+      reason: String(error?.code || error?.message || 'renew failed'),
+    });
+  }
+}
+
+function startDocumentLockRenewal(command, store) {
+  stopDocumentLockRenewal(command);
+  const intervalMs = documentLockRenewIntervalMs();
+  const tick = () => {
+    command.documentLockRenewTimer = null;
+    // 只在派发执行中续期：到终态、UNKNOWN 超时（等待结束）、被回退队列都停；
+    // 无等待方且心跳早已断（调用方异常退出的孤儿命令）也停——锁从此按 TTL
+    // 过期，与旧行为一致，不无限续期。
+    const lastActivity = Date.parse(command.lastHeartbeatAt || command.deliveredAt || command.createdAt || 0);
+    const withinGrace = Number.isFinite(lastActivity) && Date.now() - lastActivity <= config.sessionInFlightGraceMs;
+    if (command.status !== COMMAND_STATUS.DISPATCHED || !withinGrace) return;
+    renewExecutionDocumentLock(command, command.documentLockStore || store);
+    if (command.status === COMMAND_STATUS.DISPATCHED) {
+      command.documentLockRenewTimer = setTimeout(tick, intervalMs);
+      // 续期是后台尽力而为的收尾任务，不应把进程钉住（孤儿命令泄漏时进程仍可退出）。
+      command.documentLockRenewTimer.unref?.();
+    }
+  };
+  command.documentLockRenewTimer = setTimeout(tick, intervalMs);
+  command.documentLockRenewTimer.unref?.();
+}
+
 // ── 状态（放在工厂里，方便测试时隔离）───────────────────────────────────
 function createPollMetrics() {
   return {
@@ -125,6 +261,7 @@ function commandRetainedBytes(command) {
 
 /** 排队中没人领的命令到点必须作废，否则它会在超时之后被悄悄派发出去。 */
 function sweepUndispatchedCommands(store, now) {
+  if (!store.commands.size) return;
   for (const command of store.commands.values()) {
     if (command.status !== COMMAND_STATUS.QUEUED) continue;
     const createdAt = Date.parse(command.createdAt || 0);
@@ -135,20 +272,33 @@ function sweepUndispatchedCommands(store, now) {
 
 /** 丢弃已终态、且不再占用写锁的命令：TTL、数量、字节三重限制。 */
 export function pruneCommands(store) {
+  if (!store.commands.size) {
+    pruneDedupeRecords(store, Date.now());
+    return;
+  }
   const now = Date.now();
   sweepUndispatchedCommands(store, now);
-  const referenced = new Set();
+  let referenced = null;
   for (const session of store.sessions.values()) {
-    if (session.inFlightCommandId) referenced.add(session.inFlightCommandId);
+    if (session.inFlightCommandId) {
+      if (!referenced) referenced = new Set();
+      referenced.add(session.inFlightCommandId);
+    }
   }
   // 在途命令、占写锁的命令、已超时但还没对账的命令一律不淘汰。
   // 从最新往回留：超限时丢掉的必须是最旧的结果，最新的结果优先保留给调用方重试。
-  const terminal = [...store.commands.values()]
-    .filter((command) => !commandIsActive(command) && !commandHoldsWriteLock(command) && !referenced.has(command.commandId))
-    .sort((a, b) => commandTerminalAtMs(b) - commandTerminalAtMs(a));
+  const terminal = [];
+  for (const command of store.commands.values()) {
+    if (commandIsActive(command) || commandHoldsWriteLock(command)) continue;
+    if (referenced && referenced.has(command.commandId)) continue;
+    terminal.push(command);
+  }
+  if (terminal.length > 1) {
+    terminal.sort((a, b) => commandTerminalAtMs(b) - commandTerminalAtMs(a));
+  }
   let kept = 0;
   let keptBytes = 0;
-  const doomed = [];
+  let doomed = null;
   for (const command of terminal) {
     const at = commandTerminalAtMs(command);
     const expired = Number.isFinite(at) && now - at > config.commandResultTtlMs;
@@ -156,23 +306,30 @@ export function pruneCommands(store) {
     const overCount = kept >= config.maxRetainedCommands;
     const overBytes = keptBytes + bytes > config.maxRetainedCommandBytes;
     if (expired || overCount || overBytes) {
+      if (!doomed) doomed = [];
       doomed.push(command);
       continue;
     }
     kept += 1;
     keptBytes += bytes;
   }
-  for (const command of doomed) store.commands.delete(command.commandId);
+  if (doomed) {
+    for (const command of doomed) store.commands.delete(command.commandId);
+  }
   pruneDedupeRecords(store, now);
 }
 
 /** 去重记录按 TTL、数量、字节淘汰；在途或未对账的命令对应的记录不淘汰。 */
 function pruneDedupeRecords(store, now = Date.now()) {
   const map = dedupeMap(store);
-  const records = [...map.values()].sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0));
+  if (!map.size) return;
+  const records = [...map.values()];
+  if (records.length > 1) {
+    records.sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0));
+  }
   let kept = 0;
   let keptBytes = 0;
-  const doomed = [];
+  let doomed = null;
   for (const record of records) {
     const bytes = Number(record.bytes) || 0;
     const command = store.commands.get(record.commandId);
@@ -186,11 +343,17 @@ function pruneDedupeRecords(store, now = Date.now()) {
     const expired = Number.isFinite(at) && now - at > config.dedupeRecordTtlMs;
     const overCount = kept >= config.maxDedupeRecords;
     const overBytes = keptBytes + bytes > config.maxDedupeRecordBytes;
-    if (expired || overCount || overBytes) { doomed.push(record); continue; }
+    if (expired || overCount || overBytes) {
+      if (!doomed) doomed = [];
+      doomed.push(record);
+      continue;
+    }
     kept += 1;
     keptBytes += bytes;
   }
-  for (const record of doomed) map.delete(record.key);
+  if (doomed) {
+    for (const record of doomed) map.delete(record.key);
+  }
 }
 
 // ── 小工具 ──────────────────────────────────────────────────────────────
@@ -388,8 +551,12 @@ function settledOutcome(command) {
 
 /** 结算全部等待方：同一条命令可能被幂等复用多次，每个调用方都要拿到同一个结论。 */
 function settleCommand(command) {
+  // 先清续期定时器再放锁：终态（含 UNKNOWN 超时）之后不允许任何路径继续续期。
+  stopDocumentLockRenewal(command);
   const waiters = Array.isArray(command.waiters) ? command.waiters : [];
   command.waiters = [];
+  // 先放锁再结算等待方：等待方拿到结果后立刻发起下一次写，那时锁必须已经不在。
+  releaseDocumentLockOnSettle(command.documentLockStore, command);
   const outcome = settledOutcome(command);
   for (const waiter of waiters) {
     clearTimeout(waiter.timer);
@@ -463,7 +630,7 @@ function sessionAvailability(session) {
 }
 
 /** 命令通道是否通畅。加载项长时间不来取命令，说明面板没开。 */
-function commandPumpStatus(store, session) {
+export function commandPumpStatus(store, session) {
   const lastPollMs = Date.parse(session?.lastCommandPollAt || 0);
   const registeredMs = Date.parse(session?.sessionStartedAt || session?.registeredAt || 0);
   const now = Date.now();
@@ -619,15 +786,20 @@ export function enqueueCommand(store, session, toolName, input = {}, options = {
   }
   if (session.commandProtocol !== COMMAND_PROTOCOL) throw unsupportedCommandProtocol(session);
   const targetKey = canonicalDocumentKey(documentKeyFor(session));
-  const blocked = [...store.commands.values()].find((item) => item.status === COMMAND_STATUS.UNKNOWN
-    && commandHoldsWriteLock(item) && item.target?.host === session.host
-    && item.target?.documentKey && item.target.documentKey === targetKey);
-  if (blocked) throw protocolError('COMMAND_OUTCOME_UNKNOWN', '该文档有执行结果未知的命令，写锁保持；请先安全对账。', {
-    commandId: blocked.commandId, sessionId: blocked.sessionId, documentKey: targetKey,
-    toolName: blocked.toolName, dispatchedAt: blocked.deliveredAt || null,
-    lockAgeMs: blocked.deliveredAt ? Math.max(0, Date.now() - Date.parse(blocked.deliveredAt)) : null,
-    recovery: '使用 connector_suite_status 查看迟到回执，通过 connector_suite_reconcile_command 安全对账；不要重放原命令。', replay: false,
-  });
+  if (store.commands.size) {
+    for (const item of store.commands.values()) {
+      if (item.status === COMMAND_STATUS.UNKNOWN
+        && commandHoldsWriteLock(item) && item.target?.host === session.host
+        && item.target?.documentKey && item.target.documentKey === targetKey) {
+        throw protocolError('COMMAND_OUTCOME_UNKNOWN', '该文档有执行结果未知的命令，写锁保持；请先安全对账。', {
+          commandId: item.commandId, sessionId: item.sessionId, documentKey: targetKey,
+          toolName: item.toolName, dispatchedAt: item.deliveredAt || null,
+          lockAgeMs: item.deliveredAt ? Math.max(0, Date.now() - Date.parse(item.deliveredAt)) : null,
+          recovery: '使用 connector_suite_status 查看迟到回执，通过 connector_suite_reconcile_command 安全对账；不要重放原命令。', replay: false,
+        });
+      }
+    }
+  }
   const commandId = randomUUID();
   const target = commandTarget(session);
   const command = {
@@ -641,11 +813,13 @@ export function enqueueCommand(store, session, toolName, input = {}, options = {
     createdAt: nowIso(),
     enqueuedAtMs: Date.now(),
     // 回执身份校验和对账都靠它：命令是给哪个文档的，必须在派发时定死。
-    target: { ...target, documentKey: canonicalDocumentKey(documentKeyFor(session)) },
+    target: { ...target, documentKey: targetKey },
     waiters: [],
     lateReceipts: [],
     ...(key ? { dedupe: { key, scopeKey, digest, requestId, authScope } } : {}),
   };
+  // 写命令记下 store 引用：settleCommand 只拿到命令对象，放锁要靠它找到锁表。
+  if (commandIsDocumentWrite(command)) command.documentLockStore = store;
   pruneCommands(store);
   store.commands.set(commandId, command);
   session.queue.push(commandId);
@@ -737,6 +911,8 @@ export function requeueDispatchedCommand(store, session, commandId) {
   if (session.inFlightCommandId !== commandId) return false;
   command.status = COMMAND_STATUS.QUEUED;
   command.deliveredAt = null;
+  // 派发态回退到队列：执行期续期随之停止，重新派发时会再启动。
+  stopDocumentLockRenewal(command);
   command.requeuedAt = nowIso();
   command.requeueCount = (Number(command.requeueCount) || 0) + 1;
   session.inFlightCommandId = null;
@@ -794,6 +970,11 @@ export function publicCommand(command) {
     dedupeHits: command.dedupeHits || 0,
     lateReceiptCount: Array.isArray(command.lateReceipts) ? command.lateReceipts.length : 0,
     holdsWriteLock: commandHoldsWriteLock(command),
+    // 谁发起的写入：子智能体调用时 actingThreadId 是它自己的会话号，rootThreadId 是根对话。
+    ...(command.actor ? { actor: { ...command.actor } } : {}),
+    ...(command.documentLockReleased ? { documentLockReleased: true } : {}),
+    ...(command.staleLockOverridden ? { staleLockOverridden: true } : {}),
+    dispatchLog: Array.isArray(command.dispatchLog) && command.dispatchLog.length ? command.dispatchLog.map((entry) => ({ ...entry })) : undefined,
     reconciled: command.reconciled
       ? { decision: command.reconciled.decision, status: command.reconciled.status, at: command.reconciled.at }
       : null,
@@ -803,9 +984,14 @@ export function publicCommand(command) {
 
 export function commandDebugSummary(store) {
   const all = [...store.commands.values()].sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0));
-  const active = all.filter((command) => commandIsActive(command));
-  const locked = all.filter((command) => commandHoldsWriteLock(command));
-  const byStatus = all.reduce((acc, command) => { acc[command.status] = (acc[command.status] || 0) + 1; return acc; }, {});
+  const active = [];
+  const locked = [];
+  const byStatus = {};
+  for (const command of all) {
+    if (commandIsActive(command)) active.push(command);
+    if (commandHoldsWriteLock(command)) locked.push(command);
+    byStatus[command.status] = (byStatus[command.status] || 0) + 1;
+  }
   return {
     total: all.length,
     activeCount: active.length,
@@ -1112,10 +1298,13 @@ function hashKey(text) {
 }
 
 function findBindingByDocumentKey(store, session) {
+  const list = store.bindings?.bindings;
+  if (!list || !list.length) return null;
   const key = canonicalDocumentKey(documentKeyFor(session));
-  return (store.bindings?.bindings || []).find(
-    (binding) => canonicalDocumentKey(binding.documentKey) === key,
-  ) || null;
+  for (const binding of list) {
+    if (canonicalDocumentKey(binding.documentKey) === key) return binding;
+  }
+  return null;
 }
 
 /** 加载项来取下一条命令。 */
@@ -1127,15 +1316,46 @@ export function takeNextCommand(store, session) {
   if (sessionInFlightCommand(store, session, { ignoreGrace: true })) {
     return { command: null, busy: true };
   }
-  const documentKey = canonicalDocumentKey(documentKeyFor(session));
-  if ([...store.commands.values()].some((item) => commandHoldsWriteLock(item)
-    && item.target?.host === session.host && item.target?.documentKey
-    && item.target.documentKey === documentKey)) return { command: null, busy: true };
+  if (store.commands.size) {
+    const documentKey = canonicalDocumentKey(documentKeyFor(session));
+    for (const item of store.commands.values()) {
+      if (commandHoldsWriteLock(item)
+        && item.target?.host === session.host && item.target?.documentKey
+        && item.target.documentKey === documentKey) {
+        return { command: null, busy: true };
+      }
+    }
+  }
   while (session.queue.length) {
     const commandId = session.queue.shift();
     const command = store.commands.get(commandId);
     // 排队期间可能已超时、取消或被清理，绝不能再交给加载项执行。
     if (!command || command.status !== COMMAND_STATUS.QUEUED || command.cancelRequested) continue;
+    // 文档写锁：另一个对话或子智能体正在写这个文档时不派发，命令留在队首等下一轮。
+    const lockView = documentLockBlocking(store, command);
+    if (lockView.lock) {
+      session.queue.unshift(commandId);
+      return {
+        command: null, busy: true,
+        holder: {
+          actingThreadId: lockView.lock.holderThreadId || '',
+          rootThreadId: lockView.lock.rootThreadId || '',
+          delegationDepth: lockView.lock.delegationDepth || 0,
+          expiresAt: lockView.lock.expiresAt,
+        },
+      };
+    }
+    if (lockView.stale) {
+      command.staleLockOverridden = true;
+      pushCommandLog(command, { event: 'stale-lock-overridden', staleLockOverridden: true, reason: 'document lock expired before dispatch' });
+      // 过期锁已被 peek 清掉；带发起人的写命令重新落一把自己的锁，执行期间继续互斥，
+      // 终态释放（settleCommand / 对账）也照常走。拿不到就算了，stale 越过本身已获准派发。
+      if (documentLockProvider && command.actor?.actingThreadId && commandIsDocumentWrite(command)) {
+        try {
+          documentLockProvider.acquire(store, documentLockTargetKey(command), command.actor);
+        } catch { /* TTL 已判过期，重新加锁失败不阻止派发 */ }
+      }
+    }
     if (session.commandProtocol !== COMMAND_PROTOCOL) {
       command.status = COMMAND_STATUS.CANCELLED;
       command.cancelledAt = nowIso();
@@ -1147,6 +1367,13 @@ export function takeNextCommand(store, session) {
     command.deliveredAt = nowIso();
     command.executionId = randomUUID();
     session.inFlightCommandId = command.commandId;
+    // 写命令真正被领走时把发起人的锁续到完整 TTL，命令执行期间锁不会先到期。
+    // 判断必须是"是写命令"，不能是 commandHoldsWriteLock —— 刚置为 DISPATCHED 时它恒为真。
+    if (documentLockProvider && command.actor?.actingThreadId && commandIsDocumentWrite(command)) {
+      documentLockProvider.renew(store, documentLockTargetKey(command), command.actor.actingThreadId);
+      // 派发后启动执行期周期续期：写命令执行超过 TTL 时锁不再先到期，直到终态或等待结束。
+      startDocumentLockRenewal(command, store);
+    }
     return { command: { commandId, executionId: command.executionId, toolName: command.toolName, input: command.input } };
   }
   return { command: null };
@@ -1337,6 +1564,7 @@ export function reconcileLateReceipt(store, command, body = {}) {
     }
     command.reconciled = { decision, status: COMMAND_STATUS.UNKNOWN, reason, at, digest: null, userConfirmedStopped: true };
     releaseWriteLock(store, command, at);
+    releaseDocumentLockOnSettle(store, command);
     return { status: command.status, decision, reconciled: true, reconciledStatus: COMMAND_STATUS.UNKNOWN, writeLockReleased: true,
       warning: '原命令是否执行仍未知；人工确认后释放锁，不会自动重放。' };
   }
@@ -1373,6 +1601,8 @@ export function reconcileLateReceipt(store, command, body = {}) {
   };
   command.retainedBytes = undefined;
   releaseWriteLock(store, command, at);
+  // 对账 accept 同样视为命令终局：对账后释放发起人的文档写锁（abandon 分支同）。
+  releaseDocumentLockOnSettle(store, command);
   return { status: command.status, decision, reconciled: true, reconciledStatus, writeLockReleased: true };
 }
 
