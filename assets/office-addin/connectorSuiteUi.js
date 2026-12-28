@@ -68,7 +68,7 @@
   }
 ];
   const model = Object.freeze({
-    productVersion: "0.3.9",
+    productVersion: "0.4.1",
     sharedVersion: "0.2.0",
     views: Object.freeze(views.map((view) => Object.freeze({
       ...view,

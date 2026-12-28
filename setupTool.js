@@ -1,16 +1,24 @@
 // 登记配置相关的工具：检查当前配置状态、执行一键配置。
 // tools 服务用可选方式获取（ctx.get），拿不到就跳过，不影响插件其它部分。
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { runSetup, inspectSetup } from './setup.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
+const MANIFEST_PATH = join(here, 'assets', 'office', 'manifest.xml');
+let manifestCache = { mtimeMs: 0, size: -1, text: null };
 
 /** 读取随插件分发的 Office 加载项清单。面板接口和对话工具共用。 */
 export async function loadManifestText() {
   try {
-    return await readFile(join(here, 'assets', 'office', 'manifest.xml'), 'utf8');
+    const st = await stat(MANIFEST_PATH);
+    if (manifestCache.text !== null && manifestCache.mtimeMs === st.mtimeMs && manifestCache.size === st.size) {
+      return manifestCache.text;
+    }
+    const text = await readFile(MANIFEST_PATH, 'utf8');
+    manifestCache = { mtimeMs: st.mtimeMs, size: st.size, text };
+    return text;
   } catch {
     return null;
   }
@@ -63,7 +71,7 @@ export function registerSetupTools(ctx, state, config = {}) {
     isConcurrencySafe: () => false,
     description: '配置独立的 Connector Suite DSH WPS 加载项；保留旧加载项，不修改 Office 配置或证书。dryRun=true 只预览。',
     parameters: { type: 'object', properties: { dryRun: { type: 'boolean', description: '只预览，不写入' } }, additionalProperties: false },
-    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
+    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
     async execute(args = {}) {
       const target = checkWpsRegistrationTarget(state, config.wpsAddinUrl);
       if (args.dryRun !== true && !target.ok) return { ok: false, error: target };
@@ -82,7 +90,7 @@ export function registerSetupTools(ctx, state, config = {}) {
     isConcurrencySafe: () => true,
     description: '检查 Connector Suite 的本机配置是否就绪：证书、Office 加载项清单、WPS 加载项注册。只读，不修改任何文件。',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
-    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
+    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
     async execute() {
       const status = await inspectSetup({ wpsAddinUrl: config.wpsAddinUrl, officeBaseUrl: config.officeBaseUrl, manifestText: await loadManifestText() });
       const officeTarget = checkOfficeRegistrationTarget(state, config.officeBaseUrl);
@@ -105,7 +113,7 @@ export function registerSetupTools(ctx, state, config = {}) {
       },
       additionalProperties: false,
     },
-    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
+    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
     async execute(args = {}) {
       const target = checkWpsRegistrationTarget(state, config.wpsAddinUrl);
       if (args.dryRun !== true && !target.ok) return { ok: false, error: target };

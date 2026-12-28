@@ -21,8 +21,8 @@
   <section><dl><dt>当前文档</dt><dd id="document">等待文档注册</dd><dt>文档会话</dt><dd id="session">未注册</dd></dl></section>
   <button id="refresh" type="button">刷新连接状态</button>
   <p>请在 DSH 对话中绑定当前打开的文档。</p>
-  <script src="./connectorSuiteUi.js?v=20261222-dsh.1"></script>
-  <script src="./main.js?v=20261222-dsh.1"></script>
+  <script src="./connectorSuiteUi.js?v=20261228-dsh.3"></script>
+  <script src="./main.js?v=20261228-dsh.3"></script>
   <script>
     (function () {
       const status = document.getElementById('status');
@@ -62,7 +62,6 @@
           let query = '?sessionId=' + encodeURIComponent(id);
           if (!id && params.get('doc')) query = '?documentKey=' + encodeURIComponent(params.get('doc')) + (params.get('host') ? '&host=' + encodeURIComponent(params.get('host')) : '');
           if (!id && !params.get('doc')) query = '?onlyOnline=true';
-          await wpsConnectorVerifyBridge();
           const result = await fetch(origin + '/api/sessions' + query, {cache:'no-store',headers:{'x-connector-token':data.token}});
           const json = await result.json();
           if (!result.ok || !json.ok) throw new Error('无法读取会话');
@@ -75,8 +74,21 @@
           doc.textContent = '无法读取'; session.textContent = '无法读取';
         }
       }
-      document.getElementById('refresh').addEventListener('click', refresh);
-      window.addEventListener('wpsConnectorStateChanged', refresh);
+      let refreshPromise = null;
+      let refreshPending = false;
+      function scheduleRefresh() {
+        if (refreshPromise) {
+          refreshPending = true;
+          return refreshPromise;
+        }
+        refreshPromise = Promise.resolve(refresh()).finally(() => {
+          refreshPromise = null;
+          if (refreshPending) { refreshPending = false; scheduleRefresh(); }
+        });
+        return refreshPromise;
+      }
+      document.getElementById('refresh').addEventListener('click', scheduleRefresh);
+      window.addEventListener('wpsConnectorStateChanged', scheduleRefresh);
       loadVersion();
       refresh();
     }());

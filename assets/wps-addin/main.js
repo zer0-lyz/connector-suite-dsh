@@ -7,8 +7,8 @@ function resolveWpsConnectorBridgeUrl() {
   }
   return origin;
 }
-const WPS_CONNECTOR_CLIENT_VERSION = "0.3.9";
-const WPS_CONNECTOR_CLIENT_BUILD = "2026.12.18-dsh.5";
+const WPS_CONNECTOR_CLIENT_VERSION = "0.4.1";
+const WPS_CONNECTOR_CLIENT_BUILD = "2026.12.27-dsh.1";
 const WPS_CONNECTOR_SELECTION_PREVIEW_CELL_LIMIT = 256;
 const WPS_CONNECTOR_ET_DISPLAY_TEXT_CELL_LIMIT = 256;
 const WPS_CONNECTOR_ET_SOURCE_MAX_CELLS = 100000;
@@ -2330,12 +2330,17 @@ function wpsConnectorEtVerifyPreparedWrite(prepared) {
 }
 function wpsConnectorEtWriteFailure(prepared, verification, phase) {
   const sheetProtected = verification.sheetProtected === true;
+  // 语义拆分：真"宿主静默忽略"（工作表保护，写入了但回读不到任何效果）与
+  // "写入了但回读对不上"是两种故障。前者必须修权限，后者先核对 diffs（常见原因是
+  // 以公式形式写入后回读的是计算结果而非公式文本）。applied 字段让调用方不必猜。
   return {
     code: sheetProtected ? "SHEET_PROTECTED" : "WRITE_NOT_APPLIED",
     phase,
+    applied: sheetProtected ? "false" : "unknown",
+    verificationOnly: !sheetProtected,
     message: sheetProtected
       ? "The worksheet is protected, so the host silently ignored the write; nothing was applied."
-      : "The host reported success but the read-back does not match what was requested.",
+      : "The host accepted the write, but the read-back does not match what was requested. Check diffs: formula cells are compared as formula text, not computed values.",
     details: {
       address: prepared.address,
       requestedAddress: prepared.requestedAddress,
@@ -3368,12 +3373,41 @@ function wpsConnectorEtVerifyBlockWrite(record, diffs) {
   const sheet = record.preparedWrite?.sheet || wpsConnectorSheet({ sheetName: block.sheetName });
   const targetAddress = record.output?.address || block.address;
   const range = sheet.Range(targetAddress);
+  // values 里以 "=" 开头的串会按公式写入（treatLeadingEqualsAsFormula 默认 true），
+  // 回读 Value2 得到的是计算结果：这些单元格必须改比公式文本，否则必然误报
+  // WRITE_NOT_APPLIED（与 wpsConnectorEtVerifyPreparedWrite 同一规则）。
+  const treatLeadingEqualsAsFormula = block.treatLeadingEqualsAsFormula !== false;
+  const derivedFormulas = block.values && treatLeadingEqualsAsFormula ? wpsConnectorLeadingEqualsToFormulas(block.values) : null;
+  const actualFormulas = (block.values && derivedFormulas)
+    ? wpsConnectorNormalizeValues(wpsConnectorMember(range, "Formula") || wpsConnectorMember(range, "FormulaLocal"))
+    : null;
   let expectedCount = 0;
   let checkedCount = 0;
   if (block.values !== undefined) {
     expectedCount += 1;
     checkedCount += 1;
-    diffs.push(...wpsConnectorEtCompareValueMatrix(block.values, wpsConnectorMember(range, "Value2"), "values", targetAddress));
+    if (derivedFormulas) {
+      const expected = wpsConnectorNormalizeValues(block.values);
+      const actualValues = wpsConnectorNormalizeValues(wpsConnectorMember(range, "Value2"));
+      const startRow = Number(wpsConnectorMember(range, "Row")) || 1;
+      const startColumn = Number(wpsConnectorMember(range, "Column")) || 1;
+      for (let r = 0; r < expected.length && diffs.length < 20; r += 1) {
+        const row = Array.isArray(expected[r]) ? expected[r] : [expected[r]];
+        for (let c = 0; c < row.length && diffs.length < 20; c += 1) {
+          const expectedFormula = Array.isArray(derivedFormulas[r]) ? derivedFormulas[r][c] : "";
+          if (typeof expectedFormula === "string" && expectedFormula.trim()) {
+            const actualFormula = actualFormulas[r]?.[c] ?? "";
+            if (wpsConnectorEtNormalizeFormulaText(expectedFormula) !== wpsConnectorEtNormalizeFormulaText(actualFormula)) {
+              diffs.push({ address: wpsConnectorA1(startRow + r, startColumn + c), field: "formulas", expected: expectedFormula, actual: actualFormula || null });
+            }
+          } else if (wpsConnectorEtNormalizeCompareValue(row[c]) !== wpsConnectorEtNormalizeCompareValue(actualValues[r]?.[c] ?? null)) {
+            diffs.push({ address: wpsConnectorA1(startRow + r, startColumn + c), field: "values", expected: row[c], actual: actualValues[r]?.[c] ?? null });
+          }
+        }
+      }
+    } else {
+      diffs.push(...wpsConnectorEtCompareValueMatrix(block.values, wpsConnectorMember(range, "Value2"), "values", targetAddress));
+    }
   }
   if (block.formulas !== undefined || (Array.isArray(block.formulaRanges) && block.formulaRanges.length)) {
     const actual = wpsConnectorMember(range, "Formula") || wpsConnectorMember(range, "FormulaLocal");
@@ -7782,130 +7816,135 @@ function GetImage(control) {
   if (id === "btnShowDshConnectorPane" || id === "btnShowConnectorPane" || id === "wpsConnectorPaneButton") return "images/connector.svg";
   return "images/connector.svg";
 }
+const WPS_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
+  "et.read_selection": (input) => wpsConnectorEtSelection(input),
+  "et.select_range": (input) => wpsConnectorEtSelectRange(input),
+  "et.inspect_sheet_overlays": (input) => wpsConnectorEtSheetOverlays(input),
+  "et.delete_sheet_overlays": (input) => wpsConnectorEtDeleteSheetOverlays(input),
+  "et.list_worksheets": (input) => wpsConnectorEtListWorksheets(input),
+  "et.add_worksheet": (input) => wpsConnectorEtAddWorksheet(input),
+  "et.rename_worksheet": (input) => wpsConnectorEtRenameWorksheet(input),
+  "et.delete_worksheet": (input) => wpsConnectorEtDeleteWorksheet(input),
+  "et.read_range": (input) => wpsConnectorEtReadRange(input),
+  "et.read_used_range": (input) => wpsConnectorEtReadUsedRange(input),
+  "et.write_range": (input) => wpsConnectorEtWriteRange(input),
+  "et.format_range": (input) => wpsConnectorEtFormatRange(input),
+  "et.format_range_batch": (input) => wpsConnectorEtFormatRangeBatch(input),
+  "et.merge_cells": (input) => wpsConnectorEtMergeCells(input),
+  "et.unmerge_cells": (input) => wpsConnectorEtUnmergeCells(input),
+  "et.read_merged_cells": (input) => wpsConnectorEtReadMergedCells(input),
+  "et.clear_range": (input) => wpsConnectorEtClearRange(input),
+  "et.insert_range": (input) => wpsConnectorEtInsertRange(input),
+  "et.delete_range": (input) => wpsConnectorEtDeleteRange(input),
+  "et.group_rows": (input) => wpsConnectorEtApplyRowOutline(input, "group"),
+  "et.ungroup_rows": (input) => wpsConnectorEtApplyRowOutline(input, "ungroup"),
+  "et.read_row_outline": (input) => wpsConnectorEtReadRowOutline(input),
+  "et.find_cells": (input) => wpsConnectorEtFindCells(input),
+  "et.read_format_sample": (input) => wpsConnectorEtReadFormatSample(input),
+  "et.verify_range": (input) => wpsConnectorEtVerifyRange(input),
+  "et.write_blocks": (input) => wpsConnectorEtWriteBlocks(input),
+  "et.save_workbook": (input) => wpsConnectorEtSaveWorkbook(input),
+  "et.create_chart": (input) => wpsConnectorEtCreateChart(input),
+  "et.insert_picture": (input) => wpsConnectorEtInsertPicture(input),
+  "et.insert_shape": (input) => wpsConnectorEtInsertShape(input),
+  "wpp.read_selection": (input) => wpsConnectorWppSelection(input),
+  "wpp.read_document_identity": (input) => wpsConnectorWppDocumentIdentity(input),
+  "wpp.read_document_text": (input) => wpsConnectorWppReadDocumentText(input),
+  "wpp.select_range": (input) => wpsConnectorWppSelectRange(input),
+  "wpp.select_paragraph": (input) => wpsConnectorWppSelectParagraph(input),
+  "wpp.select_current_paragraph": (input) => wpsConnectorWppSelectCurrentParagraph(input),
+  "wpp.get_selection_range": (input) => wpsConnectorWppGetSelectionRange(input),
+  "wpp.list_paragraphs": (input) => wpsConnectorWppListParagraphs(input),
+  "wpp.get_paragraph_range": (input) => wpsConnectorWppGetParagraphRange(input),
+  "wpp.find_block": (input) => wpsConnectorWppFindBlock(input),
+  "wpp.find_text": (input) => wpsConnectorWppFindText(input),
+  "wpp.replace_text": (input) => wpsConnectorWppReplaceText(input),
+  "wpp.replace_text_batch": (input) => wpsConnectorWppReplaceTextBatch(input),
+  "wpp.replace_between_anchors": (input) => wpsConnectorWppReplaceBetweenAnchors(input),
+  "wpp.replace_paragraph": (input) => wpsConnectorWppReplaceParagraph(input),
+  "wpp.replace_current_paragraph": (input) => wpsConnectorWppReplaceCurrentParagraph(input),
+  "wpp.replace_block": (input) => wpsConnectorWppReplaceBlock(input),
+  "wpp.insert_after_paragraph": (input) => wpsConnectorWppInsertTextAtParagraph(input, "after"),
+  "wpp.insert_before_paragraph": (input) => wpsConnectorWppInsertTextAtParagraph(input, "before"),
+  "wpp.insert_table_after_paragraph": (input) => wpsConnectorWppInsertTableAtParagraph(input, "after"),
+  "wpp.insert_table_before_paragraph": (input) => wpsConnectorWppInsertTableAtParagraph(input, "before"),
+  "wpp.read_format": (input) => wpsConnectorWppReadFormat(input),
+  "wpp.read_text_format": (input) => wpsConnectorWppReadTextFormat(input),
+  "wpp.apply_text_format": (input) => wpsConnectorWppApplyTextFormat(input),
+  "wpp.read_paragraph_format": (input) => wpsConnectorWppReadParagraphFormat(input),
+  "wpp.apply_paragraph_format_by_indexes": (input) => wpsConnectorWppApplyParagraphFormatByIndexes(input),
+  "wpp.copy_paragraph_format": (input) => wpsConnectorWppCopyParagraphFormat(input),
+  "wpp.copy_selected_paragraph_format_to_indexes": (input) => wpsConnectorWppCopySelectedParagraphFormatToIndexes(input),
+  "wpp.compare_paragraph_format": (input) => wpsConnectorWppCompareParagraphFormat(input),
+  "wpp.list_tables": (input) => wpsConnectorWppListTables(input),
+  "wpp.select_table": (input) => wpsConnectorWppSelectTable(input),
+  "wpp.replace_table_values": (input) => wpsConnectorWppReplaceTableValues(input),
+  "wpp.ensure_table_sync_anchor": (input) => wpsConnectorWppEnsureTableSyncAnchor(input),
+  "wpp.resolve_table_sync_anchor": (input) => wpsConnectorWppResolveTableSyncAnchor(input),
+  "wpp.read_table": (input) => wpsConnectorWppReadTable(input),
+  "wpp.read_table_cell": (input) => wpsConnectorWppReadTableCell(input),
+  "wpp.write_table_cell": (input) => wpsConnectorWppWriteTableCell(input),
+  "wpp.insert_table_rows": (input) => wpsConnectorWppInsertTableRows(input),
+  "wpp.delete_table_rows": (input) => wpsConnectorWppDeleteTableRows(input),
+  "wpp.insert_table_columns": (input) => wpsConnectorWppInsertTableColumns(input),
+  "wpp.delete_table_columns": (input) => wpsConnectorWppDeleteTableColumns(input),
+  "wpp.merge_table_cells": (input) => wpsConnectorWppMergeTableCells(input),
+  "wpp.format_table": (input) => wpsConnectorWppFormatTable(input),
+  "wpp.format_table_range": (input) => wpsConnectorWppFormatTableRange(input),
+  "wpp.format_table_rows": (input) => wpsConnectorWppFormatTableRows(input),
+  "wpp.format_table_columns": (input) => wpsConnectorWppFormatTableColumns(input),
+  "wpp.read_table_format_sample": (input) => wpsConnectorWppReadTableFormatSample(input),
+  "wpp.read_table_format_range": (input) => wpsConnectorWppReadTableFormatRange(input),
+  "wpp.read_table_structure": (input) => wpsConnectorWppReadTableStructure(input),
+  "wpp.read_table_cell_styles": (input) => wpsConnectorWppReadTableCellStyles(input),
+  "wpp.read_table_format": (input) => wpsConnectorWppReadTableFormat(input),
+  "wpp.capture_table_format": (input) => wpsConnectorWppCaptureTableFormat(input),
+  "wpp.apply_table_format": (input) => wpsConnectorWppApplyTableFormat(input),
+  "wpp.copy_table_style": (input) => wpsConnectorWppCopyTableStyle(input),
+  "wpp.duplicate_table_appearance": (input) => wpsConnectorWppDuplicateTableAppearance(input),
+  "wpp.insert_table_with_layout": (input) => wpsConnectorWppInsertTableWithLayout(input),
+  "wpp.reset_table_layout": (input) => wpsConnectorWppResetTableLayout(input),
+  "wpp.read_cell_format": (input) => wpsConnectorWppReadCellFormat(input),
+  "wpp.apply_cell_format": (input) => wpsConnectorWppApplyCellFormat(input),
+  "wpp.read_row_heights": (input) => wpsConnectorWppReadRowHeights(input),
+  "wpp.set_row_heights": (input) => wpsConnectorWppSetRowHeights(input),
+  "wpp.read_column_widths": (input) => wpsConnectorWppReadColumnWidths(input),
+  "wpp.set_column_widths": (input) => wpsConnectorWppSetColumnWidths(input),
+  "wpp.read_merged_cells": (input) => wpsConnectorWppReadMergedCells(input),
+  "wpp.apply_merged_cells": (input) => wpsConnectorWppApplyMergedCells(input),
+  "wpp.unmerge_table_cells": (input) => wpsConnectorWppUnmergeTableCells(input),
+  "wpp.insert_image": (input) => wpsConnectorWppInsertImage(input),
+  "wpp.read_images": (input) => wpsConnectorWppReadImages(input),
+  "wpp.format_image": (input) => wpsConnectorWppFormatImage(input),
+  "wpp.delete_image": (input) => wpsConnectorWppDeleteImage(input),
+  "wpp.add_comment": (input) => wpsConnectorWppAddComment(input),
+  "wpp.add_comment_by_text": (input) => wpsConnectorWppAddCommentByText(input),
+  "wpp.add_comments_batch": (input) => wpsConnectorWppAddCommentsBatch(input),
+  "wpp.read_comments": (input) => wpsConnectorWppReadComments(input),
+  "wpp.delete_comment": (input) => wpsConnectorWppDeleteComment(input),
+  "wpp.set_track_changes": (input) => wpsConnectorWppSetTrackChanges(input),
+  "wpp.read_revisions": (input) => wpsConnectorWppReadRevisions(input),
+  "wpp.accept_revision": (input) => wpsConnectorWppAcceptRevision(input),
+  "wpp.reject_revision": (input) => wpsConnectorWppRejectRevision(input),
+  "wpp.accept_all_revisions": (input) => wpsConnectorWppAcceptAllRevisions(input),
+  "wpp.reject_all_revisions": (input) => wpsConnectorWppRejectAllRevisions(input),
+  "wpp.list_styles": (input) => wpsConnectorWppListStyles(input),
+  "wpp.apply_style": (input) => wpsConnectorWppApplyStyle(input),
+  "wpp.insert_page_break": (input) => wpsConnectorWppInsertPageBreak(input),
+  "wpp.insert_paragraph_break": (input) => wpsConnectorWppInsertParagraphBreak(input),
+  "wpp.delete_extra_blank_paragraphs": (input) => wpsConnectorWppDeleteExtraBlankParagraphs(input),
+  "wpp.save_document": (input) => wpsConnectorWppSaveDocument(input),
+  "wpp.insert_text": (input) => wpsConnectorWppInsertText(input),
+  "wpp.insert_news_article": (input) => wpsConnectorWppInsertNewsArticle(input),
+  "wpp.format_selection": (input) => wpsConnectorWppFormatSelection(input),
+  "wpp.set_paragraph": (input) => wpsConnectorWppSetParagraph(input),
+  "wpp.insert_table": (input) => wpsConnectorWppInsertTable(input),
+  "wps.open_pane": (input) => wpsConnectorOpenPane(input),
+});
+
 async function wpsConnectorExecute(command) {
-  if (command.toolName === "et.read_selection") return wpsConnectorEtSelection(command.input || {});
-  if (command.toolName === "et.select_range") return wpsConnectorEtSelectRange(command.input || {});
-  if (command.toolName === "et.inspect_sheet_overlays") return wpsConnectorEtSheetOverlays(command.input || {});
-  if (command.toolName === "et.delete_sheet_overlays") return wpsConnectorEtDeleteSheetOverlays(command.input || {});
-  if (command.toolName === "et.list_worksheets") return wpsConnectorEtListWorksheets(command.input || {});
-  if (command.toolName === "et.add_worksheet") return wpsConnectorEtAddWorksheet(command.input || {});
-  if (command.toolName === "et.rename_worksheet") return wpsConnectorEtRenameWorksheet(command.input || {});
-  if (command.toolName === "et.delete_worksheet") return wpsConnectorEtDeleteWorksheet(command.input || {});
-  if (command.toolName === "et.read_range") return wpsConnectorEtReadRange(command.input || {});
-  if (command.toolName === "et.read_used_range") return wpsConnectorEtReadUsedRange(command.input || {});
-  if (command.toolName === "et.write_range") return wpsConnectorEtWriteRange(command.input || {});
-  if (command.toolName === "et.format_range") return wpsConnectorEtFormatRange(command.input || {});
-  if (command.toolName === "et.format_range_batch") return wpsConnectorEtFormatRangeBatch(command.input || {});
-  if (command.toolName === "et.merge_cells") return wpsConnectorEtMergeCells(command.input || {});
-  if (command.toolName === "et.unmerge_cells") return wpsConnectorEtUnmergeCells(command.input || {});
-  if (command.toolName === "et.read_merged_cells") return wpsConnectorEtReadMergedCells(command.input || {});
-  if (command.toolName === "et.clear_range") return wpsConnectorEtClearRange(command.input || {});
-  if (command.toolName === "et.insert_range") return wpsConnectorEtInsertRange(command.input || {});
-  if (command.toolName === "et.delete_range") return wpsConnectorEtDeleteRange(command.input || {});
-  if (command.toolName === "et.group_rows") return wpsConnectorEtApplyRowOutline(command.input || {}, "group");
-  if (command.toolName === "et.ungroup_rows") return wpsConnectorEtApplyRowOutline(command.input || {}, "ungroup");
-  if (command.toolName === "et.read_row_outline") return wpsConnectorEtReadRowOutline(command.input || {});
-  if (command.toolName === "et.find_cells") return wpsConnectorEtFindCells(command.input || {});
-  if (command.toolName === "et.read_format_sample") return wpsConnectorEtReadFormatSample(command.input || {});
-  if (command.toolName === "et.verify_range") return wpsConnectorEtVerifyRange(command.input || {});
-  if (command.toolName === "et.write_blocks") return wpsConnectorEtWriteBlocks(command.input || {});
-  if (command.toolName === "et.save_workbook") return wpsConnectorEtSaveWorkbook(command.input || {});
-  if (command.toolName === "et.create_chart") return wpsConnectorEtCreateChart(command.input || {});
-  if (command.toolName === "et.insert_picture") return wpsConnectorEtInsertPicture(command.input || {});
-  if (command.toolName === "et.insert_shape") return wpsConnectorEtInsertShape(command.input || {});
-  if (command.toolName === "wpp.read_selection") return wpsConnectorWppSelection(command.input || {});
-  if (command.toolName === "wpp.read_document_identity") return wpsConnectorWppDocumentIdentity(command.input || {});
-  if (command.toolName === "wpp.read_document_text") return wpsConnectorWppReadDocumentText(command.input || {});
-  if (command.toolName === "wpp.select_range") return wpsConnectorWppSelectRange(command.input || {});
-  if (command.toolName === "wpp.select_paragraph") return wpsConnectorWppSelectParagraph(command.input || {});
-  if (command.toolName === "wpp.select_current_paragraph") return wpsConnectorWppSelectCurrentParagraph(command.input || {});
-  if (command.toolName === "wpp.get_selection_range") return wpsConnectorWppGetSelectionRange(command.input || {});
-  if (command.toolName === "wpp.list_paragraphs") return wpsConnectorWppListParagraphs(command.input || {});
-  if (command.toolName === "wpp.get_paragraph_range") return wpsConnectorWppGetParagraphRange(command.input || {});
-  if (command.toolName === "wpp.find_block") return wpsConnectorWppFindBlock(command.input || {});
-  if (command.toolName === "wpp.find_text") return wpsConnectorWppFindText(command.input || {});
-  if (command.toolName === "wpp.replace_text") return wpsConnectorWppReplaceText(command.input || {});
-  if (command.toolName === "wpp.replace_text_batch") return wpsConnectorWppReplaceTextBatch(command.input || {});
-  if (command.toolName === "wpp.replace_between_anchors") return wpsConnectorWppReplaceBetweenAnchors(command.input || {});
-  if (command.toolName === "wpp.replace_paragraph") return wpsConnectorWppReplaceParagraph(command.input || {});
-  if (command.toolName === "wpp.replace_current_paragraph") return wpsConnectorWppReplaceCurrentParagraph(command.input || {});
-  if (command.toolName === "wpp.replace_block") return wpsConnectorWppReplaceBlock(command.input || {});
-  if (command.toolName === "wpp.insert_after_paragraph") return wpsConnectorWppInsertTextAtParagraph(command.input || {}, "after");
-  if (command.toolName === "wpp.insert_before_paragraph") return wpsConnectorWppInsertTextAtParagraph(command.input || {}, "before");
-  if (command.toolName === "wpp.insert_table_after_paragraph") return wpsConnectorWppInsertTableAtParagraph(command.input || {}, "after");
-  if (command.toolName === "wpp.insert_table_before_paragraph") return wpsConnectorWppInsertTableAtParagraph(command.input || {}, "before");
-  if (command.toolName === "wpp.read_format") return wpsConnectorWppReadFormat(command.input || {});
-  if (command.toolName === "wpp.read_text_format") return wpsConnectorWppReadTextFormat(command.input || {});
-  if (command.toolName === "wpp.apply_text_format") return wpsConnectorWppApplyTextFormat(command.input || {});
-  if (command.toolName === "wpp.read_paragraph_format") return wpsConnectorWppReadParagraphFormat(command.input || {});
-  if (command.toolName === "wpp.apply_paragraph_format_by_indexes") return wpsConnectorWppApplyParagraphFormatByIndexes(command.input || {});
-  if (command.toolName === "wpp.copy_paragraph_format") return wpsConnectorWppCopyParagraphFormat(command.input || {});
-  if (command.toolName === "wpp.copy_selected_paragraph_format_to_indexes") return wpsConnectorWppCopySelectedParagraphFormatToIndexes(command.input || {});
-  if (command.toolName === "wpp.compare_paragraph_format") return wpsConnectorWppCompareParagraphFormat(command.input || {});
-  if (command.toolName === "wpp.list_tables") return wpsConnectorWppListTables(command.input || {});
-  if (command.toolName === "wpp.select_table") return wpsConnectorWppSelectTable(command.input || {});
-  if (command.toolName === "wpp.replace_table_values") return wpsConnectorWppReplaceTableValues(command.input || {});
-  if (command.toolName === "wpp.ensure_table_sync_anchor") return wpsConnectorWppEnsureTableSyncAnchor(command.input || {});
-  if (command.toolName === "wpp.resolve_table_sync_anchor") return wpsConnectorWppResolveTableSyncAnchor(command.input || {});
-  if (command.toolName === "wpp.read_table") return wpsConnectorWppReadTable(command.input || {});
-  if (command.toolName === "wpp.read_table_cell") return wpsConnectorWppReadTableCell(command.input || {});
-  if (command.toolName === "wpp.write_table_cell") return wpsConnectorWppWriteTableCell(command.input || {});
-  if (command.toolName === "wpp.insert_table_rows") return wpsConnectorWppInsertTableRows(command.input || {});
-  if (command.toolName === "wpp.delete_table_rows") return wpsConnectorWppDeleteTableRows(command.input || {});
-  if (command.toolName === "wpp.insert_table_columns") return wpsConnectorWppInsertTableColumns(command.input || {});
-  if (command.toolName === "wpp.delete_table_columns") return wpsConnectorWppDeleteTableColumns(command.input || {});
-  if (command.toolName === "wpp.merge_table_cells") return wpsConnectorWppMergeTableCells(command.input || {});
-  if (command.toolName === "wpp.format_table") return wpsConnectorWppFormatTable(command.input || {});
-  if (command.toolName === "wpp.format_table_range") return wpsConnectorWppFormatTableRange(command.input || {});
-  if (command.toolName === "wpp.format_table_rows") return wpsConnectorWppFormatTableRows(command.input || {});
-  if (command.toolName === "wpp.format_table_columns") return wpsConnectorWppFormatTableColumns(command.input || {});
-  if (command.toolName === "wpp.read_table_format_sample") return wpsConnectorWppReadTableFormatSample(command.input || {});
-  if (command.toolName === "wpp.read_table_format_range") return wpsConnectorWppReadTableFormatRange(command.input || {});
-  if (command.toolName === "wpp.read_table_structure") return wpsConnectorWppReadTableStructure(command.input || {});
-  if (command.toolName === "wpp.read_table_cell_styles") return wpsConnectorWppReadTableCellStyles(command.input || {});
-  if (command.toolName === "wpp.read_table_format") return wpsConnectorWppReadTableFormat(command.input || {});
-  if (command.toolName === "wpp.capture_table_format") return wpsConnectorWppCaptureTableFormat(command.input || {});
-  if (command.toolName === "wpp.apply_table_format") return wpsConnectorWppApplyTableFormat(command.input || {});
-  if (command.toolName === "wpp.copy_table_style") return wpsConnectorWppCopyTableStyle(command.input || {});
-  if (command.toolName === "wpp.duplicate_table_appearance") return wpsConnectorWppDuplicateTableAppearance(command.input || {});
-  if (command.toolName === "wpp.insert_table_with_layout") return wpsConnectorWppInsertTableWithLayout(command.input || {});
-  if (command.toolName === "wpp.reset_table_layout") return wpsConnectorWppResetTableLayout(command.input || {});
-  if (command.toolName === "wpp.read_cell_format") return wpsConnectorWppReadCellFormat(command.input || {});
-  if (command.toolName === "wpp.apply_cell_format") return wpsConnectorWppApplyCellFormat(command.input || {});
-  if (command.toolName === "wpp.read_row_heights") return wpsConnectorWppReadRowHeights(command.input || {});
-  if (command.toolName === "wpp.set_row_heights") return wpsConnectorWppSetRowHeights(command.input || {});
-  if (command.toolName === "wpp.read_column_widths") return wpsConnectorWppReadColumnWidths(command.input || {});
-  if (command.toolName === "wpp.set_column_widths") return wpsConnectorWppSetColumnWidths(command.input || {});
-  if (command.toolName === "wpp.read_merged_cells") return wpsConnectorWppReadMergedCells(command.input || {});
-  if (command.toolName === "wpp.apply_merged_cells") return wpsConnectorWppApplyMergedCells(command.input || {});
-  if (command.toolName === "wpp.unmerge_table_cells") return wpsConnectorWppUnmergeTableCells(command.input || {});
-  if (command.toolName === "wpp.insert_image") return wpsConnectorWppInsertImage(command.input || {});
-  if (command.toolName === "wpp.read_images") return wpsConnectorWppReadImages(command.input || {});
-  if (command.toolName === "wpp.format_image") return wpsConnectorWppFormatImage(command.input || {});
-  if (command.toolName === "wpp.delete_image") return wpsConnectorWppDeleteImage(command.input || {});
-  if (command.toolName === "wpp.add_comment") return wpsConnectorWppAddComment(command.input || {});
-  if (command.toolName === "wpp.add_comment_by_text") return wpsConnectorWppAddCommentByText(command.input || {});
-  if (command.toolName === "wpp.add_comments_batch") return wpsConnectorWppAddCommentsBatch(command.input || {});
-  if (command.toolName === "wpp.read_comments") return wpsConnectorWppReadComments(command.input || {});
-  if (command.toolName === "wpp.delete_comment") return wpsConnectorWppDeleteComment(command.input || {});
-  if (command.toolName === "wpp.set_track_changes") return wpsConnectorWppSetTrackChanges(command.input || {});
-  if (command.toolName === "wpp.read_revisions") return wpsConnectorWppReadRevisions(command.input || {});
-  if (command.toolName === "wpp.accept_revision") return wpsConnectorWppAcceptRevision(command.input || {});
-  if (command.toolName === "wpp.reject_revision") return wpsConnectorWppRejectRevision(command.input || {});
-  if (command.toolName === "wpp.accept_all_revisions") return wpsConnectorWppAcceptAllRevisions(command.input || {});
-  if (command.toolName === "wpp.reject_all_revisions") return wpsConnectorWppRejectAllRevisions(command.input || {});
-  if (command.toolName === "wpp.list_styles") return wpsConnectorWppListStyles(command.input || {});
-  if (command.toolName === "wpp.apply_style") return wpsConnectorWppApplyStyle(command.input || {});
-  if (command.toolName === "wpp.insert_page_break") return wpsConnectorWppInsertPageBreak(command.input || {});
-  if (command.toolName === "wpp.insert_paragraph_break") return wpsConnectorWppInsertParagraphBreak(command.input || {});
-  if (command.toolName === "wpp.delete_extra_blank_paragraphs") return wpsConnectorWppDeleteExtraBlankParagraphs(command.input || {});
-  if (command.toolName === "wpp.save_document") return wpsConnectorWppSaveDocument(command.input || {});
-  if (command.toolName === "wpp.insert_text") return wpsConnectorWppInsertText(command.input || {});
-  if (command.toolName === "wpp.insert_news_article") return wpsConnectorWppInsertNewsArticle(command.input || {});
-  if (command.toolName === "wpp.format_selection") return wpsConnectorWppFormatSelection(command.input || {});
-  if (command.toolName === "wpp.set_paragraph") return wpsConnectorWppSetParagraph(command.input || {});
-  if (command.toolName === "wpp.insert_table") return wpsConnectorWppInsertTable(command.input || {});
-  if (command.toolName === "wps.open_pane") return wpsConnectorOpenPane(command.input || {});
+  const handler = WPS_CONNECTOR_TOOL_HANDLERS[command.toolName];
+  if (handler) return handler(command.input || {});
   throw new Error(`Unsupported command: ${command.toolName}`);
 }
 async function wpsConnectorPollSession(sessionId, waitMs = 0) {
@@ -8061,16 +8100,17 @@ async function wpsConnectorHeartbeat() {
   // Reconcile establishes the authoritative open-document set. Keep every open
   // background document alive too; command polling itself is not a heartbeat.
   // This transport-only fan-out avoids COM calls (especially important for Writer).
-  for (const sessionId of openSessionIds) {
-    if (sessionId === activeSessionId) continue;
-    try {
-      await wpsConnectorRequest(`/api/sessions/${sessionId}/heartbeat`, {
-        method: "POST",
-        body: JSON.stringify({ commandProtocol: "execution-id-v1", clientVersion: WPS_CONNECTOR_CLIENT_VERSION, clientBuild: WPS_CONNECTOR_CLIENT_BUILD }),
-      });
-    } catch (error) {
-      if (error?.code !== "SESSION_NOT_FOUND") throw error;
-      // A later successful reconcile will re-register currently open documents.
+  const backgroundSessionIds = openSessionIds.filter((sessionId) => sessionId !== activeSessionId);
+  if (backgroundSessionIds.length) {
+    const heartbeatBody = JSON.stringify({ commandProtocol: "execution-id-v1", clientVersion: WPS_CONNECTOR_CLIENT_VERSION, clientBuild: WPS_CONNECTOR_CLIENT_BUILD });
+    const outcomes = await Promise.allSettled(backgroundSessionIds.map((sessionId) => wpsConnectorRequest(`/api/sessions/${sessionId}/heartbeat`, {
+      method: "POST",
+      body: heartbeatBody,
+    })));
+    for (const outcome of outcomes) {
+      if (outcome.status === "rejected" && outcome.reason?.code !== "SESSION_NOT_FOUND") {
+        throw outcome.reason;
+      }
     }
   }
   if (!activeSessionId || !openSessionIds.includes(activeSessionId)) return;

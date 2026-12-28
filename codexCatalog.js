@@ -100,6 +100,7 @@ function readProjectState(globalState) {
   return {
     projects,
     projectIds: new Set(projects.map((project) => project.projectId)),
+    projectById: new Map(projects.map((project) => [project.projectId, project])),
     projectOrder: new Map(projects.map((project) => [project.projectId, project.catalogOrder])),
     projectByPath: new Map(projects.flatMap((project) => project.rootPaths.map((path) => [normPath(path), project]))),
     threadAssignments: globalState?.['thread-project-assignments'] || {},
@@ -116,7 +117,7 @@ function projectFromCwd(cwd) {
 function assignThreadProject(thread, projectState) {
   const assignment = projectState.threadAssignments?.[thread.id] || {};
   let projectId = String(assignment.projectId || '');
-  let project = projectId ? projectState.projects.find((item) => item.projectId === projectId) : null;
+  let project = projectId ? projectState.projectById.get(projectId) || null : null;
   if (!project) {
     const candidates = [assignment.path, assignment.cwd, thread.cwd].map(normPath).filter(Boolean);
     project = candidates.map((path) => projectState.projectByPath.get(path)).find(Boolean) || null;
@@ -222,28 +223,27 @@ function buildCatalog({ globalState, sessionIndex, rows }) {
 }
 
 let cache = { at: 0, codexHome: '', value: null };
+const inFlightReads = new Map();
 
-export async function readCodexCatalog({ codexHome = resolveCodexHome(), force = false } = {}) {
-  const now = Date.now();
-  if (!force && cache.value && cache.codexHome === codexHome && now - cache.at < CACHE_TTL_MS) {
-    return cache.value;
-  }
-
+async function loadCodexCatalog(codexHome) {
   const diagnostics = [];
-  const globalState = await readJsonFile(join(codexHome, '.codex-global-state.json'));
+  const globalStatePath = join(codexHome, '.codex-global-state.json');
+  const [globalState, sessionIndex] = await Promise.all([
+    readJsonFile(globalStatePath),
+    readSessionIndex(codexHome),
+  ]);
   if (globalState) {
     diagnostics.push({
       kind: 'global-state',
-      path: join(codexHome, '.codex-global-state.json'),
+      path: globalStatePath,
       ok: true,
       localProjects: Object.keys(globalState['local-projects'] || {}).length,
       assignments: Object.keys(globalState['thread-project-assignments'] || {}).length,
     });
   } else {
-    diagnostics.push({ kind: 'global-state', path: join(codexHome, '.codex-global-state.json'), ok: false, reason: '读不到或不是合法 JSON' });
+    diagnostics.push({ kind: 'global-state', path: globalStatePath, ok: false, reason: '读不到或不是合法 JSON' });
   }
 
-  const sessionIndex = await readSessionIndex(codexHome);
   diagnostics.push({ kind: 'session-index', path: join(codexHome, 'session_index.jsonl'), ok: sessionIndex.size > 0, rows: sessionIndex.size });
 
   const rows = await readThreadRows(join(codexHome, 'state_5.sqlite'), diagnostics);
@@ -258,10 +258,26 @@ export async function readCodexCatalog({ codexHome = resolveCodexHome(), force =
     diagnostics: { codexHome, sources: diagnostics },
   };
 
-  cache = { at: now, codexHome, value };
+  cache = { at: Date.now(), codexHome, value };
   return value;
+}
+
+export async function readCodexCatalog({ codexHome = resolveCodexHome(), force = false } = {}) {
+  const now = Date.now();
+  if (!force && cache.value && cache.codexHome === codexHome && now - cache.at < CACHE_TTL_MS) {
+    return cache.value;
+  }
+  const existing = inFlightReads.get(codexHome);
+  if (existing) return existing;
+  const promise = loadCodexCatalog(codexHome).finally(() => {
+    if (inFlightReads.get(codexHome) === promise) inFlightReads.delete(codexHome);
+  });
+  inFlightReads.set(codexHome, promise);
+  return promise;
 }
 
 export function invalidateCodexCatalog() {
   cache = { at: 0, codexHome: '', value: null };
+  // 失效时同时丢弃在途读取：否则失效前发起的那次读取完成后会把旧数据写回缓存。
+  inFlightReads.clear();
 }

@@ -3,33 +3,56 @@
 import { BRIDGES } from './legacyBridge.js';
 // 版本号和面板显示的是同一个值：都来自 routes.js 从 package.json 读出的 PRODUCT_VERSION。
 import { PRODUCT_VERSION, _store as store, ensureLoaded } from './routes.js';
-import { resolveThreadIdentity } from './deepseekCatalog.js';
+import { resolveThreadIdentity, lineageHintOf } from './deepseekCatalog.js';
 import { agentCommands } from './toolRunner.js';
-import { deepseekBindingStatus } from './bindingStore.js';
-import { publicSession } from './sessionStore.js';
+import { deepseekBindingStatus, documentLockSnapshot } from './bindingStore.js';
+import { commandPumpStatus } from './sessionStore.js';
 
 export function buildCommandChannel(store, identity) {
+  // 当前进程内的文档写锁快照：持有人（grants）、区域/整文档模式（mode）和等待者（waiters），
+  // 空闲时是空数组。主对话用它排查"谁在写、谁在等"。
+  const documentLocks = documentLockSnapshot(store) || [];
   const commands = agentCommands(store, identity);
-  const unknown = commands.filter((item) => item.status === 'unknown' && !item.reconciled);
-  const sessions = [...store.sessions.values()]
-    .filter((session) => deepseekBindingStatus(store, session, identity) === 'this-thread')
-    .map((session) => {
-      const visible = commands.filter((command) => command.sessionId === session.sessionId);
-      const locked = visible.find((command) => ['dispatched', 'unknown'].includes(command.status) && !command.reconciled);
-      return {
-        sessionId: session.sessionId, host: session.host, status: session.status,
-        lastSeenAt: session.lastSeenAt || null, commandPumpStatus: publicSession(store, session).commandPump,
-        inFlight: locked ? { commandId: locked.commandId, toolName: locked.toolName, status: locked.status,
-          dispatchedAt: locked.deliveredAt || null,
-          lockAgeMs: locked.deliveredAt ? Math.max(0, Date.now() - Date.parse(locked.deliveredAt)) : null } : null,
-        timeoutCount: visible.filter((command) => command.timedOutAt).length,
-        lateReceiptCount: visible.reduce((count, command) => count + (command.lateReceipts?.length || 0), 0),
-      };
+  const unknown = [];
+  let queuedCount = 0;
+  let dispatchedCount = 0;
+  const bySession = new Map();
+  for (const command of commands) {
+    if (command.status === 'queued') queuedCount += 1;
+    else if (command.status === 'dispatched') dispatchedCount += 1;
+    else if (command.status === 'unknown' && !command.reconciled) unknown.push(command);
+
+    let stats = bySession.get(command.sessionId);
+    if (!stats) {
+      stats = { locked: null, timeoutCount: 0, lateReceiptCount: 0 };
+      bySession.set(command.sessionId, stats);
+    }
+    if (!stats.locked && (command.status === 'dispatched' || command.status === 'unknown') && !command.reconciled) {
+      stats.locked = command;
+    }
+    if (command.timedOutAt) stats.timeoutCount += 1;
+    stats.lateReceiptCount += command.lateReceipts?.length || 0;
+  }
+  const sessions = [];
+  for (const session of store.sessions.values()) {
+    if (deepseekBindingStatus(store, session, identity) !== 'this-thread') continue;
+    const stats = bySession.get(session.sessionId);
+    const locked = stats?.locked || null;
+    sessions.push({
+      sessionId: session.sessionId, host: session.host, status: session.status,
+      lastSeenAt: session.lastSeenAt || null, commandPumpStatus: commandPumpStatus(store, session),
+      inFlight: locked ? { commandId: locked.commandId, toolName: locked.toolName, status: locked.status,
+        dispatchedAt: locked.deliveredAt || null,
+        lockAgeMs: locked.deliveredAt ? Math.max(0, Date.now() - Date.parse(locked.deliveredAt)) : null } : null,
+      timeoutCount: stats?.timeoutCount || 0,
+      lateReceiptCount: stats?.lateReceiptCount || 0,
     });
+  }
   return {
     available: true, sessions, commandCount: commands.length,
-    queuedCount: commands.filter((item) => item.status === 'queued').length,
-    dispatchedCount: commands.filter((item) => item.status === 'dispatched').length,
+    documentLocks,
+    queuedCount,
+    dispatchedCount,
     unknownCount: unknown.length,
     unknown: unknown.slice(0, 20).map((item) => ({
       commandId: item.commandId, sessionId: item.sessionId, toolName: item.toolName,
@@ -49,7 +72,7 @@ export function registerStatusTool(ctx, state) {
     isConcurrencySafe: () => true,
     description: '查看 Connector Suite 插件的运行状态：DSH 接口地址、固定端口、已登记的工具数。文档读写失败时先用它排查。',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
-    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }] },
+    output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
     async execute(_args, exec) {
       // 端口是插件自己开的，就绪与否 index.js 说了算，这里只读不探测：
       // 探测要发一次网络请求，插件没起来时既慢又会把"端口被占"和"进程没跑"混成一件事。
@@ -66,9 +89,19 @@ export function registerStatusTool(ctx, state) {
       if (exec?.agent?.session?.id) {
         try {
           await ensureLoaded();
-          const identity = await resolveThreadIdentity(ctx, String(exec.agent.session.id));
+          const identity = await resolveThreadIdentity(ctx, String(exec.agent.session.id), undefined, lineageHintOf(exec));
           if (identity?.threadId && identity?.projectId) {
             commandChannel = buildCommandChannel(store, identity);
+            if (identity.inherited) {
+              commandChannel.inherited = {
+                actingThreadId: identity.actingThreadId,
+                rootThreadId: identity.rootThreadId,
+                delegationDepth: identity.delegationDepth,
+              };
+            }
+            // 最近由子智能体发起的写入，供排查"是谁改的文档"。
+            const subagentWrites = (store.writeAudit || []).filter((entry) => entry.inherited).slice(-20);
+            if (subagentWrites.length) commandChannel.subagentWrites = subagentWrites;
           }
         } catch { commandChannel = { available: false, reason: '当前对话命令诊断不可用。' }; }
       }

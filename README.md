@@ -1,9 +1,10 @@
 # Connector Suite · DSH 插件形态
 
-> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.3.9**，自 v0.3.3 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
->
-> 下载安装包：[v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.3.3](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.3) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
+> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.4.1**，自 v0.3.3 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
 
+> 下载安装包：[v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.1) · [v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
+
+> 下载安装包：[v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh-releases/releases/tag/v0.4.1) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh-releases/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
 
 ## 许可 / License
 
@@ -41,7 +42,7 @@
 升级步骤：
 
 1. 保留原 `~/.local/share/connector-suite-dsh/runtime/`（绑定与对话状态不会随版本变化；不要删除）。如使用本地 clone，更新到 v0.3.9 并重新打包/替换 bundle。
-2. **完全退出并重启 DSH**（菜单退出或 `Cmd+Q`/关闭进程，不是刷新页面）：DSH 启动时才加载插件代码与工具白名单；本版新增 10 个工具、文档工具总数 190，未重启时旧进程看不到新工具，也可能仍返回 `Unsupported command`。
+2. **完全退出并重启 DSH**（菜单退出或 `Cmd+Q`/关闭进程，不是刷新页面）：DSH 启动时才加载插件代码与工具白名单；本版新增 10 个工具、文档工具总数 192，未重启时旧进程看不到新工具，也可能仍返回 `Unsupported command`。
 3. 重启后 WPS 侧 `pane.html`/`runtime.html` 的脚本缓存标记已更新为 `20261222-dsh.1`，重新打开 WPS 或重启 WPS 让加载项载入新 `main.js`。Office 侧 `taskpane.js` 与 `assets/office/manifest.xml` 的缓存标记已更新为 `20261222-merge-cells.1`；安装时 manifest 会复制到加载项目录，因此之前注册过 Office 加载项的环境建议重跑一次「一键配置」刷新清单，再关闭并重开 Office 任务窗格。
 4. 文档绑定数据不需要重新绑定；若未注册过 Office 加载项或证书丢失，按面板「一键配置」与信任提示处理。
 
@@ -168,7 +169,7 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 
 ## 工具
 
-登记进 DSH 对话的文档工具共 190 个，按 `documentTools.js` 里的 `ALLOWED` 白名单放行，全部以 `connector_suite_` 前缀注册。白名单只收录两侧加载项里真的有 `command.toolName` 分支的能力：宣告了但没有处理器的工具一旦登记，DSH 里能调到、发到加载项必抛 `Unsupported command`，所以不放行。
+登记进 DSH 对话的文档工具共 192 个，按 `documentTools.js` 里的 `ALLOWED` 白名单放行，全部以 `connector_suite_` 前缀注册。白名单只收录两侧加载项里真的有 `command.toolName` 分支的能力：宣告了但没有处理器的工具一旦登记，DSH 里能调到、发到加载项必抛 `Unsupported command`，所以不放行。
 
 | 族 | 数量 | 例子 |
 |---|---|---|
@@ -186,6 +187,46 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 **合并单元格工具（v0.3.9 补齐）。** 四端各补齐三件套：`et.merge_cells` / `et.unmerge_cells` / `et.read_merged_cells`、`wpp.merge_table_cells` / `wpp.unmerge_table_cells` / `wpp.read_merged_cells`（后两件套中 `read_merged_cells` 与 `apply_merged_cells` 由旧版升级，`unmerge_table_cells` 为新增）、`excel.merge_cells` / `excel.unmerge_cells` / `excel.read_merged_cells`、`word.merge_table_cells` / `word.unmerge_table_cells` / `word.read_merged_cells`（DSH 注册名把点换成下划线并加 `connector_suite_` 前缀）。旧工具 `et.format_range`、`excel.format_range` 的 `merge` / `unmerge` 参数和 `wpp.merge_table_cells` / `wpp.apply_merged_cells` 继续兼容。约定：WPS 表格 ET、WPS 文字 WPP 与 Excel 的表格坐标对用户为 1-based（返回 `indexBase: 1`）；Word 保持其原有 0-based 索引（返回 `indexBase: 0`）。合并前检查与其他合并区的部分重叠并返回 `MERGE_OVERLAP`（不静默破坏）；Excel 合并多个非空单元格默认拒绝（`MERGE_WOULD_DISCARD_VALUES`），传 `allowDataLoss: true` 才丢弃并列出 `discardedCells`；WPS 文字与 Word 保留左上角值与既有单元格内容，合并前读取 `beforeTexts`，合并后回读 `mergedText`（Word）并列出缺失的 `missingTexts`、以 `contentPreserved` 标记是否保留。WPS 表格切穿已有合并区去合并返回 `UNMERGE_PARTIAL_REGION`；Excel/Word 部分切穿按原合并区边界拒绝并逐项报错（Excel 报 `UNMERGE_PARTIAL_REGION`，Word 对部分切穿返回含 error 的逐项结果且 `verified: false`）。合并后通过宿主原生读回（ET `MergeArea`、WPP OOXML、Excel `getMergedAreasOrNullObject`、Word OOXML）确认；Excel 需 ExcelApi 1.13，旧宿主不支持时返回 `HOST_UNSUPPORTED`。`read_merged_cells` 在当前范围内列出完整合并区，并在结果中给出 `partial` / `partialCount` / `partialMergedCells` 标记超出当前扫描范围的合并区。**未在四个真实宿主上验证**（本次仅 Node mock 自动化测试），首次使用请在小样例副本上按宿主分别复验。
 
 **无前缀别名默认不注册。** 同一份能力同时以 `mcp__connectors__*`、`connector_suite_*`、无前缀别名三份注入时，单次请求的工具数会突破上游模型的 1000 上限（实测 zai 返回 `400 code 1214`），整轮请求失败——无前缀别名是纯冗余，所以默认不登记。需要旧名字时在插件配置里设 `registerLegacyAliases: true` 打开。
+
+## 子智能体继承
+
+DSH 派出的子智能体是独立会话（会话号与主对话不同），但绑定记在主对话（根对话）上。插件沿会话的 `parentSessionId` 向上追溯到根对话，用根对话的身份做绑定校验和命令路由，所以子智能体**不需要、也不能自己绑定文档**：父对话绑了什么，子智能体就直接读写什么。血缘在 `deepseekCatalog.js` 的 `resolveRootSession` / `resolveThreadIdentity` 里解析，层级上限 16，成环或超限时拒绝继承并返回 `SUBAGENT_ROOT_THREAD_NOT_FOUND`，不会死循环。
+
+子智能体调用工具时，身份按四个字段标记：`actingThreadId` 是子智能体自己的会话号（写入互斥锁和审计日志用它区分是哪个子智能体在动），`rootThreadId` 是根对话号（绑定归属），`delegationDepth` 是它在委派链里的层级，`inherited: true` 表示这份绑定是继承来的。
+
+### 子智能体不能 bind / unbind / reconcile
+
+- **不能 bind / unbind**（`bindTools.js` 的 `assertRootThreadCanBind`）：让它新建绑定，等于绕过「一个文档只认一个对话」；让它解绑，会在任务收尾时顺手拆掉主对话还在用的绑定。两种都明确拒绝。需要绑定新文档或解绑时，请回到主对话操作。
+- **不能 reconcile**（`toolRunner.js` 的 `assertCanReconcile`）：对账（接受 / 放弃超时未知的命令）只让根对话做——子智能体看不到全局，误 abandon 会让两个写入同时落到文档上。子智能体遇到结果未知的命令，应回主对话用 `connector_suite_status` 查看回执后再对账。
+
+### 文档写锁（并发互斥）
+
+同一文档同一时刻只允许一个发起人写：发起人可以是主对话，也可以是某个子智能体（按 `actingThreadId` 区分）。另一个发起人写入时先进入文档级等待队列（默认最长 20 秒，环境变量 `WPS_CONNECTOR_DOCUMENT_LOCK_WAIT_MS` 可调，设为 `0` 关闭等待、忙时立即拒绝）。等待发生在命令入队之前：等待期间不排队、不记审计，等待超时才得到 `DOCUMENT_BUSY`（`details.replay: true`），本次命令没有执行、不入队也不覆盖。拿到锁后命令才入队，写审计条目带 `demandSummary` 字段描述这次写需求。同一个发起人连续写入只续期，不算冲突。读命令不加锁，读写可以随时并行。
+
+表格宿主（et / excel）按写需求分级：带明确 `address` 与 `sheetName` 的区域写先按区域授予，同一表格上不重叠的区域可以并行写；结构类操作（建删表、合并单元格、插删行列、图表/形状/图片）或无法解析地址的写退化为整文档锁。WPS 文字（wpp）不分区域，保持整文档独占。写需求分类在 `lockPolicy.js` 的 `classifyWriteDemand` / `demandSummary`。
+
+当前持锁（`grants`）、锁模式（`mode`：区域 / 整文档）和等待者（`waiters`）通过 `connector_suite_status` 的 `commandChannel.documentLocks` 数组查看；空闲时是空数组。
+
+锁的实现要点（`bindingStore.js`）：
+
+- 锁只在本进程内存里，带 TTL（默认 30 秒，环境变量 `WPS_CONNECTOR_DOCUMENT_LOCK_TTL_MS` 可调）；持有者异常退出没释放时，到期自动失效，不会把文档锁死。
+- 写命令到达终态（成功、失败、被拒）时释放；命令已派发但结果未知（`COMMAND_TIMEOUT` 且处于派发阶段）时，锁保持到对账或 TTL 收回，防止加载项其实还在写。
+- 执行中的写命令会周期性续期（间隔约 TTL 的 1/3，且不小于 1 秒），直到命令到终态或等待结束，长命令执行超过 TTL 时互斥不会中途失效。
+- 命令出队层也会查锁：整文档锁未释放时写命令不派发；区域锁只挡住同一表格上的重叠区域。
+
+### 子智能体相关错误码
+
+| 错误码 | HTTP | 含义 | 返回结构 | 调用方怎么处理 |
+|---|---|---|---|---|
+| `SUBAGENT_BIND_NOT_ALLOWED` | 403 | 子智能体不能绑定或解绑文档 | `ok:false` + `code` + `message` + `actingThreadId` + `rootThreadId` + `delegationDepth` + `retryable: false` | 回主对话做绑定、解绑 |
+| `SUBAGENT_RECONCILE_NOT_ALLOWED` | 403 | 子智能体不能对账超时未知的命令 | 同上 | 回主对话，用 `connector_suite_status` 查回执后再对账 |
+| `SUBAGENT_ROOT_THREAD_NOT_FOUND` | 409 | 无法确认子智能体的父对话身份（血缘不成链或根对话不在目录里） | 同上 | 回到主对话重试 |
+| `DOCUMENT_BUSY` | 409 | 文档正被另一个对话或子智能体写入：等待队列超时（或 `WPS_CONNECTOR_DOCUMENT_LOCK_WAIT_MS=0` 立即判定）后本次没有执行 | 同上，另有 `holder: { actingThreadId, rootThreadId, delegationDepth, expiresAt }`（当前锁持有者信息，`expiresAt` 为锁到期时间的 ISO 字符串）、`replay: true`，且 `retryable: true` | 等持有者的命令完成后重试；不要改路由字段 |
+
+### 怎么看出是子智能体在操作
+
+- **对话清单**：`readDeepseekCatalog` 把子智能体会话也列出来，标题是「根对话标题 · 子智能体」，带 `rootThreadId` 和 `delegationDepth`；侧边栏面板挂在子智能体上时，`/pane/*` 路由按 `rootThreadId` 列出继承的绑定。
+- **`connector_suite_status`**：身份是继承来的时，`commandChannel.inherited` 给出 `{ actingThreadId, rootThreadId, delegationDepth }`；最近由子智能体发起的写入（最多 20 条）列在 `commandChannel.subagentWrites`，用于排查「是谁改的文档」。
 
 ## 与原版的关系
 
@@ -212,7 +253,7 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 | `setupTool.js` | 配置工具 |
 | `statusTool.js` | 状态查询工具 |
 | `bindTools.js` | 列文档 / 绑定 / 解绑工具 |
-| `documentTools.js` | 190 个文档工具的登记与撞名跳过 |
+| `documentTools.js` | 192 个文档工具的登记与撞名跳过 |
 | `paneRoutes.js` | 侧边栏面板接口 |
 | `client.js` | 侧边栏面板前端 |
 | `skills/` | 三个独立技能：`connector-suite-dsh` / `connector-suite-dsh-wps` / `connector-suite-dsh-office` |

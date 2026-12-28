@@ -5,6 +5,7 @@
 // 也不保存任何连接配置——接口地址固定取当前页面 origin。
 const OFFICE_CONNECTOR_CLIENT_VERSION = "0.1.0";
 const OFFICE_CONNECTOR_CLIENT_BUILD = "20261222-merge-cells.1";
+const OFFICE_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS = 10000;
 
 // 面板上只有四个展示节点和一个刷新按钮。
 const statusNode = document.getElementById("status");
@@ -82,11 +83,49 @@ async function executeOfficeCommand(command) {
 
 let handshakePromise = null;
 
+function resolveOfficeRequestTimeoutMs(path, explicitTimeoutMs) {
+  if (Number.isFinite(Number(explicitTimeoutMs)) && Number(explicitTimeoutMs) > 0) {
+    return Number(explicitTimeoutMs);
+  }
+  const match = String(path || "").match(/\/commands\/next\b[^]*[?&]waitMs=(\d+)/);
+  if (match) {
+    const waitMs = Number(match[1]);
+    if (Number.isFinite(waitMs) && waitMs > 0) {
+      return Math.max(OFFICE_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS, waitMs + 5000);
+    }
+  }
+  return OFFICE_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS;
+}
+
+async function fetchOfficeWithTimeout(url, fetchOptions = {}, timeoutMs = OFFICE_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS) {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, {
+      ...fetchOptions,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch (error) {
+    if (controller?.signal?.aborted) {
+      const timeoutError = new Error(`Bridge request timed out after ${timeoutMs}ms: ${url}`);
+      timeoutError.code = "BRIDGE_REQUEST_TIMEOUT";
+      throw timeoutError;
+    }
+    throw error;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 async function handshake() {
   if (handshakePromise) return handshakePromise;
   handshakePromise = (async () => {
     try {
-      const res = await fetch(`${bridgeUrl}/api/handshake`, { headers: { "content-type": "application/json" } });
+      const res = await fetchOfficeWithTimeout(
+        `${bridgeUrl}/api/handshake`,
+        { headers: { "content-type": "application/json" } },
+        OFFICE_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS,
+      );
       const json = await res.json();
       if (json && json.token) {
         token = String(json.token);
@@ -103,10 +142,12 @@ async function handshake() {
 }
 
 async function request(path, options = {}) {
+  const { timeoutMs, ...fetchOptions } = options || {};
+  const effectiveTimeoutMs = resolveOfficeRequestTimeoutMs(path, timeoutMs);
   const send = async (bearer) => {
-    const headers = { "content-type": "application/json", ...(options.headers || {}) };
+    const headers = { "content-type": "application/json", ...(fetchOptions.headers || {}) };
     if (bearer) headers.authorization = `Bearer ${bearer}`;
-    return fetch(`${bridgeUrl}${path}`, { ...options, headers });
+    return fetchOfficeWithTimeout(`${bridgeUrl}${path}`, { ...fetchOptions, headers }, effectiveTimeoutMs);
   };
   if (!token && !path.startsWith("/api/handshake")) await handshake();
   let res = await send(token);
@@ -238,6 +279,7 @@ function capabilitiesForHost() {
       "excel.read_named_range",
       "excel.write_range",
       "excel.format_range",
+      "excel.format_range_batch",
       "excel.merge_cells",
       "excel.unmerge_cells",
       "excel.read_merged_cells",
@@ -268,6 +310,7 @@ function capabilitiesForHost() {
       "office.hide_taskpane",
       "word.read_selection",
       "word.read_document_identity",
+      "word.save_document",
       "word.insert_text",
       "word.add_comment",
       "word.add_comment_to_range",
@@ -488,12 +531,10 @@ async function excelEnsureNamedRangeAnchor(input = {}) {
       ? context.workbook.worksheets.getItem(input.sheetName)
       : context.workbook.worksheets.getActiveWorksheet();
     const range = sheet.getRange(input.address);
-    range.load(["address", "rowCount", "columnCount"]);
-    sheet.load("name");
-    await context.sync();
-
     const anchorName = normalizeSyncAnchorName(input.anchorName);
     const existing = context.workbook.names.getItemOrNullObject(anchorName);
+    range.load(["address", "rowCount", "columnCount"]);
+    sheet.load("name");
     existing.load(["name", "formula", "visible", "isNullObject"]);
     await context.sync();
     let reused = !existing.isNullObject;
@@ -896,6 +937,11 @@ async function previewWriteRange(range, input, sheet) {
     }
   }
   const formulaRangeNonEmptyCellCount = formulaTargets.reduce((sum, item) => sum + item.cells.reduce((n, cell) => n + countNonEmptyCells(cell.targetCell), 0), 0);
+  // 只有真正写入内容（values / 公式 / formulaRanges）时才谈得上"覆盖"。
+  // 纯格式块（仅 format/autofit/numberFormats 等）不占用内容通道，不应触发覆盖确认。
+  const writesContent = Boolean(input.values)
+    || collectFormulaCells(input.formulas).length > 0
+    || (Array.isArray(input.formulaRanges) && input.formulaRanges.length > 0);
   const preview = {
     address: range.address,
     rowCount: range.rowCount,
@@ -907,8 +953,9 @@ async function previewWriteRange(range, input, sheet) {
     formulaRangeCount: Array.isArray(input.formulaRanges) ? input.formulaRanges.length : 0,
     formulaRangeNonEmptyCellCount,
     previewOnly: Boolean(input.previewOnly),
+    writesContent,
   };
-  preview.willOverwrite = preview.nonEmptyCellCount > 0 || formulaRangeNonEmptyCellCount > 0;
+  preview.willOverwrite = writesContent && (preview.nonEmptyCellCount > 0 || formulaRangeNonEmptyCellCount > 0);
   return preview;
 }
 
@@ -1148,40 +1195,7 @@ async function excelFormatRange(input) {
       : context.workbook.worksheets.getActiveWorksheet();
     const range = sheet.getRange(input.address);
 
-    if (input.fillColor) range.format.fill.color = input.fillColor;
-    if (input.fontColor) range.format.font.color = input.fontColor;
-    if (input.fontName) range.format.font.name = input.fontName;
-    if (typeof input.fontSize === "number") range.format.font.size = input.fontSize;
-    if (typeof input.bold === "boolean") range.format.font.bold = input.bold;
-    if (input.horizontalAlignment) range.format.horizontalAlignment = input.horizontalAlignment;
-    if (input.verticalAlignment) range.format.verticalAlignment = input.verticalAlignment;
-    if (typeof input.wrapText === "boolean") range.format.wrapText = input.wrapText;
-    if (typeof input.rowHeight === "number") range.format.rowHeight = input.rowHeight;
-    const columnWidthInfo = resolveColumnWidth(input);
-    if (columnWidthInfo) range.format.columnWidth = columnWidthInfo.appliedColumnWidth;
-    if (input.numberFormat) range.numberFormat = input.numberFormat;
-    if (input.merge === true) range.merge(false);
-    if (input.merge === false || input.unmerge === true) range.unmerge();
-
-    if (input.borderStyle || input.borderColor) {
-      const borderIds = [
-        Excel.BorderIndex.edgeTop,
-        Excel.BorderIndex.edgeBottom,
-        Excel.BorderIndex.edgeLeft,
-        Excel.BorderIndex.edgeRight,
-        Excel.BorderIndex.insideHorizontal,
-        Excel.BorderIndex.insideVertical,
-      ];
-      for (const borderId of borderIds) {
-        const border = range.format.borders.getItem(borderId);
-        if (input.borderStyle) border.style = input.borderStyle;
-        if (input.borderColor) border.color = input.borderColor;
-      }
-    }
-
-    if (input.autofitColumns) range.format.autofitColumns();
-    if (input.autofitRows) range.format.autofitRows();
-    if (input.autoFilter) sheet.autoFilter.apply(range);
+    const columnWidthInfo = applyExcelRangeFormatFields(range, sheet, input);
     if (input.formatAsTable) {
       const table = sheet.tables.add(range, Boolean(input.tableHasHeaders ?? true));
       if (typeof input.tableName === "string" && input.tableName.trim()) table.name = input.tableName.trim();
@@ -1210,6 +1224,116 @@ async function excelFormatRange(input) {
       formatted: true,
     };
   });
+}
+
+// excel.format_range / write_blocks(format) / format_range_batch 共用的字段应用层。
+// 返回 columnWidthInfo（可能为 null）。borderStyle 按 weight/线型自动分流，
+// 避免 Thin 之类粗细值写进 border.style 触发宿主 InvalidArgument。
+function applyExcelRangeFormatFields(range, sheet, input = {}) {
+  if (input.fillColor) range.format.fill.color = input.fillColor;
+  if (input.fontColor) range.format.font.color = input.fontColor;
+  if (input.fontName) range.format.font.name = input.fontName;
+  if (typeof input.fontSize === "number") range.format.font.size = input.fontSize;
+  if (typeof input.bold === "boolean") range.format.font.bold = input.bold;
+  if (input.horizontalAlignment) range.format.horizontalAlignment = input.horizontalAlignment;
+  if (input.verticalAlignment) range.format.verticalAlignment = input.verticalAlignment;
+  if (typeof input.wrapText === "boolean") range.format.wrapText = input.wrapText;
+  if (typeof input.rowHeight === "number") range.format.rowHeight = input.rowHeight;
+  const columnWidthInfo = resolveColumnWidth(input);
+  if (columnWidthInfo) range.format.columnWidth = columnWidthInfo.appliedColumnWidth;
+  if (input.numberFormat) range.numberFormat = input.numberFormat;
+  if (input.merge === true) range.merge(false);
+  if (input.merge === false || input.unmerge === true) range.unmerge();
+  if (input.borderStyle || input.borderColor) {
+    const BORDER_WEIGHTS = new Set(["thin", "medium", "thick", "hairline"]);
+    const borderIds = [
+      Excel.BorderIndex.edgeTop,
+      Excel.BorderIndex.edgeBottom,
+      Excel.BorderIndex.edgeLeft,
+      Excel.BorderIndex.edgeRight,
+      Excel.BorderIndex.insideHorizontal,
+      Excel.BorderIndex.insideVertical,
+    ];
+    for (const borderId of borderIds) {
+      const border = range.format.borders.getItem(borderId);
+      if (input.borderStyle) {
+        const requested = String(input.borderStyle);
+        if (BORDER_WEIGHTS.has(requested.toLowerCase())) border.weight = requested;
+        else border.style = requested;
+      }
+      if (input.borderColor) border.color = input.borderColor;
+    }
+  }
+  if (input.autofitColumns) range.format.autofitColumns();
+  if (input.autofitRows) range.format.autofitRows();
+  if (input.autoFilter && sheet?.autoFilter) sheet.autoFilter.apply(range);
+  if (input.formatAsTable) {
+    const table = sheet.tables.add(range, Boolean(input.tableHasHeaders ?? true));
+    if (typeof input.tableName === "string" && input.tableName.trim()) table.name = input.tableName.trim();
+    if (typeof input.tableStyle === "string" && input.tableStyle.trim()) table.style = input.tableStyle.trim();
+  }
+  if (Object.prototype.hasOwnProperty.call(input, "freezePanes")) {
+    if (input.freezePanes === true) sheet.freezePanes.freezeAt(range);
+    else if (input.freezePanes === "none" || input.freezePanes === false) sheet.freezePanes.unfreeze();
+  }
+  return columnWidthInfo;
+}
+
+const EXCEL_FORMAT_RANGE_BATCH_MAX_ITEMS = 50;
+
+async function excelFormatRangeBatch(input = {}) {
+  const items = Array.isArray(input.items) ? input.items : [];
+  if (!items.length) throw excelBatchError("INVALID_ARGUMENT", "items is required and must contain at least one format item.");
+  if (items.length > EXCEL_FORMAT_RANGE_BATCH_MAX_ITEMS) {
+    throw excelBatchError("INVALID_ARGUMENT", `items accepts at most ${EXCEL_FORMAT_RANGE_BATCH_MAX_ITEMS} entries per batch (got ${items.length}). Split the batch.`);
+  }
+  const results = [];
+  await Excel.run(async (context) => {
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index] || {};
+      const result = {
+        index,
+        type: "item",
+        sheetName: item.sheetName || "active",
+        address: item.address || "",
+        ok: false,
+        appliedFields: [],
+        error: null,
+      };
+      try {
+        if (!item.address) throw new Error("item.address is required.");
+        const sheet = excelWorksheetForInput(context, item);
+        const range = sheet.getRange(item.address);
+        // 逐条 sync：让每条的失败只影响自己，不影响批次内其余条目。
+        const columnWidthInfo = applyExcelRangeFormatFields(range, sheet, item);
+        range.load(["address", "rowCount", "columnCount"]);
+        await context.sync();
+        result.ok = true;
+        const addressInfo = classifyExcelAddress(range.address, range.rowCount, range.columnCount);
+        result.sheetName = sheetNameFromRangeAddress(range.address) || result.sheetName;
+        result.address = range.address;
+        result.rowCount = range.rowCount;
+        result.columnCount = range.columnCount;
+        result.addressType = addressInfo.addressType;
+        if (columnWidthInfo) {
+          result.inputColumnWidth = columnWidthInfo.inputColumnWidth;
+          result.columnWidthUnit = columnWidthInfo.columnWidthUnit;
+          result.appliedColumnWidth = columnWidthInfo.appliedColumnWidth;
+        }
+      } catch (error) {
+        result.error = formatOfficeError(error);
+        result.errorCode = error?.code || null;
+      }
+      results.push(result);
+    }
+  });
+  return {
+    host: "Excel",
+    itemCount: items.length,
+    okCount: results.filter((item) => item.ok).length,
+    failedCount: results.filter((item) => !item.ok).length,
+    results,
+  };
 }
 
 function excelWorksheetForInput(context, input = {}) {
@@ -1264,10 +1388,70 @@ function parseExcelA1RangeRect(address = "") {
     rowSpan: endRow - startRow + 1, columnSpan: endColumn - startColumn + 1,
   };
 }
-function excelMergedAreasFromRangeAreas(merged, warnings = []) {
+// RangeAreas.address 的已知宿主行为（OfficeDev/office-js #1590/#3611）：
+// 顶层 address 只报每个合并区域的左上角单元格，且只返回"左上角落在查询范围内"的区域。
+// 要拿到完整矩形必须走 areas 集合逐项读 address；集合不可用或读失败时退回顶层地址口径。
+// 2026-12-27 实机补充：桌面版 Excel（16.x）areas 集合逐项 address 同样只报左上角锚点（1×1），
+// 与 WPS ET（报完整矩形）不同；需要再读每项 rowCount/columnCount 尝试还原真实跨度，
+// 并在合并校验里接受"锚点落在请求区域起点"作为已合并的判定。
+async function resolveExcelMergedAddresses(context, merged, warnings = []) {
   if (!merged || merged.isNullObject) return [];
   const areas = [];
+  const collection = merged.areas;
+  if (collection && typeof collection.load === "function") {
+    try {
+      // RangeAreas 不暴露 rowCount/columnCount，批量 load 会让整次 sync 失败；
+      // 先只取 address（各宿主都支持），跨度再逐项尽力读取，失败静默保留锚点口径。
+      collection.load("address");
+      await context.sync();
+      for (const item of collection.items || []) {
+        try {
+          item.load(["rowCount", "columnCount"]);
+          await context.sync();
+        } catch {
+          // 桌面版 Excel 该读取可能不可用：保留左上角锚点，由 excelAreaMatchesRect 兜底。
+        }
+        const local = String(item?.address || "").replace(/^.*!/, "");
+        if (!local) continue;
+        const base = parseExcelA1RangeRect(local);
+        const rowCount = Number(item?.rowCount);
+        const columnCount = Number(item?.columnCount);
+        if (base && Number.isFinite(rowCount) && Number.isFinite(columnCount)
+          && rowCount > 0 && columnCount > 0
+          && (rowCount !== base.rowSpan || columnCount !== base.columnSpan)) {
+          const full = {
+            startRow: base.startRow, startColumn: base.startColumn,
+            endRow: base.startRow + rowCount - 1, endColumn: base.startColumn + columnCount - 1,
+            rowSpan: rowCount, columnSpan: columnCount,
+          };
+          full.address = `${columnNameFromIndex(full.startColumn - 1)}${full.startRow}:${columnNameFromIndex(full.endColumn - 1)}${full.endRow}`;
+          areas.push(full.address);
+          continue;
+        }
+        areas.push(local);
+      }
+      if (areas.length) return areas;
+    } catch (error) {
+      warnings.push(`merged.areas: ${formatOfficeError(error)}`);
+    }
+  }
   for (const address of splitExcelAreaAddressList(merged.address || "")) {
+    const rect = parseExcelA1RangeRect(address);
+    if (rect) areas.push(rect.address);
+  }
+  return areas;
+}
+function excelAreaMatchesRect(area = {}, rect = {}) {
+  if (!area || !rect) return false;
+  if (area.startRow !== rect.startRow || area.startColumn !== rect.startColumn) return false;
+  if (excelRectsEqual(area, rect)) return true;
+  // 桌面版 Excel 把合并区域只报成左上角锚点（1×1）：锚点对齐即视为已合并。
+  return area.rowSpan === 1 && area.columnSpan === 1;
+}
+function excelMergedAreasFromAddressList(addressList, warnings = []) {
+  const addresses = Array.isArray(addressList) ? addressList : splitExcelAreaAddressList(String(addressList || ""));
+  const areas = [];
+  for (const address of addresses) {
     const rect = parseExcelA1RangeRect(address);
     if (rect) areas.push(rect);
     else warnings.push(`无法解析合并区域地址：${address}`);
@@ -1298,7 +1482,8 @@ async function excelReadMergedCells(input = {}) {
     merged.load(["address", "areaCount"]);
     await context.sync();
     const warnings = [];
-    const mergedCells = excelMergedAreasFromRangeAreas(merged, warnings).map((area) => ({
+    const mergedAddresses = await resolveExcelMergedAddresses(context, merged, warnings);
+    const mergedCells = excelMergedAreasFromAddressList(mergedAddresses, warnings).map((area) => ({
       ...area, rowCount: area.rowSpan, columnCount: area.columnSpan,
     }));
     const scanRect = parseExcelA1RangeRect(String(range.address || input.address || ""));
@@ -1343,16 +1528,20 @@ async function excelMergeCells(input = {}) {
     await context.sync();
     const rect = parseExcelA1RangeRect(range.address || inputAddress);
     if (!rect) throw excelBatchError("INVALID_ARGUMENT", "无法解析 address。", { address: inputAddress });
-    if (rect.rowSpan * rect.columnSpan < 2) {
-      throw excelBatchError("INVALID_ARGUMENT", "merge_cells 需要至少两个单元格的区域。", { address: rect.address });
-    }
+    // 宿主会把指向已合并区域的 getRange 地址归一化为左上角锚点（如 A10:C10 → A10），
+    // 因此判定一律用用户请求的矩形；归一化矩形只用于读取回显。
+    const requestedRect = parseExcelA1RangeRect(inputAddress) || rect;
     const warnings = [];
     const sheetName = sheetNameFromRangeAddress(range.address) || input.sheetName || "active";
-    const beforeAreas = excelMergedAreasFromRangeAreas(mergedBefore, warnings);
-    const overlapping = beforeAreas.filter((area) => excelRectsOverlap(area, rect));
-    const exact = overlapping.length === 1 && excelRectsEqual(overlapping[0], rect);
+    const beforeAddresses = await resolveExcelMergedAddresses(context, mergedBefore, warnings);
+    const beforeAreas = excelMergedAreasFromAddressList(beforeAddresses, warnings);
+    const overlapping = beforeAreas.filter((area) => excelRectsOverlap(area, requestedRect));
+    const exact = overlapping.length === 1 && excelAreaMatchesRect(overlapping[0], requestedRect);
+    if (requestedRect.rowSpan * requestedRect.columnSpan < 2) {
+      throw excelBatchError("INVALID_ARGUMENT", "merge_cells 需要至少两个单元格的区域。", { address: requestedRect.address });
+    }
     if (overlapping.length && !exact) {
-      throw excelBatchError("MERGE_OVERLAP", "请求区域与已有合并区域部分重叠，未尝试合并。", { address: rect.address, overlapping });
+      throw excelBatchError("MERGE_OVERLAP", "请求区域与已有合并区域部分重叠，未尝试合并。", { address: requestedRect.address, overlapping });
     }
     if (exact) {
       let centered = false;
@@ -1368,7 +1557,7 @@ async function excelMergeCells(input = {}) {
         if (!centered) warnings.push("已请求合并后居中，但回读 horizontalAlignment 未确认为 Center。");
       }
       return {
-        host: "Excel", sheetName, address: rect.address, indexBase: 1,
+        host: "Excel", sheetName, address: requestedRect.address, indexBase: 1,
         merged: true, alreadyMerged: true, changed: false, verified: !input.center || centered, centered,
         mergedCells: beforeAreas, count: beforeAreas.length, mergedCount: beforeAreas.length,
         complete: true, truncated: false, readMethod: "getMergedAreasOrNullObject", warnings,
@@ -1381,20 +1570,20 @@ async function excelMergeCells(input = {}) {
       for (let columnIndex = 0; columnIndex < row.length; columnIndex += 1) {
         const value = row[columnIndex];
         if (value !== null && value !== undefined && value !== "") {
-          nonEmptyCells.push({ row: rect.startRow + rowIndex, column: rect.startColumn + columnIndex, value });
+          nonEmptyCells.push({ row: requestedRect.startRow + rowIndex, column: requestedRect.startColumn + columnIndex, value });
         }
       }
     }
     if (nonEmptyCells.length > 1 && input.allowDataLoss !== true) {
-      throw excelBatchError("MERGE_WOULD_DISCARD_VALUES", "目标区域包含多个非空单元格；合并会丢失左上角以外的内容。如需强制合并，请传 allowDataLoss=true。", { address: rect.address, nonEmptyCells });
+      throw excelBatchError("MERGE_WOULD_DISCARD_VALUES", "目标区域包含多个非空单元格；合并会丢失左上角以外的内容。如需强制合并，请传 allowDataLoss=true。", { address: requestedRect.address, nonEmptyCells });
     }
-    const topLeftBefore = nonEmptyCells.find((cell) => cell.row === rect.startRow && cell.column === rect.startColumn)?.value
+    const topLeftBefore = nonEmptyCells.find((cell) => cell.row === requestedRect.startRow && cell.column === requestedRect.startColumn)?.value
       ?? values?.[0]?.[0] ?? null;
     try {
       range.merge(false);
       await context.sync();
     } catch (error) {
-      throw excelBatchError("MERGE_FAILED", `Excel failed to merge ${rect.address}: ${formatOfficeError(error)}`, { address: rect.address });
+      throw excelBatchError("MERGE_FAILED", `Excel failed to merge ${requestedRect.address}: ${formatOfficeError(error)}`, { address: requestedRect.address });
     }
     let centered = false;
     if (input.center === true) {
@@ -1416,8 +1605,9 @@ async function excelMergeCells(input = {}) {
       }
       if (!centered) warnings.push("已请求合并后居中，但回读 horizontalAlignment 未确认为 Center。");
     }
-    const afterAreas = excelMergedAreasFromRangeAreas(mergedAfter, warnings);
-    const observed = afterAreas.length === 1 && excelRectsEqual(afterAreas[0], rect);
+    const afterAddresses = await resolveExcelMergedAddresses(context, mergedAfter, warnings);
+    const afterAreas = excelMergedAreasFromAddressList(afterAddresses, warnings);
+    const observed = afterAreas.length === 1 && excelAreaMatchesRect(afterAreas[0], requestedRect);
     if (!observed) warnings.push("合并后的原生回读未确认请求区域为一个合并区域。");
     const verified = observed && (!input.center || centered);
     return {
@@ -1449,7 +1639,8 @@ async function excelUnmergeCells(input = {}) {
       const merged = used.getMergedAreasOrNullObject();
       merged.load(["address", "areaCount"]);
       await context.sync();
-      const areas = excelMergedAreasFromRangeAreas(merged, warnings);
+      const allAddresses = await resolveExcelMergedAddresses(context, merged, warnings);
+      const areas = excelMergedAreasFromAddressList(allAddresses, warnings);
       if (!areas.length) {
         return {
           host: "Excel", sheetName: sheetNameFromRangeAddress(used.address) || sheetName || "active",
@@ -1464,69 +1655,143 @@ async function excelUnmergeCells(input = {}) {
     } else {
       throw excelBatchError("INVALID_ARGUMENT", "excel.unmerge_cells 需要 address、mergedCells 或 all=true。");
     }
-    const results = [];
+    const results = new Array(items.length);
     const unmergedCells = [];
-    for (const item of items) {
-      let beforeRange;
+    const prepared = [];
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index];
       try {
-        beforeRange = sheet.getRange(item.requestedAddress);
+        const beforeRange = sheet.getRange(item.requestedAddress);
         beforeRange.load(["address", "rowCount", "columnCount"]);
         if (typeof beforeRange.getMergedAreasOrNullObject !== "function") {
-          results.push({ address: item.requestedAddress, ok: false, verified: false, error: "HOST_UNSUPPORTED", message: "当前 Excel 版本不支持 getMergedAreasOrNullObject（需要 ExcelApi 1.13）。" });
+          results[index] = { address: item.requestedAddress, ok: false, verified: false, error: "HOST_UNSUPPORTED", message: "当前 Excel 版本不支持 getMergedAreasOrNullObject（需要 ExcelApi 1.13）。" };
           continue;
         }
         const mergedBefore = beforeRange.getMergedAreasOrNullObject();
         mergedBefore.load(["address", "areaCount"]);
-        await context.sync();
-        const rect = parseExcelA1RangeRect(beforeRange.address || item.requestedAddress);
-        if (!rect) {
-          results.push({ address: item.requestedAddress, ok: false, verified: false, error: "INVALID_ARGUMENT", message: "无法解析地址。" });
-          continue;
-        }
-        const areas = excelMergedAreasFromRangeAreas(mergedBefore, warnings);
-        const partial = areas.filter((area) => !(
-          area.startRow >= rect.startRow && area.endRow <= rect.endRow
-          && area.startColumn >= rect.startColumn && area.endColumn <= rect.endColumn
-        ));
-        if (partial.length) {
-          results.push({ address: rect.address, ok: false, verified: false, error: "UNMERGE_PARTIAL_REGION", message: "请求区域切穿了已有合并区域，请指定完整合并区域。", overlapping: partial });
-          continue;
-        }
-        if (!areas.length) {
-          results.push({ address: rect.address, ok: true, verified: true, alreadyUnmerged: true, changed: false, unmergedCells: [] });
-          continue;
-        }
-        try {
-          beforeRange.unmerge();
-          await context.sync();
-        } catch (error) {
-          results.push({ address: rect.address, ok: false, verified: false, error: "UNMERGE_FAILED", message: formatOfficeError(error) });
-          continue;
-        }
-        const mergedAfter = beforeRange.getMergedAreasOrNullObject();
-        mergedAfter.load(["address", "areaCount"]);
-        await context.sync();
-        const remaining = excelMergedAreasFromRangeAreas(mergedAfter, warnings);
-        const verified = remaining.length === 0;
-        if (!verified) warnings.push(`取消合并后 ${rect.address} 仍读到 ${remaining.length} 个合并区域。`);
-        results.push({
-          address: rect.address, ok: true, verified, changed: true, alreadyUnmerged: false,
-          unmergedCells: areas, remainingMergedCells: remaining,
-          remainingMergedCount: remaining.length,
-        });
-        unmergedCells.push(...areas);
+        prepared.push({ index, item, beforeRange, mergedBefore });
       } catch (error) {
-        results.push({ address: item.requestedAddress, ok: false, verified: false, error: error.code || "UNMERGE_FAILED", message: formatOfficeError(error) });
+        results[index] = { address: item.requestedAddress, ok: false, verified: false, error: error.code || "UNMERGE_FAILED", message: formatOfficeError(error) };
       }
     }
-    const unmergedCount = results.filter((item) => item.ok && !item.alreadyUnmerged).reduce((total, item) => total + (item.unmergedCells?.length || 0), 0);
-    const allVerified = results.length > 0 && results.every((item) => item.verified === true);
-    const remainingMergedCells = results.flatMap((item) => item.remainingMergedCells || []);
+
+    const readPreparedBefore = async (batch) => {
+      await context.sync();
+      const toUnmerge = [];
+      for (const entry of batch) {
+        try {
+          const rect = parseExcelA1RangeRect(entry.beforeRange.address || entry.item.requestedAddress);
+          if (!rect) {
+            results[entry.index] = { address: entry.item.requestedAddress, ok: false, verified: false, error: "INVALID_ARGUMENT", message: "无法解析地址。" };
+            continue;
+          }
+          const beforeEntryAddresses = await resolveExcelMergedAddresses(context, entry.mergedBefore, warnings);
+          const areas = excelMergedAreasFromAddressList(beforeEntryAddresses, warnings);
+          const partial = areas.filter((area) => !(
+            area.startRow >= rect.startRow && area.endRow <= rect.endRow
+            && area.startColumn >= rect.startColumn && area.endColumn <= rect.endColumn
+          ));
+          if (partial.length) {
+            results[entry.index] = { address: rect.address, ok: false, verified: false, error: "UNMERGE_PARTIAL_REGION", message: "请求区域切穿了已有合并区域，请指定完整合并区域。", overlapping: partial };
+            continue;
+          }
+          if (!areas.length) {
+            results[entry.index] = { address: rect.address, ok: true, verified: true, alreadyUnmerged: true, changed: false, unmergedCells: [] };
+            continue;
+          }
+          toUnmerge.push({ ...entry, rect, areas });
+        } catch (error) {
+          results[entry.index] = { address: entry.item.requestedAddress, ok: false, verified: false, error: error.code || "UNMERGE_FAILED", message: formatOfficeError(error) };
+        }
+      }
+      return toUnmerge;
+    };
+
+    let toUnmerge = [];
+    if (prepared.length) {
+      try {
+        toUnmerge = await readPreparedBefore(prepared);
+      } catch {
+        // 某项地址非法导致批量 pre-read 失败时，逐项回退以保留精确的每项报错。
+        for (const entry of prepared) {
+          try {
+            const single = await readPreparedBefore([entry]);
+            toUnmerge.push(...single);
+          } catch (error) {
+            results[entry.index] = { address: entry.item.requestedAddress, ok: false, verified: false, error: error.code || "UNMERGE_FAILED", message: formatOfficeError(error) };
+          }
+        }
+      }
+    }
+
+    const verifyUnmerged = async (batch) => {
+      for (const entry of batch) {
+        entry.mergedAfter = entry.beforeRange.getMergedAreasOrNullObject();
+        entry.mergedAfter.load(["address", "areaCount"]);
+      }
+      await context.sync();
+      for (const entry of batch) {
+        const remainingAddresses = await resolveExcelMergedAddresses(context, entry.mergedAfter, warnings);
+        const remaining = excelMergedAreasFromAddressList(remainingAddresses, warnings);
+        const verified = remaining.length === 0;
+        if (!verified) warnings.push(`取消合并后 ${entry.rect.address} 仍读到 ${remaining.length} 个合并区域。`);
+        results[entry.index] = {
+          address: entry.rect.address, ok: true, verified, changed: true, alreadyUnmerged: false,
+          unmergedCells: entry.areas, remainingMergedCells: remaining,
+          remainingMergedCount: remaining.length,
+        };
+        unmergedCells.push(...entry.areas);
+      }
+    };
+
+    if (toUnmerge.length) {
+      let batchUnmerged = false;
+      try {
+        for (const entry of toUnmerge) entry.beforeRange.unmerge();
+        await context.sync();
+        batchUnmerged = true;
+      } catch {
+        // 批量 unmerge 失败时回退逐项执行，避免单项错误拖垮其它合法区域。
+      }
+      if (batchUnmerged) {
+        try {
+          await verifyUnmerged(toUnmerge);
+        } catch (error) {
+          for (const entry of toUnmerge) {
+            results[entry.index] = { address: entry.rect.address, ok: false, verified: false, error: error.code || "UNMERGE_FAILED", message: formatOfficeError(error) };
+          }
+        }
+      } else {
+        for (const entry of toUnmerge) {
+          try {
+            entry.beforeRange.unmerge();
+            await context.sync();
+          } catch (error) {
+            results[entry.index] = { address: entry.rect.address, ok: false, verified: false, error: "UNMERGE_FAILED", message: formatOfficeError(error) };
+            continue;
+          }
+          try {
+            await verifyUnmerged([entry]);
+          } catch (error) {
+            results[entry.index] = { address: entry.rect.address, ok: false, verified: false, error: error.code || "UNMERGE_FAILED", message: formatOfficeError(error) };
+          }
+        }
+      }
+    }
+    for (let index = 0; index < items.length; index += 1) {
+      if (results[index]) continue;
+      // 保序合并，并在批量回退路径下保证每项都有确定结果。
+      results[index] = { address: items[index].requestedAddress, ok: false, verified: false, error: "UNMERGE_FAILED", message: "取消合并失败。" };
+    }
+    const finalResults = results;
+    const unmergedCount = finalResults.filter((item) => item.ok && !item.alreadyUnmerged).reduce((total, item) => total + (item.unmergedCells?.length || 0), 0);
+    const allVerified = finalResults.length > 0 && finalResults.every((item) => item.verified === true);
+    const remainingMergedCells = finalResults.flatMap((item) => item.remainingMergedCells || []);
     return {
       host: "Excel", sheetName, indexBase: 1,
       unmerged: unmergedCount > 0, changed: unmergedCount > 0, verified: allVerified,
       unmergedCount, unmergedCells, remainingMergedCells, remainingMergedCount: remainingMergedCells.length,
-      complete: true, truncated: false, results, warnings,
+      complete: true, truncated: false, results: finalResults, warnings,
     };
   });
 }
@@ -1630,16 +1895,38 @@ async function findExcelTable(context, input, warnings = []) {
   const sheets = context.workbook.worksheets;
   sheets.load("items/name");
   await context.sync();
-  for (const sheet of sheets.items || []) {
+  const sheetList = sheets.items || [];
+  const candidates = [];
+  for (const sheet of sheetList) {
     try {
       const maybe = sheet.tables.getItemOrNullObject
         ? sheet.tables.getItemOrNullObject(tableName)
         : sheet.tables.getItem(tableName);
-      maybe.load(["name"]);
-      await context.sync();
-      if (!maybe.isNullObject) return { sheet, table: maybe };
+      maybe.load(sheet.tables.getItemOrNullObject ? ["name", "isNullObject"] : ["name"]);
+      candidates.push({ sheet, table: maybe });
     } catch (error) {
       warnings.push(`${sheet.name}.${tableName}: ${formatOfficeError(error)}`);
+    }
+  }
+  if (candidates.length) {
+    try {
+      await context.sync();
+      const hit = candidates.find((entry) => !entry.table.isNullObject);
+      if (hit) return hit;
+    } catch {
+      // 批量查询失败时回退逐个工作表查询，避免单表异常掩盖其它工作表。
+      for (const sheet of sheetList) {
+        try {
+          const maybe = sheet.tables.getItemOrNullObject
+            ? sheet.tables.getItemOrNullObject(tableName)
+            : sheet.tables.getItem(tableName);
+          maybe.load(["name"]);
+          await context.sync();
+          if (!maybe.isNullObject) return { sheet, table: maybe };
+        } catch (error) {
+          warnings.push(`${sheet.name}.${tableName}: ${formatOfficeError(error)}`);
+        }
+      }
     }
   }
   const error = new Error(`Table not found: ${tableName}`);
@@ -2294,6 +2581,10 @@ function applyExcelFormatToRange(range, sheet, input = {}) {
   if (input.merge === true) range.merge(false);
   if (input.merge === false || input.unmerge === true) range.unmerge();
   if (input.borderStyle || input.borderColor) {
+    // Office JS 把"粗细"和"线型"分成两个属性：Thin/Medium/Thick/Hairline 是 weight，
+    // Continuous/DashDot/... 才是 style。历史上把 "Thin" 写进 style 会得到宿主
+    // InvalidArgument（"参数无效或缺少，或格式不正确"），这里按取值自动分流。
+    const BORDER_WEIGHTS = new Set(["thin", "medium", "thick", "hairline"]);
     const borderIds = [
       Excel.BorderIndex.edgeTop,
       Excel.BorderIndex.edgeBottom,
@@ -2304,7 +2595,11 @@ function applyExcelFormatToRange(range, sheet, input = {}) {
     ];
     for (const borderId of borderIds) {
       const border = range.format.borders.getItem(borderId);
-      if (input.borderStyle) border.style = input.borderStyle;
+      if (input.borderStyle) {
+        const requested = String(input.borderStyle);
+        if (BORDER_WEIGHTS.has(requested.toLowerCase())) border.weight = requested;
+        else border.style = requested;
+      }
       if (input.borderColor) border.color = input.borderColor;
     }
   }
@@ -2387,7 +2682,6 @@ async function excelAutofitColumns(input = {}) {
         warnings: [],
       });
     }
-    await context.sync();
     range.load(["text"]);
     await context.sync();
     return {
@@ -2861,6 +3155,13 @@ function buildExcelBatchAssertions(records) {
       block.values.forEach((row, rowIndex) => {
         (Array.isArray(row) ? row : []).forEach((cell, columnIndex) => {
           if (formulaCovered.has(`${rowIndex},${columnIndex}`)) return;
+          // Excel 宿主会把 values 里 "=" 开头的字符串自动解析成公式：写进去的是公式，
+          // 回读 values 得到计算结果。这样的单元格必须按公式断言（比较公式文本），
+          // 否则校验必然误报 mismatch。
+          if (typeof cell === "string" && cell.trim().startsWith("=")) {
+            cellAssertion(rowIndex, columnIndex, "formula", cell);
+            return;
+          }
           cellAssertion(rowIndex, columnIndex, "value", cell);
         });
       });
@@ -3355,7 +3656,9 @@ async function excelWriteBlocksBatch(input, blocks) {
           }
         }
         if (record.failure) continue;
-        if (!record.confirmed) {
+        // 覆盖确认只针对内容写入；纯格式块（仅 format 等）不应被 TARGET_RANGE_NOT_EMPTY 拦截。
+        const recordWritesContent = record.writeKinds.includes("values") || record.writeKinds.includes("formulas");
+        if (!record.confirmed && recordWritesContent) {
           const nonEmptyCellCount = excelCountFilledCells(
             record.mainRange.values,
             record.mainRange.formulas,
@@ -4217,6 +4520,16 @@ function safeReadWordProperty(target, property, warnings, label = property) {
   try {
     return target?.[property];
   } catch (error) {
+    // 未 load 的可选属性是预期内的静默缺失（OOXML 回退会补齐大部分值），
+    // 不值得为每个属性刷一条"请先 load"告警；只有真正的意外错误才上报告警。
+    const message = String(error?.message || error || "");
+    if (error?.code === "PropertyNotLoaded"
+      || message.includes("PropertyNotLoaded")
+      || message.includes("请先对包含对象调用 load 方法")
+      || message.includes("property is not loaded")
+      || message.includes("read the value of its properties first")) {
+      return undefined;
+    }
     warnings?.push(`${label}: ${formatOfficeError(error)}`);
     return undefined;
   }
@@ -4431,10 +4744,23 @@ async function loadWordParagraphStructures(context, input = {}) {
     const text = items[index].text || "";
     const role = classifyParagraphRole(text, nonEmptyIndex, input);
     if (role !== "blank") nonEmptyIndex += 1;
-    base.push({ index, text, role });
+    base.push({ index, text, role, container: null });
   }
   const selected = [];
   for (let index = startIndex; index <= endIndex; index += 1) selected.push(base[index]);
+  // 容器上下文（是否在表格内）是版面级信息：字符格式回读正确不代表版面正确。
+  // 典型事故是整篇报告被插进表格 A1 单元格后逐段"格式化成功"。
+  if (selected.length && input.includeContainer !== false) {
+    try {
+      const containerByIndex = await probeWordParagraphContainers(context, items, selected.map((entry) => entry.index), warnings);
+      for (const entry of selected) {
+        const info = containerByIndex.get(entry.index);
+        if (info) entry.container = info;
+      }
+    } catch (error) {
+      warnings.push(`container readback: ${formatOfficeError(error)}`);
+    }
+  }
   const ranges = new Array(total).fill(null);
   // `fields` gates the load stage: only the property families this read actually asks for are
   // pulled from the host. A text-only read must not load style/font/paragraph properties.
@@ -4449,13 +4775,78 @@ async function loadWordParagraphStructures(context, input = {}) {
     for (const entry of selected) ranges[entry.index] = safeLoadWordParagraphFormatting(items[entry.index], entry.index, warnings, plan);
     await context.sync();
   }
-  const structures = selected.map((entry) => buildWordParagraphStructure(entry, items[entry.index], ranges[entry.index], input, warnings, mode, plan));
+  const structures = selected.map((entry) => {
+    const structure = buildWordParagraphStructure(entry, items[entry.index], ranges[entry.index], input, warnings, mode, plan);
+    if (entry.container) {
+      structure.container = entry.container.container;
+      structure.insideTable = entry.container.insideTable;
+      if (entry.container.tableIndex !== undefined) structure.tableIndex = entry.container.tableIndex;
+      if (entry.container.tableRowCount !== undefined) structure.tableRowCount = entry.container.tableRowCount;
+      if (entry.container.tableColumnCount !== undefined) structure.tableColumnCount = entry.container.tableColumnCount;
+    }
+    return structure;
+  });
   const truncated = endIndex < total - 1;
   return {
     items, ranges, structures, warnings, mode, totalCount: total, base,
     startIndex, endIndex, truncated,
     nextStartIndex: truncated ? endIndex + 1 : null,
   };
+}
+
+// 探测若干段落是否位于表格内。返回 Map<index, containerInfo>：
+//   { insideTable: boolean, container: "body"|"tableCell", tableIndex?, tableRowCount?, tableColumnCount? }
+// 宿主不支持 parentTable 或属性缺失时降级为 insideTable:false + container:"unknown"，
+// 调用方只在"确实探测到表格内"时才拒绝写入（兼容不支持该 API 的宿主与旧 mock）。
+async function probeWordParagraphContainers(context, items, indexes, warnings = []) {
+  const result = new Map();
+  const wanted = [...new Set((Array.isArray(indexes) ? indexes : []).filter((index) => Number.isInteger(index) && items[index]))];
+  if (!wanted.length) return result;
+  for (const index of wanted) {
+    const paragraph = items[index];
+    if (!paragraph || typeof paragraph.parentTable !== "object" || paragraph.parentTable === null) {
+      result.set(index, { insideTable: false, container: "unknown" });
+      continue;
+    }
+    paragraph.parentTable.load("isNullObject");
+  }
+  await context.sync();
+  const tableProxies = new Map();
+  for (const index of wanted) {
+    const table = items[index].parentTable;
+    if (!table || table.isNullObject !== false) {
+      if (result.get(index)?.container !== "unknown") result.set(index, { insideTable: false, container: "body" });
+      continue;
+    }
+    tableProxies.set(table, tableProxies.get(table) || []);
+    tableProxies.get(table).push(index);
+  }
+  if (!tableProxies.size) return result;
+  for (const table of tableProxies.keys()) table.load(["rowCount", "columnCount"]);
+  let tableIndexByProxy = null;
+  try {
+    const tablesCollection = context.document.body.tables;
+    tablesCollection.load("items");
+    await context.sync();
+    const itemsArray = tablesCollection.items || [];
+    tableIndexByProxy = new Map();
+    for (let position = 0; position < itemsArray.length; position += 1) tableIndexByProxy.set(itemsArray[position], position);
+  } catch (error) {
+    warnings.push(`container table index readback: ${formatOfficeError(error)}`);
+    await context.sync();
+  }
+  for (const [table, ownerIndexes] of tableProxies) {
+    const info = {
+      insideTable: true,
+      container: "tableCell",
+      tableRowCount: safeReadWordProperty(table, "rowCount", warnings, "parentTable.rowCount"),
+      tableColumnCount: safeReadWordProperty(table, "columnCount", warnings, "parentTable.columnCount"),
+    };
+    const tableIndex = tableIndexByProxy ? tableIndexByProxy.get(table) : undefined;
+    if (tableIndex !== undefined) info.tableIndex = tableIndex;
+    for (const index of ownerIndexes) result.set(index, { ...info });
+  }
+  return result;
 }
 
 async function wordReadDocumentStructure(input) {
@@ -4500,9 +4891,25 @@ async function wordApplyDocumentPreset(input) {
     const counts = { title: 0, subtitle: 0, lead: 0, heading: 0, body: 0, blank: 0 };
     let nonEmptyIndex = 0;
     const paragraphResults = [];
+    const allowTableParagraph = options.allowTableParagraph === true;
     for (let index = 0; index < paragraphs.length; index += 1) {
       const paragraph = paragraphs[index];
       const before = beforeStructures[index] || { index, previewText: previewText(paragraph.text) };
+      if (!allowTableParagraph && before.insideTable) {
+        // 预设排版会加首行缩进/居中等版面属性，套到表格内段落通常毁版式：
+        // 默认跳过并记录原因，allowTableParagraph:true 才处理。
+        counts.blank += before.role === "blank" ? 1 : 0;
+        paragraphResults.push({
+          index,
+          role: before.role,
+          previewText: before.previewText,
+          actions: [],
+          ok: true,
+          skipped: true,
+          reason: "paragraph is inside a table cell; pass allowTableParagraph:true to apply the preset to it",
+        });
+        continue;
+      }
       if (!nonEmptyText(paragraph.text)) {
         counts.blank += 1;
         paragraphResults.push({
@@ -4665,9 +5072,23 @@ async function wordFormatParagraphs(input) {
     // structures is the returned window, so look entries up by absolute index.
     const structureByIndex = new Map(structures.map((item) => [item.index, item]));
     const structureAt = (index) => structureByIndex.get(index);
+    // 按索引写入前先确认容器与文本前置条件：
+    //   1) 表格内段落默认拒绝编辑（历史事故：整篇报告被追加进表格 A1 单元格）；
+    //   2) expectedTexts 不匹配时拒绝写入，避免序号漂移后改错段落。
+    const containers = options.includeContainer === false
+      ? null
+      : await probeWordParagraphContainers(context, items, targetIndexes, warnings);
+    const allowTableParagraph = options.allowTableParagraph === true;
+    const expectedTexts = new Map(Object.entries(options.expectedTexts && typeof options.expectedTexts === "object" ? options.expectedTexts : {})
+      .map(([key, value]) => [Number(key), String(value)]));
+    const normalizeExpected = (value) => String(value || "").replace(/\r\n/g, "\n").trim();
     const ranges = new Array(items.length).fill(null);
     for (const index of targetIndexes) {
       if (!items[index]) continue;
+      const container = containers ? containers.get(index) : null;
+      if (container?.insideTable && !allowTableParagraph) continue;
+      const expected = expectedTexts.get(index);
+      if (expected !== undefined && normalizeExpected(expected) !== normalizeExpected(items[index].text)) continue;
       ranges[index] = safeLoadWordParagraphFormatting(items[index], index, warnings);
     }
     if (targetIndexes.length) await context.sync();
@@ -4676,6 +5097,33 @@ async function wordFormatParagraphs(input) {
       const paragraph = items[index];
       if (!paragraph) {
         results.push({ index, ok: false, error: "paragraph index out of range", actions: [] });
+        continue;
+      }
+      const container = containers ? containers.get(index) : null;
+      if (container?.insideTable && !allowTableParagraph) {
+        results.push({
+          index,
+          role: structureAt(index)?.role,
+          previewText: structureAt(index)?.previewText,
+          container: container,
+          actions: [],
+          ok: false,
+          skipped: true,
+          error: "paragraph is inside a table cell; pass allowTableParagraph:true to edit it (inserting long text into a cell usually breaks the layout)",
+        });
+        continue;
+      }
+      const expected = expectedTexts.get(index);
+      if (expected !== undefined && normalizeExpected(expected) !== normalizeExpected(paragraph.text)) {
+        results.push({
+          index,
+          role: structureAt(index)?.role,
+          previewText: structureAt(index)?.previewText,
+          actions: [],
+          ok: false,
+          skipped: true,
+          error: `expectedText mismatch: paragraph text does not match the provided expectedTexts[${index}]`,
+        });
         continue;
       }
       try {
@@ -5652,6 +6100,31 @@ async function wordReadDocumentIdentity() {
     ...identity,
     documentKey: `Word::${identity.url || identity.fullPath || identity.name || ""}`,
   };
+}
+
+// 显式落盘：Word JS API 的 document.save() 只在支持它的宿主上可用（WordApiDesktop 等）。
+// 不可用时明确报错而不是假装保存成功——调用方（报告生成流程）依赖 saved:true 判断是否已写入磁盘。
+async function wordSaveDocument(input = {}) {
+  return Word.run(async (context) => {
+    const document = context.document;
+    if (typeof document.save !== "function") {
+      const error = new Error("Word document.save() is unavailable in this Office host; ask the user to save manually (Ctrl+S / Cmd+S).");
+      error.code = "SAVE_UNSUPPORTED";
+      throw error;
+    }
+    document.save();
+    await context.sync();
+    const identity = await readDocumentIdentity();
+    return {
+      host: "Word",
+      saved: true,
+      documentKey: `Word::${identity.url || identity.fullPath || identity.name || ""}`,
+      name: identity.name,
+      url: identity.url,
+      fullPath: identity.fullPath,
+      warnings: Array.isArray(input.warnings) ? input.warnings : [],
+    };
+  });
 }
 
 const WORD_OVERLAP_PAIR_LIMIT = 4000;
@@ -6933,13 +7406,22 @@ async function verifyWordTableBorders(context, table, requested, warnings = [], 
 }
 
 function readWordTableRowStyleSnapshot(table, rowIndex, values = [], warnings = [], label = "row") {
-  const rowRange = getTableRowRange(table, rowIndex, warnings, label);
+  // 优先复用 loadWordTableForRead 预载过的同一代理；没有缓存（离线/直调）才新建。
+  const range = cachedWordStyleRange(table, `row:${rowIndex}`) || getTableRowRange(table, rowIndex, warnings, label);
   const snapshots = [];
-  if (rowRange) snapshots.push(readRangeStyleSnapshot(rowRange, warnings, label));
+  if (range) snapshots.push(readRangeStyleSnapshot(range, warnings, label));
   const columnCount = Array.isArray(values[rowIndex]) ? values[rowIndex].length : Number(safeReadWordProperty(table, "columnCount", [], `${label}.columnCount`) || 0);
-  const { ranges } = getWordTableCellRanges(table, rowIndex, columnCount, warnings, label);
-  for (const item of ranges) {
-    snapshots.push(readRangeStyleSnapshot(item.range, warnings, `${label}.cell ${item.columnIndex}`));
+  for (let columnIndex = 0; columnIndex < columnCount; columnIndex += 1) {
+    const cachedCellRange = cachedWordStyleRange(table, `cell:${rowIndex}:${columnIndex}`);
+    if (cachedCellRange) {
+      snapshots.push(readRangeStyleSnapshot(cachedCellRange, warnings, `${label}.cell ${columnIndex}`));
+      continue;
+    }
+    const { ranges } = getWordTableCellRanges(table, rowIndex, columnCount, warnings, label);
+    for (const item of ranges) {
+      snapshots.push(readRangeStyleSnapshot(item.range, warnings, `${label}.cell ${item.columnIndex}`));
+    }
+    break;
   }
   const merged = mergeRangeStyleSnapshots(snapshots);
   if (!Object.keys(merged).length) {
@@ -6955,7 +7437,7 @@ function summarizeCellDirectFormatting(table, values = [], warnings = [], maxRow
     const row = Array.isArray(values[rowIndex]) ? values[rowIndex] : [];
     for (let columnIndex = 0; columnIndex < Math.min(row.length, maxColumns); columnIndex += 1) {
       const cell = getWordTableCell(table, rowIndex, columnIndex, warnings, `cell ${rowIndex},${columnIndex}`);
-      const range = getWordTableCellRange(cell, warnings, `cell ${rowIndex},${columnIndex}`);
+      const range = cachedWordStyleRange(table, `cell:${rowIndex}:${columnIndex}`) || getWordTableCellRange(cell, warnings, `cell ${rowIndex},${columnIndex}`);
       cells.push({
         rowIndex,
         columnIndex,
@@ -7163,18 +7645,38 @@ async function verifyWordTableBorderResults(context, results, warnings = []) {
   }
 }
 
+// 样式快照要读的行/单元格 range 代理必须在 loadWordTableForRead 里预载过才能读出属性。
+// 这里按表代理（WeakMap，跨 Word.run 不复用）缓存已载入的代理，快照侧优先取缓存，
+// 避免"另建新代理再读 → 全部 undefined → style unavailable"的降级。
+const wordStyleRangeCache = new WeakMap();
+function cacheWordStyleRange(table, key, range) {
+  if (!table || !range) return;
+  let map = wordStyleRangeCache.get(table);
+  if (!map) { map = new Map(); wordStyleRangeCache.set(table, map); }
+  map.set(key, range);
+}
+function cachedWordStyleRange(table, key) {
+  return wordStyleRangeCache.get(table)?.get(key) || null;
+}
+
 function collectWordTableRangesForLoad(table, tableIndex, includeStyle = false, warnings = []) {
   const ranges = [];
   if (!includeStyle) return ranges;
   try {
     const tableRange = typeof table.getRange === "function" ? table.getRange() : null;
-    if (tableRange) ranges.push({ label: `table ${tableIndex}`, range: tableRange });
+    if (tableRange) {
+      ranges.push({ label: `table ${tableIndex}`, range: tableRange });
+      cacheWordStyleRange(table, "range:table", tableRange);
+    }
   } catch (error) {
     warnings.push(`table ${tableIndex}.getRange: ${formatOfficeError(error)}`);
   }
   for (const [rowIndex, label] of [[0, "headerRow"], [1, "bodyRow"]]) {
     const range = getTableRowRange(table, rowIndex, warnings, `table ${tableIndex}.${label}`);
-    if (range) ranges.push({ label: `table ${tableIndex}.${label}`, range });
+    if (range) {
+      ranges.push({ label: `table ${tableIndex}.${label}`, range });
+      cacheWordStyleRange(table, `row:${rowIndex}`, range);
+    }
     let columnCount = 0;
     try {
       columnCount = Number(table?.columnCount || 0);
@@ -7185,6 +7687,7 @@ function collectWordTableRangesForLoad(table, tableIndex, includeStyle = false, 
       const cellRanges = getWordTableCellRanges(table, rowIndex, columnCount, warnings, `table ${tableIndex}.${label}`);
       for (const item of cellRanges.ranges) {
         ranges.push({ label: `table ${tableIndex}.${label}.cell ${item.columnIndex}`, range: item.range });
+        cacheWordStyleRange(table, `cell:${rowIndex}:${item.columnIndex}`, item.range);
       }
     }
   }
@@ -7893,6 +8396,14 @@ async function wordInsertTableAttempt(input, insertLocation, values, warnings = 
       }
       table = range.insertTable(rowCount, columnCount, insertLocation);
     }
+    // 插入后先预载 rows 并 sync 一次：applyWordTableFormatting 的 headerRow/bodyRow
+    // 路径要读行集合，不预载会在真机上抛 PropertyNotLoaded（属性"items"不可用）。
+    try {
+      getTableRows(table, warnings, "insertedTable");
+      await context.sync();
+    } catch (error) {
+      warnings.push(`insertedTable.rows preload: ${formatOfficeError(error)}`);
+    }
     const capability = makeTableCapabilityTracker();
     applyWordTableFormatting(table, { ...(input || {}), rowCount, columnCount }, warnings, capability);
     if (table && typeof table.select === "function") table.select();
@@ -8291,8 +8802,16 @@ async function wordMergeTableCells(input = {}) {
     }
     await context.sync();
     mergedText = String(anchorRange?.text ?? "");
-    const nonEmptyBefore = beforeTexts.filter((item) => item.text.trim() !== "");
-    const missingTexts = nonEmptyBefore.filter((item) => !mergedText.includes(item.text));
+    // Word 单元格回读文本带 "\t"/"\r\x07" 等结构标记，合并锚点又把这些边界换成 "\r"，
+    // 直接 includes 会把没丢的内容误判为丢失；两侧统一归一后再比对。
+    const normalizeWordMergeText = (text) => String(text || "")
+      .replace(/\r\x07/g, "\r")
+      .replace(/\x07/g, "")
+      .replace(/[\t\r\n]+$/g, "")
+      .trimEnd();
+    const mergedTextNormalized = normalizeWordMergeText(mergedText);
+    const nonEmptyBefore = beforeTexts.filter((item) => normalizeWordMergeText(item.text) !== "");
+    const missingTexts = nonEmptyBefore.filter((item) => !mergedTextNormalized.includes(normalizeWordMergeText(item.text)));
     const contentPreserved = missingTexts.length === 0;
     if (!contentPreserved) warnings.push(`合并后回读的单元格文本缺少 ${missingTexts.length} 个原有非空单元格内容。`);
     if (!after.verified) warnings.push("WordOpenXML 不可用或不可解析，未能完成权威回读确认。");
@@ -8511,77 +9030,84 @@ async function heartbeat() {
   });
 }
 
+const OFFICE_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
+  "excel.read_selection": (input) => excelReadSelection(input),
+  "excel.select_range": (input) => excelSelectRange(input),
+  "excel.list_worksheets": (input) => excelListWorksheets(input),
+  "excel.add_worksheet": (input) => excelAddWorksheet(input),
+  "excel.rename_worksheet": (input) => excelRenameWorksheet(input),
+  "excel.delete_worksheet": (input) => excelDeleteWorksheet(input),
+  "excel.read_range": (input) => excelReadRange(input),
+  "excel.ensure_named_range_anchor": (input) => excelEnsureNamedRangeAnchor(input),
+  "excel.read_named_range": (input) => excelReadNamedRange(input),
+  "excel.write_range": (input) => excelWriteRange(input),
+  "excel.format_range": (input) => excelFormatRange(input),
+  "excel.format_range_batch": (input) => excelFormatRangeBatch(input),
+  "excel.merge_cells": (input) => excelMergeCells(input),
+  "excel.unmerge_cells": (input) => excelUnmergeCells(input),
+  "excel.read_merged_cells": (input) => excelReadMergedCells(input),
+  "excel.get_column_widths": (input) => excelGetColumnWidths(input),
+  "excel.autofit_columns": (input) => excelAutofitColumns(input),
+  "excel.apply_report_table_preset": (input) => excelApplyReportTablePreset(input),
+  "excel.list_tables": (input) => excelListTables(input),
+  "excel.add_table": (input) => excelAddTable(input),
+  "excel.format_table": (input) => excelFormatTable(input),
+  "excel.delete_table": (input) => excelDeleteTable(input),
+  "excel.add_comment": (input) => excelAddComment(input),
+  "excel.add_image": (input) => excelAddImage(input),
+  "excel.format_image": (input) => excelFormatImage(input),
+  "excel.delete_image": (input) => excelDeleteImage(input),
+  "excel.clear_range": (input) => excelClearRange(input),
+  "excel.insert_range": (input) => excelInsertRange(input),
+  "excel.delete_range": (input) => excelDeleteRange(input),
+  "excel.set_data_validation": (input) => excelSetDataValidation(input),
+  "excel.get_data_validation": (input) => excelGetDataValidation(input),
+  "excel.list_comments": (input) => excelListComments(input),
+  "excel.read_used_range": (input) => excelReadUsedRange(input),
+  "excel.find_cells": (input) => excelFindCells(input),
+  "excel.write_blocks": (input) => excelWriteBlocks(input),
+  "word.read_selection": (input) => wordReadSelection(input),
+  "word.read_document_identity": (input) => wordReadDocumentIdentity(input),
+  "word.save_document": (input) => wordSaveDocument(input),
+  "word.insert_text": (input) => wordInsertText(input),
+  "word.add_comment": (input) => wordAddComment(input),
+  "word.add_comment_to_range": (input) => wordAddCommentToRange(input),
+  "word.find_text": (input) => wordFindText(input),
+  "word.replace_text_tracked": (input) => wordReplaceTextTracked(input),
+  "word.replace_text_batch": (input) => wordReplaceTextBatch(input),
+  "word.read_comments": (input) => wordReadComments(input),
+  "word.read_revisions": (input) => wordReadRevisions(input),
+  "word.read_tables": (input) => wordReadTables(input),
+  "word.apply_table_settings": (input) => wordApplyTableSettings(input),
+  "word.select_table": (input) => wordSelectTable(input),
+  "word.read_table_style": (input) => wordReadTableStyle(input),
+  "word.format_tables": (input) => wordFormatTables(input),
+  "word.copy_table_style": (input) => wordCopyTableStyle(input),
+  "word.read_document_structure": (input) => wordReadDocumentStructure(input),
+  "word.insert_table": (input) => wordInsertTable(input),
+  "word.replace_table_values": (input) => wordReplaceTableValues(input),
+  "word.ensure_table_sync_anchor": (input) => wordEnsureTableSyncAnchor(input),
+  "word.resolve_table_sync_anchor": (input) => wordResolveTableSyncAnchor(input),
+  "word.insert_image": (input) => wordInsertImage(input),
+  "word.format_image": (input) => wordFormatImage(input),
+  "word.delete_image": (input) => wordDeleteImage(input),
+  "word.format_table": (input) => wordFormatTable(input),
+  "word.merge_table_cells": (input) => wordMergeTableCells(input),
+  "word.unmerge_table_cells": (input) => wordUnmergeTableCells(input),
+  "word.read_merged_cells": (input) => wordReadMergedCells(input),
+  "word.set_paragraph": (input) => wordSetParagraph(input),
+  "word.format_paragraphs": (input) => wordFormatParagraphs(input),
+  "word.apply_document_preset": (input) => wordApplyDocumentPreset(input),
+  "word.format_news_article": (input) => wordFormatNewsArticle(input),
+  "word.apply_style": (input) => wordApplyStyle(input),
+  "word.format_selection": (input) => wordFormatSelection(input),
+});
+
 async function executeCommand(command) {
   const officeCommandResult = await executeOfficeCommand(command);
   if (officeCommandResult) return officeCommandResult;
-  if (command.toolName === "excel.read_selection") return excelReadSelection(command.input);
-  if (command.toolName === "excel.select_range") return excelSelectRange(command.input);
-  if (command.toolName === "excel.list_worksheets") return excelListWorksheets(command.input);
-  if (command.toolName === "excel.add_worksheet") return excelAddWorksheet(command.input);
-  if (command.toolName === "excel.rename_worksheet") return excelRenameWorksheet(command.input);
-  if (command.toolName === "excel.delete_worksheet") return excelDeleteWorksheet(command.input);
-  if (command.toolName === "excel.read_range") return excelReadRange(command.input);
-  if (command.toolName === "excel.ensure_named_range_anchor") return excelEnsureNamedRangeAnchor(command.input);
-  if (command.toolName === "excel.read_named_range") return excelReadNamedRange(command.input);
-  if (command.toolName === "excel.write_range") return excelWriteRange(command.input);
-  if (command.toolName === "excel.format_range") return excelFormatRange(command.input);
-  if (command.toolName === "excel.merge_cells") return excelMergeCells(command.input);
-  if (command.toolName === "excel.unmerge_cells") return excelUnmergeCells(command.input);
-  if (command.toolName === "excel.read_merged_cells") return excelReadMergedCells(command.input);
-  if (command.toolName === "excel.get_column_widths") return excelGetColumnWidths(command.input);
-  if (command.toolName === "excel.autofit_columns") return excelAutofitColumns(command.input);
-  if (command.toolName === "excel.apply_report_table_preset") return excelApplyReportTablePreset(command.input);
-  if (command.toolName === "excel.list_tables") return excelListTables(command.input);
-  if (command.toolName === "excel.add_table") return excelAddTable(command.input);
-  if (command.toolName === "excel.format_table") return excelFormatTable(command.input);
-  if (command.toolName === "excel.delete_table") return excelDeleteTable(command.input);
-  if (command.toolName === "excel.add_comment") return excelAddComment(command.input);
-  if (command.toolName === "excel.add_image") return excelAddImage(command.input);
-  if (command.toolName === "excel.format_image") return excelFormatImage(command.input);
-  if (command.toolName === "excel.delete_image") return excelDeleteImage(command.input);
-  if (command.toolName === "excel.clear_range") return excelClearRange(command.input);
-  if (command.toolName === "excel.insert_range") return excelInsertRange(command.input);
-  if (command.toolName === "excel.delete_range") return excelDeleteRange(command.input);
-  if (command.toolName === "excel.set_data_validation") return excelSetDataValidation(command.input);
-  if (command.toolName === "excel.get_data_validation") return excelGetDataValidation(command.input);
-  if (command.toolName === "excel.list_comments") return excelListComments(command.input);
-  if (command.toolName === "excel.read_used_range") return excelReadUsedRange(command.input);
-  if (command.toolName === "excel.find_cells") return excelFindCells(command.input);
-  if (command.toolName === "excel.write_blocks") return excelWriteBlocks(command.input);
-  if (command.toolName === "word.read_selection") return wordReadSelection(command.input);
-  if (command.toolName === "word.read_document_identity") return wordReadDocumentIdentity(command.input);
-  if (command.toolName === "word.insert_text") return wordInsertText(command.input);
-  if (command.toolName === "word.add_comment") return wordAddComment(command.input);
-  if (command.toolName === "word.add_comment_to_range") return wordAddCommentToRange(command.input);
-  if (command.toolName === "word.find_text") return wordFindText(command.input);
-  if (command.toolName === "word.replace_text_tracked") return wordReplaceTextTracked(command.input);
-  if (command.toolName === "word.replace_text_batch") return wordReplaceTextBatch(command.input);
-  if (command.toolName === "word.read_comments") return wordReadComments(command.input);
-  if (command.toolName === "word.read_revisions") return wordReadRevisions(command.input);
-  if (command.toolName === "word.read_tables") return wordReadTables(command.input);
-  if (command.toolName === "word.apply_table_settings") return wordApplyTableSettings(command.input);
-  if (command.toolName === "word.select_table") return wordSelectTable(command.input);
-  if (command.toolName === "word.read_table_style") return wordReadTableStyle(command.input);
-  if (command.toolName === "word.format_tables") return wordFormatTables(command.input);
-  if (command.toolName === "word.copy_table_style") return wordCopyTableStyle(command.input);
-  if (command.toolName === "word.read_document_structure") return wordReadDocumentStructure(command.input);
-  if (command.toolName === "word.insert_table") return wordInsertTable(command.input);
-  if (command.toolName === "word.replace_table_values") return wordReplaceTableValues(command.input);
-  if (command.toolName === "word.ensure_table_sync_anchor") return wordEnsureTableSyncAnchor(command.input);
-  if (command.toolName === "word.resolve_table_sync_anchor") return wordResolveTableSyncAnchor(command.input);
-  if (command.toolName === "word.insert_image") return wordInsertImage(command.input);
-  if (command.toolName === "word.format_image") return wordFormatImage(command.input);
-  if (command.toolName === "word.delete_image") return wordDeleteImage(command.input);
-  if (command.toolName === "word.format_table") return wordFormatTable(command.input);
-  if (command.toolName === "word.merge_table_cells") return wordMergeTableCells(command.input);
-  if (command.toolName === "word.unmerge_table_cells") return wordUnmergeTableCells(command.input);
-  if (command.toolName === "word.read_merged_cells") return wordReadMergedCells(command.input);
-  if (command.toolName === "word.set_paragraph") return wordSetParagraph(command.input);
-  if (command.toolName === "word.format_paragraphs") return wordFormatParagraphs(command.input);
-  if (command.toolName === "word.apply_document_preset") return wordApplyDocumentPreset(command.input);
-  if (command.toolName === "word.format_news_article") return wordFormatNewsArticle(command.input);
-  if (command.toolName === "word.apply_style") return wordApplyStyle(command.input);
-  if (command.toolName === "word.format_selection") return wordFormatSelection(command.input);
+  const handler = OFFICE_CONNECTOR_TOOL_HANDLERS[command.toolName];
+  if (handler) return handler(command.input);
   throw new Error(`Unsupported command: ${command.toolName}`);
 }
 

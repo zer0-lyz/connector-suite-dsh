@@ -7,7 +7,8 @@
 // 身份从 exec.agent.session.id 取，不能自己造；工具名里的点号换成下划线，
 // 因为 DSH 的工具名不允许点号。这两点和原版薄插件的做法一致。
 import { runTool } from './routes.js';
-import { resolveThreadIdentity } from './deepseekCatalog.js';
+import { resolveThreadIdentity, lineageHintOf } from './deepseekCatalog.js';
+import { structuredToolFailure, withStructuredFailure } from './toolFailure.js';
 
 // 对话里暴露的工具：两侧加载项实际实现了处理器的全部 190 个能力
 // （WPS 122 = ET 30 + WPP 92；Office 68 = Excel 34 + Word 34），和各自后台放行的清单一一对应。
@@ -22,10 +23,10 @@ const ALLOWED = new Set([
   'et.add_worksheet', 'et.clear_range', 'et.create_chart', 'et.delete_range', 'et.delete_sheet_overlays', 'et.delete_worksheet', 'et.find_cells', 'et.format_range', 'et.format_range_batch', 'et.merge_cells', 'et.unmerge_cells', 'et.read_merged_cells', 'et.group_rows', 'et.insert_picture', 'et.insert_range', 'et.insert_shape', 'et.inspect_sheet_overlays', 'et.list_worksheets', 'et.read_format_sample', 'et.read_range', 'et.read_row_outline', 'et.read_selection', 'et.read_used_range', 'et.rename_worksheet', 'et.save_workbook', 'et.select_range', 'et.ungroup_rows', 'et.verify_range', 'et.write_blocks', 'et.write_range',
   // —— WPS 文字（92 个）——
   'wpp.accept_all_revisions', 'wpp.accept_revision', 'wpp.add_comment', 'wpp.add_comment_by_text', 'wpp.add_comments_batch', 'wpp.apply_cell_format', 'wpp.apply_merged_cells', 'wpp.unmerge_table_cells', 'wpp.apply_paragraph_format_by_indexes', 'wpp.apply_style', 'wpp.apply_table_format', 'wpp.apply_text_format', 'wpp.capture_table_format', 'wpp.compare_paragraph_format', 'wpp.copy_paragraph_format', 'wpp.copy_selected_paragraph_format_to_indexes', 'wpp.copy_table_style', 'wpp.delete_comment', 'wpp.delete_extra_blank_paragraphs', 'wpp.delete_image', 'wpp.delete_table_columns', 'wpp.delete_table_rows', 'wpp.duplicate_table_appearance', 'wpp.ensure_table_sync_anchor', 'wpp.find_block', 'wpp.find_text', 'wpp.format_image', 'wpp.format_selection', 'wpp.format_table', 'wpp.format_table_columns', 'wpp.format_table_range', 'wpp.format_table_rows', 'wpp.get_paragraph_range', 'wpp.get_selection_range', 'wpp.insert_after_paragraph', 'wpp.insert_before_paragraph', 'wpp.insert_image', 'wpp.insert_news_article', 'wpp.insert_page_break', 'wpp.insert_paragraph_break', 'wpp.insert_table', 'wpp.insert_table_after_paragraph', 'wpp.insert_table_before_paragraph', 'wpp.insert_table_columns', 'wpp.insert_table_rows', 'wpp.insert_table_with_layout', 'wpp.insert_text', 'wpp.list_paragraphs', 'wpp.list_styles', 'wpp.list_tables', 'wpp.merge_table_cells', 'wpp.read_cell_format', 'wpp.read_column_widths', 'wpp.read_comments', 'wpp.read_document_identity', 'wpp.read_document_text', 'wpp.read_format', 'wpp.read_images', 'wpp.read_merged_cells', 'wpp.read_paragraph_format', 'wpp.read_revisions', 'wpp.read_row_heights', 'wpp.read_selection', 'wpp.read_table', 'wpp.read_table_cell', 'wpp.read_table_cell_styles', 'wpp.read_table_format', 'wpp.read_table_format_range', 'wpp.read_table_format_sample', 'wpp.read_table_structure', 'wpp.read_text_format', 'wpp.reject_all_revisions', 'wpp.reject_revision', 'wpp.replace_between_anchors', 'wpp.replace_block', 'wpp.replace_current_paragraph', 'wpp.replace_paragraph', 'wpp.replace_table_values', 'wpp.replace_text', 'wpp.replace_text_batch', 'wpp.reset_table_layout', 'wpp.resolve_table_sync_anchor', 'wpp.save_document', 'wpp.select_current_paragraph', 'wpp.select_paragraph', 'wpp.select_range', 'wpp.select_table', 'wpp.set_column_widths', 'wpp.set_paragraph', 'wpp.set_row_heights', 'wpp.set_track_changes', 'wpp.write_table_cell',
-  // —— Office 表格（34 个）——
-  'excel.add_comment', 'excel.add_image', 'excel.add_table', 'excel.add_worksheet', 'excel.apply_report_table_preset', 'excel.autofit_columns', 'excel.clear_range', 'excel.delete_image', 'excel.delete_range', 'excel.delete_table', 'excel.delete_worksheet', 'excel.ensure_named_range_anchor', 'excel.find_cells', 'excel.format_image', 'excel.format_range', 'excel.format_table', 'excel.merge_cells', 'excel.unmerge_cells', 'excel.read_merged_cells', 'excel.get_column_widths', 'excel.get_data_validation', 'excel.insert_range', 'excel.list_comments', 'excel.list_tables', 'excel.list_worksheets', 'excel.read_named_range', 'excel.read_range', 'excel.read_selection', 'excel.read_used_range', 'excel.rename_worksheet', 'excel.select_range', 'excel.set_data_validation', 'excel.write_blocks', 'excel.write_range',
-  // —— Office 文字（34 个）——
-  'word.add_comment', 'word.add_comment_to_range', 'word.apply_document_preset', 'word.apply_style', 'word.apply_table_settings', 'word.copy_table_style', 'word.delete_image', 'word.ensure_table_sync_anchor', 'word.find_text', 'word.format_image', 'word.format_news_article', 'word.format_paragraphs', 'word.format_selection', 'word.format_table', 'word.format_tables', 'word.merge_table_cells', 'word.unmerge_table_cells', 'word.read_merged_cells', 'word.insert_image', 'word.insert_table', 'word.insert_text', 'word.read_comments', 'word.read_document_identity', 'word.read_document_structure', 'word.read_revisions', 'word.read_selection', 'word.read_table_style', 'word.read_tables', 'word.replace_table_values', 'word.replace_text_batch', 'word.replace_text_tracked', 'word.resolve_table_sync_anchor', 'word.select_table', 'word.set_paragraph',
+  // —— Office 表格（35 个）——
+  'excel.add_comment', 'excel.add_image', 'excel.add_table', 'excel.add_worksheet', 'excel.apply_report_table_preset', 'excel.autofit_columns', 'excel.clear_range', 'excel.delete_image', 'excel.delete_range', 'excel.delete_table', 'excel.delete_worksheet', 'excel.ensure_named_range_anchor', 'excel.find_cells', 'excel.format_image', 'excel.format_range', 'excel.format_range_batch', 'excel.format_table', 'excel.merge_cells', 'excel.unmerge_cells', 'excel.read_merged_cells', 'excel.get_column_widths', 'excel.get_data_validation', 'excel.insert_range', 'excel.list_comments', 'excel.list_tables', 'excel.list_worksheets', 'excel.read_named_range', 'excel.read_range', 'excel.read_selection', 'excel.read_used_range', 'excel.rename_worksheet', 'excel.select_range', 'excel.set_data_validation', 'excel.write_blocks', 'excel.write_range',
+  // —— Office 文字（35 个）——
+  'word.add_comment', 'word.add_comment_to_range', 'word.apply_document_preset', 'word.apply_style', 'word.apply_table_settings', 'word.copy_table_style', 'word.delete_image', 'word.ensure_table_sync_anchor', 'word.find_text', 'word.format_image', 'word.format_news_article', 'word.format_paragraphs', 'word.format_selection', 'word.format_table', 'word.format_tables', 'word.merge_table_cells', 'word.unmerge_table_cells', 'word.read_merged_cells', 'word.insert_image', 'word.insert_table', 'word.insert_text', 'word.read_comments', 'word.read_document_identity', 'word.read_document_structure', 'word.read_revisions', 'word.read_selection', 'word.read_table_style', 'word.read_tables', 'word.replace_table_values', 'word.replace_text_batch', 'word.replace_text_tracked', 'word.resolve_table_sync_anchor', 'word.save_document', 'word.select_table', 'word.set_paragraph',
 ]);
 
 // 工具描述和参数直接用随插件打包的那份清单，装插件后就能用，不依赖本机有没有装原版。
@@ -35,19 +36,28 @@ const SCHEMA_SOURCES = [
   { pattern: /^(excel|word)\./, url: './assets/shared/officeToolSchemas.js' },
 ];
 
+let schemaCache = null;
 async function loadSchemas() {
+  if (schemaCache) return schemaCache;
   const byName = new Map();
-  for (const source of SCHEMA_SOURCES) {
-    try {
-      const mod = await import(new URL(source.url, import.meta.url).href);
-      for (const tool of mod.tools || []) {
-        if (source.pattern.test(tool.name) && !byName.has(tool.name)) byName.set(tool.name, tool);
+  const loaded = await Promise.all(
+    SCHEMA_SOURCES.map(async (source) => {
+      try {
+        const mod = await import(new URL(source.url, import.meta.url).href);
+        return { source, tools: mod.tools || [] };
+      } catch (error) {
+        // 一份清单坏了不影响另一份，对应的工具只是登记不上。
+        console.warn(`connector-suite: 读取工具清单 ${source.url} 失败：${error?.message || error}`);
+        return { source, tools: [] };
       }
-    } catch (error) {
-      // 一份清单坏了不影响另一份，对应的工具只是登记不上。
-      console.warn(`connector-suite: 读取工具清单 ${source.url} 失败：${error?.message || error}`);
+    }),
+  );
+  for (const { source, tools } of loaded) {
+    for (const tool of tools) {
+      if (source.pattern.test(tool.name) && !byName.has(tool.name)) byName.set(tool.name, tool);
     }
   }
+  schemaCache = byName;
   return byName;
 }
 
@@ -89,15 +99,19 @@ const ROUTING_FIELDS = [
   'documentRole', 'bindingId', 'documentKey', 'binding',
 ];
 
-async function callTool(toolName, input, exec, runner, ctx) {
+async function callTool(toolName, input, exec, runner, ctx, call = {}) {
   // 模型输入不能决定身份或绑定范围；sessionId 是明确选择文档的业务参数。
   const safeInput = { ...(input || {}) };
   for (const field of ROUTING_FIELDS) delete safeInput[field];
-  const result = await runner(toolName, safeInput, { identity: await resolveThreadIdentity(ctx, threadIdOf(exec)) });
+  const identity = call.identity = await resolveThreadIdentity(ctx, threadIdOf(exec), undefined, lineageHintOf(exec));
+  const result = await runner(toolName, safeInput, { identity });
   // verify_range uses ok for the verification verdict, not execution status.
   const verificationVerdict = toolName === 'et.verify_range'
     && !result?.error && result?.checks && typeof result.formulaErrorCount === 'number';
   if (result?.ok === false && !verificationVerdict) {
+    // 回执形态的错误走同一份结构化判定（toolFailure.js）：命中四个码返回对象，其余照旧抛 Error。
+    const structured = structuredToolFailure(result.error || {}, identity);
+    if (structured) return structured;
     throw new Error(result.error?.message || `${toolName} 执行失败`);
   }
   return result;
@@ -156,11 +170,11 @@ export async function registerDocumentTools(ctx, state = {}, { runner = runTool,
           },
           output: {
             schema: { type: 'object', additionalProperties: true },
-            render: (_args, result) => [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+            render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }],
           },
-          async execute(input, exec) {
-            return callTool(name, input, exec, runner, ctx);
-          },
+          // 子智能体被拒绝时错误要结构化回传（见 toolFailure.js）：call.identity 暂存
+          // resolveThreadIdentity 的结果，包装器用它补齐 details 里缺失的身份字段。
+          execute: withStructuredFailure(async (input, exec, call = {}) => callTool(name, input, exec, runner, ctx, call)),
         }));
         registered.push(publicName);
         group.push(publicName);

@@ -254,11 +254,20 @@
       if (typeof options.callTool === "function") return options.callTool(toolName, input);
       const [namespace, name] = toolName.split(".");
       const bridge = resolveBridgeUrl(options.bridgeUrl);
-      const response = await root.fetch(`${bridge}/api/tools/${namespace}/${name}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(input),
-      });
+      const timeoutMs = /^(?:apply_|capture_|save_)/.test(action) ? 60000 : 15000;
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      let response;
+      try {
+        response = await root.fetch(`${bridge}/api/tools/${namespace}/${name}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(input),
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
       const json = await response.json();
       if (!response.ok || json.ok === false) {
         const error = new Error(json.error?.message || `HTTP ${response.status}`);
@@ -271,6 +280,15 @@
 
     function selectedTemplate() {
       return state.templates.find((item) => String(item.templateId) === String(templateSelect.value)) || null;
+    }
+
+    function updateTableSettingsSelectionUi() {
+      const selectedCount = state.selectedTableIndexes.size;
+      settingsSummaryNode.textContent = state.tables.length ? `共 ${state.tables.length} 个表格 · 已选 ${selectedCount} 个` : "暂无表格清单";
+      settingsSelectAllButton.disabled = !state.tables.length || state.loading;
+      settingsClearButton.disabled = !selectedCount || state.loading;
+      settingsApplySelectedButton.disabled = !selectedCount || state.loading;
+      settingsApplyAllButton.disabled = !state.tables.length || state.loading;
     }
 
     function renderTableSettings() {
@@ -286,20 +304,7 @@
           return `<label class="table-settings-item" role="listitem"><input type="checkbox" data-table-index="${index}" ${state.selectedTableIndexes.has(index) ? "checked" : ""} aria-label="选择第 ${index + 1} 个表格" /><span><span class="table-settings-item-title">第 ${index + 1} 个表格 <span class="table-settings-item-meta">${shape.rowCount} 行 × ${shape.columnCount} 列</span></span><span class="table-settings-preview">${tablePreview(table)}</span></span></label>`;
         }).join("");
       }
-      const selectedCount = state.selectedTableIndexes.size;
-      settingsSummaryNode.textContent = state.tables.length ? `共 ${state.tables.length} 个表格 · 已选 ${selectedCount} 个` : "暂无表格清单";
-      settingsSelectAllButton.disabled = !state.tables.length || state.loading;
-      settingsClearButton.disabled = !selectedCount || state.loading;
-      settingsApplySelectedButton.disabled = !selectedCount || state.loading;
-      settingsApplyAllButton.disabled = !state.tables.length || state.loading;
-      settingsListNode.querySelectorAll("input[data-table-index]").forEach((checkbox) => {
-        checkbox.addEventListener("change", () => {
-          const index = Number(checkbox.dataset.tableIndex);
-          if (checkbox.checked) state.selectedTableIndexes.add(index);
-          else state.selectedTableIndexes.delete(index);
-          renderTableSettings();
-        });
-      });
+      updateTableSettingsSelectionUi();
     }
 
     async function loadTableSettingsTables() {
@@ -488,6 +493,17 @@
     updateButton.addEventListener("click", () => run(updateButton, "更新中...", () => capture(true, state.selectedTemplate?.templateId || "")));
     applyButton.addEventListener("click", () => run(applyButton, "应用中...", apply));
     deleteButton.addEventListener("click", () => run(deleteButton, "删除中...", remove));
+    settingsListNode.addEventListener("change", (event) => {
+      const target = event?.target;
+      const checkbox = target && typeof target.closest === "function"
+        ? target.closest("input[data-table-index]")
+        : target;
+      if (!checkbox || checkbox.dataset?.tableIndex === undefined) return;
+      const index = Number(checkbox.dataset.tableIndex);
+      if (checkbox.checked) state.selectedTableIndexes.add(index);
+      else state.selectedTableIndexes.delete(index);
+      updateTableSettingsSelectionUi();
+    });
     settingsRefreshButton.addEventListener("click", () => run(settingsRefreshButton, "刷新中...", refreshAll));
     settingsSelectAllButton.addEventListener("click", () => {
       state.selectedTableIndexes = new Set(state.tables.map(tableIndexOf).filter((value) => value !== null));
