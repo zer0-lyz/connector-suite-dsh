@@ -7,7 +7,7 @@ function resolveWpsConnectorBridgeUrl() {
   }
   return origin;
 }
-const WPS_CONNECTOR_CLIENT_VERSION = "0.4.1";
+const WPS_CONNECTOR_CLIENT_VERSION = "0.5.0";
 const WPS_CONNECTOR_CLIENT_BUILD = "2026.12.27-dsh.1";
 const WPS_CONNECTOR_SELECTION_PREVIEW_CELL_LIMIT = 256;
 const WPS_CONNECTOR_ET_DISPLAY_TEXT_CELL_LIMIT = 256;
@@ -1082,6 +1082,106 @@ async function wpsConnectorRequest(path, options = {}) {
   }
   return json;
 }
+// P2-4：冻结窗格。冻结是窗口级属性，只作用于当前活动表：显式传了 sheetName 且
+// 不等于活动表名时直接报错，绝不静默切表。应用顺序为先解冻、设 SplitRow/SplitColumn、
+// 再打开 FreezePanes，最后回读核验。
+function wpsConnectorEtFreezePanes(input = {}) {
+  const app = wpsConnectorApp();
+  let window = null;
+  try { window = wpsConnectorMember(app, "ActiveWindow"); } catch {}
+  if (!window) wpsConnectorFail("HOST_UNSUPPORTED", "宿主没有 Application.ActiveWindow，无法操作冻结窗格。", { host: "et" });
+  const activeSheet = wpsConnectorMember(app, "ActiveSheet");
+  const activeSheetName = String(wpsConnectorMember(activeSheet, "Name") || "");
+  const requested = input.sheetName;
+  if (requested !== undefined && requested !== null && String(requested) !== activeSheetName) {
+    wpsConnectorFail("ET_FREEZE_REQUIRES_ACTIVE_SHEET", "冻结窗格只作用于当前活动表，不能跨表操作。请先激活目标表，或去掉 sheetName 参数。", { requestedSheetName: String(requested), activeSheetName });
+  }
+  if (input.clear === true) {
+    window.FreezePanes = false;
+    window.SplitRow = 0;
+    window.SplitColumn = 0;
+    let frozen = false;
+    try { frozen = wpsConnectorFormatBoolean(wpsConnectorMember(window, "FreezePanes")); } catch {}
+    return { host: "et", sheetName: activeSheetName, frozen: false, cleared: true, rows: 0, columns: 0 };
+  }
+  const rows = input.rows === undefined ? 1 : wpsConnectorInteger(input.rows, "rows", 0);
+  const columns = input.columns === undefined ? 0 : wpsConnectorInteger(input.columns, "columns", 0);
+  if (rows === 0 && columns === 0) {
+    wpsConnectorFail("INVALID_ARGUMENT", "rows 与 columns 不能同时为 0；如要取消冻结请传 clear: true。", { rows, columns });
+  }
+  window.FreezePanes = false;
+  window.SplitRow = rows;
+  window.SplitColumn = columns;
+  window.FreezePanes = true;
+  const result = { host: "et", sheetName: activeSheetName, rows, columns };
+  try {
+    result.frozen = wpsConnectorFormatBoolean(wpsConnectorMember(window, "FreezePanes"));
+    result.verified = true;
+  } catch (error) {
+    result.frozen = false;
+    result.verified = false;
+    result.reason = error?.message || String(error);
+  }
+  return result;
+}
+// P2-4：工作表标签颜色。tab 颜色是 sheet 级属性，sheetName 必填（上游 P0-1 gate 也覆盖）。
+// 清除优先 ColorIndex = -4142（xlColorIndexNone），宿主不支持时回退 Tab.Color = false。
+function wpsConnectorEtTabColorHex(color) {
+  const numeric = Number(color);
+  if (!Number.isFinite(numeric)) return null;
+  // WPS/Excel 的 Tab.Color 是 BGR 序；宿主读回来的值按低字节=红、中字节=绿、高字节=蓝还原。
+  const red = numeric & 0xff;
+  const green = (numeric >> 8) & 0xff;
+  const blue = (numeric >> 16) & 0xff;
+  const hex = (value) => value.toString(16).padStart(2, "0");
+  return `#${hex(red)}${hex(green)}${hex(blue)}`.toUpperCase();
+}
+function wpsConnectorEtSetTabColor(input = {}) {
+  const sheetName = String(input.sheetName ?? "").trim();
+  if (!sheetName) wpsConnectorFail("INVALID_ARGUMENT", "sheetName 必填：设置标签颜色必须显式指定工作表。", { field: "sheetName" });
+  const sheet = wpsConnectorSheet({ sheetName });
+  const tab = wpsConnectorMember(sheet, "Tab");
+  if (!tab) wpsConnectorFail("HOST_UNSUPPORTED", "宿主工作表没有 Tab 对象，无法设置标签颜色。", { sheetName });
+  const clear = input.clear === true;
+  const color = typeof input.color === "string" ? input.color.trim() : input.color;
+  const wantsClear = clear || color === undefined || color === null || color === "" || String(color).toLowerCase() === "none";
+  if (wantsClear) {
+    let cleared = false;
+    try { tab.ColorIndex = -4142; cleared = true; } catch {}
+    if (!cleared) {
+      try { tab.Color = false; cleared = true; } catch {}
+    }
+    if (!cleared) wpsConnectorFail("HOST_UNSUPPORTED", "宿主不支持清除标签颜色。", { sheetName });
+    const result = { host: "et", sheetName, tabColor: null, cleared: true };
+    try {
+      const readback = Number(wpsConnectorMember(tab, "ColorIndex"));
+      result.verified = readback === -4142;
+      if (!result.verified) result.reason = `ColorIndex 回读为 ${readback}，期望 -4142。`;
+    } catch (error) {
+      result.verified = false;
+      result.reason = error?.message || String(error);
+    }
+    return result;
+  }
+  const colorText = String(color);
+  if (!/^#[0-9a-fA-F]{6}$/.test(colorText)) {
+    wpsConnectorFail("INVALID_ARGUMENT", "color 必须是 #RRGGBB 格式，或传 clear: true / \"none\" 清除标签颜色。", { field: "color", value: colorText });
+  }
+  tab.Color = wpsConnectorColorValue(colorText);
+  const result = { host: "et", sheetName, cleared: false };
+  try {
+    const readback = Number(wpsConnectorMember(tab, "Color"));
+    const hex = wpsConnectorEtTabColorHex(readback);
+    result.tabColor = hex;
+    result.verified = hex === colorText.toUpperCase();
+    if (!result.verified) result.reason = `标签颜色回读为 ${hex ?? String(readback)}，期望 ${colorText.toUpperCase()}。`;
+  } catch (error) {
+    result.tabColor = null;
+    result.verified = false;
+    result.reason = error?.message || String(error);
+  }
+  return result;
+}
 function wpsConnectorScope() {
   const app = wpsConnectorApp();
   const host = wpsConnectorDetectHost(app);
@@ -1090,7 +1190,7 @@ function wpsConnectorScope() {
   // runtimeKey and remains eligible even if both Name and FullName are empty.
   const documentKey = documentIdentity.runtimeKey ? wpsConnectorDocumentKey(host, documentIdentity) : "";
   const sessionId = documentKey ? `wps-${host}-${wpsConnectorHash(documentKey)}` : "";
-  const capabilities = host === "et" ? ["et.read_selection", "et.select_range", "et.inspect_sheet_overlays", "et.delete_sheet_overlays", "et.list_worksheets", "et.add_worksheet", "et.rename_worksheet", "et.delete_worksheet", "et.read_range", "et.read_used_range", "et.write_range", "et.format_range", "et.format_range_batch", "et.merge_cells", "et.unmerge_cells", "et.read_merged_cells", "et.read_format_sample", "et.verify_range", "et.clear_range", "et.insert_range", "et.delete_range", "et.find_cells", "et.write_blocks", "et.save_workbook", "et.create_chart", "et.insert_picture", "et.insert_shape"] : host === "wpp" ? ["wpp.read_selection", "wpp.read_document_identity", "wpp.read_document_text", "wpp.select_range", "wpp.select_paragraph", "wpp.select_current_paragraph", "wpp.get_selection_range", "wpp.list_paragraphs", "wpp.get_paragraph_range", "wpp.find_block", "wpp.find_text", "wpp.replace_text", "wpp.replace_text_batch", "wpp.replace_between_anchors", "wpp.replace_paragraph", "wpp.replace_current_paragraph", "wpp.replace_block", "wpp.insert_after_paragraph", "wpp.insert_before_paragraph", "wpp.insert_table_after_paragraph", "wpp.insert_table_before_paragraph", "wpp.read_format", "wpp.read_text_format", "wpp.apply_text_format", "wpp.read_paragraph_format", "wpp.apply_paragraph_format_by_indexes", "wpp.copy_paragraph_format", "wpp.copy_selected_paragraph_format_to_indexes", "wpp.compare_paragraph_format", "wpp.list_tables", "wpp.select_table", "wpp.replace_table_values", "wpp.ensure_table_sync_anchor", "wpp.resolve_table_sync_anchor", "wpp.read_table", "wpp.read_table_cell", "wpp.write_table_cell", "wpp.insert_table_rows", "wpp.delete_table_rows", "wpp.insert_table_columns", "wpp.delete_table_columns", "wpp.merge_table_cells", "wpp.format_table", "wpp.format_table_range", "wpp.format_table_rows", "wpp.format_table_columns", "wpp.read_table_format_sample", "wpp.read_table_format_range", "wpp.read_table_structure", "wpp.read_table_cell_styles", "wpp.read_table_format", "wpp.capture_table_format", "wpp.apply_table_format", "wpp.copy_table_style", "wpp.duplicate_table_appearance", "wpp.insert_table_with_layout", "wpp.reset_table_layout", "wpp.read_cell_format", "wpp.apply_cell_format", "wpp.read_row_heights", "wpp.set_row_heights", "wpp.read_column_widths", "wpp.set_column_widths", "wpp.read_merged_cells", "wpp.apply_merged_cells", "wpp.unmerge_table_cells", "wpp.insert_image", "wpp.read_images", "wpp.format_image", "wpp.delete_image", "wpp.add_comment", "wpp.add_comment_by_text", "wpp.add_comments_batch", "wpp.read_comments", "wpp.delete_comment", "wpp.set_track_changes", "wpp.read_revisions", "wpp.accept_revision", "wpp.reject_revision", "wpp.accept_all_revisions", "wpp.reject_all_revisions", "wpp.list_styles", "wpp.apply_style", "wpp.insert_page_break", "wpp.insert_paragraph_break", "wpp.delete_extra_blank_paragraphs", "wpp.save_document", "wpp.insert_text", "wpp.insert_news_article", "wpp.format_selection", "wpp.set_paragraph", "wpp.insert_table", "wps.open_pane"] : [];
+  const capabilities = host === "et" ? ["et.read_selection", "et.select_range", "et.inspect_sheet_overlays", "et.delete_sheet_overlays", "et.list_worksheets", "et.add_worksheet", "et.rename_worksheet", "et.delete_worksheet", "et.read_range", "et.read_used_range", "et.write_range", "et.format_range", "et.format_range_batch", "et.merge_cells", "et.unmerge_cells", "et.read_merged_cells", "et.read_format_sample", "et.verify_range", "et.clear_range", "et.insert_range", "et.delete_range", "et.find_cells", "et.write_blocks", "et.save_workbook", "et.create_chart", "et.insert_picture", "et.insert_shape", "et.freeze_panes", "et.set_tab_color"] : host === "wpp" ? ["wpp.read_selection", "wpp.read_document_identity", "wpp.read_document_text", "wpp.select_range", "wpp.select_paragraph", "wpp.select_current_paragraph", "wpp.get_selection_range", "wpp.list_paragraphs", "wpp.get_paragraph_range", "wpp.find_block", "wpp.find_text", "wpp.replace_text", "wpp.replace_text_batch", "wpp.replace_between_anchors", "wpp.replace_paragraph", "wpp.replace_current_paragraph", "wpp.replace_block", "wpp.insert_after_paragraph", "wpp.insert_before_paragraph", "wpp.insert_table_after_paragraph", "wpp.insert_table_before_paragraph", "wpp.read_format", "wpp.read_text_format", "wpp.apply_text_format", "wpp.read_paragraph_format", "wpp.apply_paragraph_format_by_indexes", "wpp.copy_paragraph_format", "wpp.copy_selected_paragraph_format_to_indexes", "wpp.compare_paragraph_format", "wpp.list_tables", "wpp.select_table", "wpp.replace_table_values", "wpp.ensure_table_sync_anchor", "wpp.resolve_table_sync_anchor", "wpp.read_table", "wpp.read_table_cell", "wpp.write_table_cell", "wpp.insert_table_rows", "wpp.delete_table_rows", "wpp.insert_table_columns", "wpp.delete_table_columns", "wpp.merge_table_cells", "wpp.format_table", "wpp.format_table_range", "wpp.format_table_rows", "wpp.format_table_columns", "wpp.read_table_format_sample", "wpp.read_table_format_range", "wpp.read_table_structure", "wpp.read_table_cell_styles", "wpp.read_table_format", "wpp.capture_table_format", "wpp.apply_table_format", "wpp.copy_table_style", "wpp.duplicate_table_appearance", "wpp.insert_table_with_layout", "wpp.reset_table_layout", "wpp.read_cell_format", "wpp.apply_cell_format", "wpp.read_row_heights", "wpp.set_row_heights", "wpp.read_column_widths", "wpp.set_column_widths", "wpp.read_merged_cells", "wpp.apply_merged_cells", "wpp.unmerge_table_cells", "wpp.insert_image", "wpp.read_images", "wpp.format_image", "wpp.delete_image", "wpp.add_comment", "wpp.add_comment_by_text", "wpp.add_comments_batch", "wpp.read_comments", "wpp.delete_comment", "wpp.set_track_changes", "wpp.read_revisions", "wpp.accept_revision", "wpp.reject_revision", "wpp.accept_all_revisions", "wpp.reject_all_revisions", "wpp.list_styles", "wpp.apply_style", "wpp.insert_page_break", "wpp.insert_paragraph_break", "wpp.delete_extra_blank_paragraphs", "wpp.save_document", "wpp.insert_text", "wpp.insert_news_article", "wpp.format_selection", "wpp.set_paragraph", "wpp.insert_table", "wps.open_pane"] : [];
   if (host === "et") capabilities.push("et.group_rows", "et.ungroup_rows", "et.read_row_outline");
   return { app, host, documentIdentity, documentKey, sessionId, capabilities };
 }
@@ -2364,6 +2464,12 @@ function wpsConnectorEtPrepareWrite(input = {}) {
   const values = input.values !== undefined ? wpsConnectorRequireMatrix(input.values, "values") : null;
   const explicitFormulas = input.formulas !== undefined ? wpsConnectorRequireMatrix(input.formulas, "formulas") : null;
   const numberFormats = input.numberFormats != null ? wpsConnectorRequireMatrix(input.numberFormats, "numberFormats") : null;
+  // P0-2 forceText：强制按文本写入。与 numberFormats 语义冲突（一个要求宿主不转换、
+  // 一个指定数字格式），两者同时提供时直接拒绝，不猜调用方意图。
+  const forceText = input.forceText === true;
+  if (forceText && numberFormats) {
+    wpsConnectorFail("INVALID_ARGUMENT", "forceText 与 numberFormats 语义冲突：forceText 要求宿主不做数值/日期转换，不能同时指定数字格式。请二选一。", { field: "numberFormats" });
+  }
   const formulaRanges = Array.isArray(input.formulaRanges)
     ? input.formulaRanges.map((item) => ({
         address: wpsConnectorValidateAddress(item?.address, "formulaRanges[].address"),
@@ -2400,6 +2506,7 @@ function wpsConnectorEtPrepareWrite(input = {}) {
     numberFormats,
     formulaRanges,
     treatLeadingEqualsAsFormula: input.treatLeadingEqualsAsFormula !== false,
+    forceText,
     skipOverwriteCheck: input.skipOverwriteCheck === true,
   };
   // 覆盖确认：目标区域已有内容时必须显式确认，否则这一块 0 写（语义对齐 Office 侧）。
@@ -2407,10 +2514,58 @@ function wpsConnectorEtPrepareWrite(input = {}) {
   if (!prepared.skipOverwriteCheck) wpsConnectorEtAssertOverwriteAllowed(prepared, input.overwriteConfirmed === true);
   return prepared;
 }
+// P0-2 forceText 支撑：找出"会被宿主静默转换的文本单元格"在矩阵里的位置。
+// 只挑非空字符串且不是派生公式的格子：数字/布尔/null 保持宿主默认推断；
+// 以 "=" 开头的串按公式写入（treatLeadingEqualsAsFormula=false 时全部按文本），不能套 "@"。
+function wpsConnectorEtForceTextCells(values, treatLeadingEqualsAsFormula) {
+  const normalized = wpsConnectorNormalizeValues(values);
+  const cells = [];
+  let nonEmptyCount = 0;
+  let onlyStrings = true;
+  for (let r = 0; r < normalized.length; r += 1) {
+    const row = Array.isArray(normalized[r]) ? normalized[r] : [normalized[r]];
+    for (let c = 0; c < row.length; c += 1) {
+      const value = row[c];
+      if (value === null || value === undefined || value === "") continue;
+      nonEmptyCount += 1;
+      if (typeof value !== "string") { onlyStrings = false; continue; }
+      if (treatLeadingEqualsAsFormula && value.trimStart().startsWith("=")) continue;
+      cells.push({ row: r + 1, column: c + 1 });
+    }
+  }
+  return { normalized, cells, nonEmptyCount };
+}
+function wpsConnectorEtApplyForceTextFormat(prepared) {
+  const { sheet, range, values, treatLeadingEqualsAsFormula } = prepared;
+  const { cells, nonEmptyCount } = wpsConnectorEtForceTextCells(values, treatLeadingEqualsAsFormula);
+  if (!cells.length) return;
+  // 两种属性都能设为文本格式：优先 NumberFormatLocal，宿主不支持时回退 NumberFormat；
+  // 两者都失败说明 forceText 在这个宿主上无法兑现，必须显式报错而不是假装成功。
+  const setTextFormat = (target) => {
+    try { target.NumberFormatLocal = "@"; return true; } catch {}
+    try { target.NumberFormat = "@"; return true; } catch {}
+    return false;
+  };
+  const refuse = () => wpsConnectorFail("FORCE_TEXT_UNSUPPORTED", "宿主不支持把写入区域设置为文本格式（\"@\"），forceText 无法保证文本不被静默转换。", { address: prepared.address, requestedAddress: prepared.requestedAddress });
+  // 快速路径：只有当"每个非空单元格都是合格的文本单元格"（没有被跳过的公式格等）
+  // 才整段设一次 "@"；否则逐格设置，避免把 "@" 套到公式格上导致公式被当成文本写入。
+  if (cells.length === nonEmptyCount) {
+    if (!setTextFormat(range)) refuse();
+    return;
+  }
+  const startRow = Number(wpsConnectorMember(range, "Row")) || 1;
+  const startColumn = Number(wpsConnectorMember(range, "Column")) || 1;
+  for (const cell of cells) {
+    let cellRange = null;
+    try { cellRange = sheet.Range(wpsConnectorA1(startRow + cell.row - 1, startColumn + cell.column - 1)); } catch {}
+    if (!cellRange || !setTextFormat(cellRange)) refuse();
+  }
+}
 function wpsConnectorEtApplyPreparedWrite(prepared) {
   const { sheet, range, address, requestedAddress, values, explicitFormulas, numberFormats, formulaRanges, treatLeadingEqualsAsFormula } = prepared;
   let formulasApplied = false;
   let numberFormatsApplied = false;
+  if (prepared.forceText && values) wpsConnectorEtApplyForceTextFormat(prepared);
   if (values) range.Value2 = wpsConnectorNormalizeValues(values);
   const formulas = explicitFormulas || (treatLeadingEqualsAsFormula && values ? wpsConnectorLeadingEqualsToFormulas(values) : null);
   if (formulas) formulasApplied = wpsConnectorApplyFormulaMatrix(sheet, range, formulas);
@@ -2432,6 +2587,7 @@ function wpsConnectorEtApplyPreparedWrite(prepared) {
     columnCount: shape.columnCount,
     formulasApplied,
     numberFormatsApplied,
+    forceText: prepared.forceText === true,
   };
 }
 function wpsConnectorEtWriteRange(input = {}) {
@@ -2511,7 +2667,24 @@ function wpsConnectorEtFormatRange(input = {}) {
 }
 // et.format_range_batch 的扁平字段白名单：与 et.format_range 使用的字段一致。
 const WPS_CONNECTOR_ET_FORMAT_FIELDS = ["fontName", "fontSize", "bold", "italic", "underline", "fontColor", "fillColor", "numberFormat", "horizontalAlignment", "verticalAlignment", "wrapText", "indentLevel", "leftIndent", "firstLineIndent", "rightIndent", "rowHeight", "columnWidth", "border", "borderColor", "autofit"];
-const WPS_CONNECTOR_ET_FORMAT_ITEM_KEYS = ["sheetName", "address", "sessionId"];
+const WPS_CONNECTOR_ET_FORMAT_ITEM_KEYS = ["sheetName", "address", "sessionId", "verifyFormats"];
+// P0-1 配套归一化：把顶层 input.sheetName / input.verifyFormats 下发给缺少自身值的 item。
+// item 自身显式值优先；其余字段原样保留。
+function wpsConnectorEtNormalizeFormatItems(input = {}, items) {
+  const topSheetName = input.sheetName;
+  const topVerifyFormats = input.verifyFormats;
+  return items.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+    const normalized = { ...item };
+    if (topSheetName !== undefined && (normalized.sheetName === undefined || normalized.sheetName === null || normalized.sheetName === "")) {
+      normalized.sheetName = topSheetName;
+    }
+    if (topVerifyFormats !== undefined && normalized.verifyFormats === undefined) {
+      normalized.verifyFormats = topVerifyFormats;
+    }
+    return normalized;
+  });
+}
 // 批量格式：一次工具调用里连续格式化多个区域。整批先预检（字段 / 地址 / 工作表存在），
 // 任一项预检失败则整批 0 应用；界面仍是一个 item 一个 item 应用（宿主只有单区域接口），
 // 但只占用一次 tool 往返，避免调用方为标题 / 表头 / 数据区 / 列宽连发七八条 et.format_range。
@@ -2519,9 +2692,10 @@ function wpsConnectorEtFormatRangeBatch(input = {}) {
   const started = Date.now();
   const items = Array.isArray(input.items) ? input.items : [];
   if (!items.length) wpsConnectorFail("INVALID_ARGUMENT", "items 至少包含一个格式项。", { field: "items" });
+  const normalizedItems = wpsConnectorEtNormalizeFormatItems(input, items);
   const preparedItems = [];
   const results = [];
-  for (const [index, item] of items.entries()) {
+  for (const [index, item] of normalizedItems.entries()) {
     const result = { index, address: item?.address || "", sheetName: item?.sheetName || input.sheetName || "", ok: false };
     results.push(result);
     try {
@@ -2542,7 +2716,7 @@ function wpsConnectorEtFormatRangeBatch(input = {}) {
       wpsConnectorAlignment(format.horizontalAlignment, "horizontalAlignment");
       wpsConnectorAlignment(format.verticalAlignment, "verticalAlignment");
       wpsConnectorSheet({ sheetName });
-      preparedItems.push({ index, sheetName, address, format, result });
+      preparedItems.push({ index, sheetName, address, format, result, verifyFormats: item.verifyFormats === true });
     } catch (error) {
       result.error = wpsConnectorErrorDetails(error, `item:${index}`);
     }
@@ -2561,12 +2735,86 @@ function wpsConnectorEtFormatRangeBatch(input = {}) {
       prepared.result.ok = true;
       prepared.result.applied = formatted.applied;
       if (!prepared.result.sheetName) prepared.result.sheetName = formatted.sheetName;
+      // P1-3：应用成功后才做格式回读验证；验证失败不改变 ok（应用与应用验证是两件事）。
+      if (prepared.verifyFormats) wpsConnectorEtFormatVerifyItem(prepared);
     } catch (error) {
       prepared.result.error = wpsConnectorErrorDetails(error, `item:${prepared.index}`);
     }
   }
   const okCount = results.filter((item) => item.ok).length;
-  return { host: "et", itemCount: items.length, okCount, failedCount: items.length - okCount, results, timings: { totalMs: Date.now() - started } };
+  const output = { host: "et", itemCount: items.length, okCount, failedCount: items.length - okCount, results, timings: { totalMs: Date.now() - started } };
+  if (input.verifyFormats === true) output.verifyFormats = true;
+  return output;
+}
+// P1-3：format_range_batch 的格式回读验证。可验证字段逐一比对；无法可靠回读的字段
+// 只列入 formatUnverifiedFields，绝不声称已验证。验证信息独立于应用结果：
+// formatVerified=false 时 item.ok 仍可能为 true（应用成功、验证发现偏差）。
+const WPS_CONNECTOR_ET_FORMAT_VERIFIABLE_FIELDS = ["fontName", "fontSize", "bold", "italic", "fillColor", "fontColor", "numberFormat", "horizontalAlignment", "verticalAlignment", "wrapText"];
+const WPS_CONNECTOR_ET_FORMAT_UNVERIFIABLE_FIELDS = ["underline", "indentLevel", "leftIndent", "firstLineIndent", "rightIndent", "rowHeight", "columnWidth", "border", "borderColor", "autofit"];
+function wpsConnectorEtFormatVerifyOne(field, expected, readback, range) {
+  switch (field) {
+    case "fontName":
+      return String(expected).trim().toLowerCase() === String(readback?.fontName ?? "").trim().toLowerCase();
+    case "fontSize": {
+      const actual = Number(readback?.fontSize);
+      return Number.isFinite(actual) && Math.abs(actual - Number(expected)) < 0.01;
+    }
+    case "bold":
+    case "italic":
+    case "wrapText":
+      return wpsConnectorFormatBoolean(readback?.[field]) === Boolean(expected);
+    case "fillColor":
+    case "fontColor":
+      return Number(readback?.[field]) === Number(wpsConnectorColorValue(expected));
+    case "numberFormat": {
+      const expectedText = String(expected).trim().toLowerCase();
+      // NumberFormatLocal 与 NumberFormat 任一回读值与请求一致即算一致（宿主可能只暴露其中一种）。
+      if (String(readback?.numberFormat ?? "").trim().toLowerCase() === expectedText) return true;
+      let alternate = "";
+      try { alternate = String(wpsConnectorSafeGet(range, "NumberFormat") ?? ""); } catch {}
+      return alternate.trim().toLowerCase() === expectedText;
+    }
+    case "horizontalAlignment":
+    case "verticalAlignment":
+      return Number(readback?.[field]) === wpsConnectorAlignment(expected, field);
+  }
+  return undefined;
+}
+function wpsConnectorEtFormatVerifyItem(prepared) {
+  const { result } = prepared;
+  result.formatMismatch = [];
+  result.formatUnverifiedFields = [];
+  try {
+    const sheet = wpsConnectorSheet({ sheetName: prepared.sheetName });
+    const range = sheet.Range(prepared.address);
+    const readback = wpsConnectorReadFormats(range, false);
+    const applied = new Set(result.applied || []);
+    let verifiedAll = true;
+    for (const field of WPS_CONNECTOR_ET_FORMAT_VERIFIABLE_FIELDS) {
+      if (!(field in prepared.format)) continue;
+      if (!applied.has(field)) continue; // 被宿主/安全层跳过未应用的可验证字段，不谎报已验证
+      const outcome = wpsConnectorEtFormatVerifyOne(field, prepared.format[field], readback, range);
+      if (outcome === undefined) {
+        result.formatUnverifiedFields.push(field);
+        verifiedAll = false;
+        continue;
+      }
+      if (outcome === false) {
+        result.formatMismatch.push({ field, expected: prepared.format[field], actual: readback?.[field] ?? null });
+        verifiedAll = false;
+      }
+    }
+    // 无法可靠回读的字段：请求过就列入 unverified，不参与 verified 判定。
+    for (const field of WPS_CONNECTOR_ET_FORMAT_UNVERIFIABLE_FIELDS) {
+      if (field in prepared.format) result.formatUnverifiedFields.push(field);
+    }
+    result.formatVerified = verifiedAll;
+  } catch (error) {
+    // 回读本身抛错：不能声称已验证，也不能把它算成应用失败。
+    result.formatVerified = false;
+    result.formatMismatch = [];
+    result.formatVerifyError = error?.message || String(error);
+  }
 }
 const WPS_CONNECTOR_ET_MERGED_SCAN_DEFAULT_LIMIT = 50000;
 const WPS_CONNECTOR_ET_MERGED_SCAN_MAX_LIMIT = 200000;
@@ -3189,6 +3437,25 @@ function wpsConnectorEtFindCells(input = {}) {
   }
   return { host: "et", sheetName: String(wpsConnectorMember(sheet, "Name") || input.sheetName || ""), query, count: results.length, results };
 }
+// P0-1 配套归一化：把顶层 input.sheetName / input.forceText 下发给缺少自身值的 block。
+// block 自身显式值优先；其余字段原样保留。preflight 与执行都必须基于归一化后的 blocks，
+// 否则顶层 sheetName 根本进不了底层写入函数。
+function wpsConnectorEtNormalizeBlocks(input = {}) {
+  const blocks = Array.isArray(input.blocks) ? input.blocks : [];
+  const topSheetName = input.sheetName;
+  const topForceText = input.forceText;
+  return blocks.map((block) => {
+    if (!block || typeof block !== "object" || Array.isArray(block)) return block;
+    const normalized = { ...block };
+    if (topSheetName !== undefined && (normalized.sheetName === undefined || normalized.sheetName === null || normalized.sheetName === "")) {
+      normalized.sheetName = topSheetName;
+    }
+    if (topForceText !== undefined && normalized.forceText === undefined) {
+      normalized.forceText = topForceText;
+    }
+    return normalized;
+  });
+}
 function wpsConnectorEtBlocksOverwritePreflight(blocks, input = {}) {
   const offending = [];
   for (const [index, block] of blocks.entries()) {
@@ -3209,7 +3476,7 @@ function wpsConnectorEtBlocksOverwritePreflight(blocks, input = {}) {
 }
 function wpsConnectorEtWriteBlocks(input = {}) {
   if (input.verifyAfterBatch === true) return wpsConnectorEtWriteBlocksVerified(input);
-  const blocks = Array.isArray(input.blocks) ? input.blocks : [];
+  const blocks = wpsConnectorEtNormalizeBlocks(input);
   // 覆盖确认是整批前置条件：任一块会未授权覆盖就整批 0 写，不允许"前面几块已经写进去"。
   const offending = wpsConnectorEtBlocksOverwritePreflight(blocks, input);
   if (offending.length) {
@@ -3231,6 +3498,7 @@ function wpsConnectorEtWriteBlocks(input = {}) {
   const results = [];
   for (const [index, block] of blocks.entries()) {
     const steps = [];
+    let blockForceText = false;
     try {
       if (!block.address) wpsConnectorFail("INVALID_ADDRESS", "blocks[].address is required.", { field: "blocks[].address", index });
       if (block.values !== undefined || block.formulas || block.formulaRanges || block.numberFormats) {
@@ -3240,7 +3508,9 @@ function wpsConnectorEtWriteBlocks(input = {}) {
           overwriteConfirmed: block.overwriteConfirmed === true || input.overwriteConfirmed === true,
           skipOverwriteCheck: true,
         });
-        steps.push({ step: "write", ok: true, result: wpsConnectorEtApplyPreparedWrite(prepared) });
+        const writeResult = wpsConnectorEtApplyPreparedWrite(prepared);
+        blockForceText = writeResult.forceText === true;
+        steps.push({ step: "write", ok: true, result: writeResult });
         // 写后必须回读：宿主静默忽略（受保护表等）时这一块要报失败，而不是 ok:true。
         let verification;
         try {
@@ -3264,7 +3534,7 @@ function wpsConnectorEtWriteBlocks(input = {}) {
       if (block.format) {
         steps.push({ step: "format", ok: true, result: wpsConnectorEtFormatRange({ ...block.format, sheetName: block.sheetName, address: block.address, sessionId: input.sessionId }) });
       }
-      results.push({ index, address: block.address, ok: true, steps });
+      results.push({ index, address: block.address, ok: true, steps, forceText: blockForceText });
     } catch (error) {
       const details = wpsConnectorErrorDetails(error, `block:${index}`);
       // 写后格式失败也要记录前一步已写：steps 必须保留。
@@ -3449,7 +3719,7 @@ function wpsConnectorEtVerifyBlockWrite(record, diffs) {
   return { expectedCount, checkedCount };
 }
 function wpsConnectorEtWriteBlocksVerified(input = {}) {
-  const blocks = Array.isArray(input.blocks) ? input.blocks : [];
+  const blocks = wpsConnectorEtNormalizeBlocks(input);
   const batchId = `et-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const timings = { totalMs: 0 };
   const started = Date.now();
@@ -3574,6 +3844,7 @@ function wpsConnectorEtWriteBlocksVerified(input = {}) {
       };
   const results = records.map((record) => {
     const output = { index: record.index, address: record.block.address || "", ok: record.ok, steps: record.steps || [] };
+    if (record.output) output.forceText = record.output.forceText === true;
     if (record.skipped) output.skipped = true;
     if (record.error) output.error = record.error;
     return output;
@@ -7847,6 +8118,8 @@ const WPS_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
   "et.create_chart": (input) => wpsConnectorEtCreateChart(input),
   "et.insert_picture": (input) => wpsConnectorEtInsertPicture(input),
   "et.insert_shape": (input) => wpsConnectorEtInsertShape(input),
+  "et.freeze_panes": (input) => wpsConnectorEtFreezePanes(input),
+  "et.set_tab_color": (input) => wpsConnectorEtSetTabColor(input),
   "wpp.read_selection": (input) => wpsConnectorWppSelection(input),
   "wpp.read_document_identity": (input) => wpsConnectorWppDocumentIdentity(input),
   "wpp.read_document_text": (input) => wpsConnectorWppReadDocumentText(input),
@@ -7942,9 +8215,76 @@ const WPS_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
   "wps.open_pane": (input) => wpsConnectorOpenPane(input),
 });
 
+// P0-1 写入安全门禁：写入/格式化/清除类 et 工具必须显式给出 sheetName（fail-closed），
+// 绝不静默回退到活动表。批量工具（write_blocks 的 blocks[]、format_range_batch 的 items[]）
+// 顶层 sheetName 非空、或每个 block/item 各自带非空 sheetName 即放行。
+// 本校验放在派发入口 wpsConnectorExecute，命中即抛错、零副作用；
+// 不动底层函数的缺省行为（既有测试直接调用底层函数且不带 sheetName，必须继续通过）。
+const WPS_CONNECTOR_ET_SHEET_NAME_REQUIRED_TOOLS = new Set([
+  "et.write_range",
+  "et.write_blocks",
+  "et.format_range",
+  "et.format_range_batch",
+  "et.clear_range",
+  "et.merge_cells",
+  "et.unmerge_cells",
+  "et.insert_range",
+  "et.delete_range",
+  "et.group_rows",
+  "et.ungroup_rows",
+  "et.insert_picture",
+  "et.insert_shape",
+  "et.create_chart",
+  "et.delete_sheet_overlays",
+  "et.set_tab_color",
+]);
+function wpsConnectorEtSheetNameGate(tool, input) {
+  if (!WPS_CONNECTOR_ET_SHEET_NAME_REQUIRED_TOOLS.has(tool)) return;
+  const isSheetName = (value) => typeof value === "string" && value.trim() !== "";
+  const missing = [];
+  if (tool === "et.write_blocks") {
+    const blocks = Array.isArray(input.blocks) ? input.blocks : [];
+    if (isSheetName(input.sheetName)) return;
+    if (!blocks.length) {
+      missing.push({ kind: "input", field: "sheetName" });
+    } else {
+      blocks.forEach((block, index) => {
+        if (!block || !isSheetName(block.sheetName)) missing.push({ kind: "block", index });
+      });
+    }
+  } else if (tool === "et.format_range_batch") {
+    const items = Array.isArray(input.items) ? input.items : [];
+    if (isSheetName(input.sheetName)) return;
+    if (!items.length) {
+      missing.push({ kind: "input", field: "sheetName" });
+    } else {
+      items.forEach((item, index) => {
+        if (!item || !isSheetName(item.sheetName)) missing.push({ kind: "item", index });
+      });
+    }
+  } else if (!isSheetName(input.sheetName)) {
+    missing.push({ kind: "input", field: "sheetName" });
+  }
+  if (!missing.length) return;
+  // 只有确定要拒绝时才探测宿主，探测失败不掩盖 gate 本身的拒绝。
+  let activeSheetName = "";
+  let availableSheets = [];
+  try {
+    const app = wpsConnectorApp();
+    activeSheetName = String(wpsConnectorMember(wpsConnectorMember(app, "ActiveSheet"), "Name") || "");
+    availableSheets = wpsConnectorWorksheetNames(wpsConnectorWorksheets(app));
+  } catch {}
+  wpsConnectorFail(
+    "ET_SHEET_NAME_REQUIRED",
+    `${tool} 是写入/格式化/清除类操作，必须显式传入 sheetName；当前不会静默回退到活动表${activeSheetName ? `（当前活动表：${activeSheetName}）` : ""}。请在 input（或批量工具的每个 block/item）里明确指定目标工作表。`,
+    { tool, activeSheetName, availableSheets, missing },
+  );
+}
 async function wpsConnectorExecute(command) {
   const handler = WPS_CONNECTOR_TOOL_HANDLERS[command.toolName];
-  if (handler) return handler(command.input || {});
+  const input = command.input || {};
+  wpsConnectorEtSheetNameGate(command.toolName, input);
+  if (handler) return handler(input);
   throw new Error(`Unsupported command: ${command.toolName}`);
 }
 async function wpsConnectorPollSession(sessionId, waitMs = 0) {

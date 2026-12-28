@@ -128,7 +128,7 @@ export const tools = [
   },
   {
     name: "et.delete_sheet_overlays",
-    description: "Delete WPS Spreadsheet floating shapes, comments, or validation input messages matching a text query.",
+    description: "Delete WPS Spreadsheet floating shapes, comments, or validation input messages matching a text query. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
     inputSchema: { type: "object", properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, query: { type: "string" }, text: { type: "string" }, dryRun: { type: "boolean" }, deleteAll: { type: "boolean" }, maxRows: { type: "number" }, maxColumns: { type: "number" } }, additionalProperties: false },
   },
   {
@@ -186,7 +186,7 @@ export const tools = [
   },
   {
     name: "et.write_range",
-    description: "Write values to a WPS Spreadsheet range. The matrix must fit inside address: a matrix larger than the address region is rejected with ET_RANGE_SIZE_MISMATCH and nothing is written (WPS would silently drop the extra cells). A smaller matrix shrinks the region to the matrix size and the result reports the written address with addressResized true. numberFormats must match the written region exactly. Every matrix is checked before the first write. Writing into cells that already hold non-empty content is refused with TARGET_RANGE_NOT_EMPTY unless overwriteConfirmed is true. Every write is read back: when the host silently ignores it (a protected sheet, for example) the call fails with SHEET_PROTECTED or WRITE_NOT_APPLIED instead of reporting success, and a read-back that cannot be performed returns verified false with verification.status unverified.",
+    description: "Write values to a WPS Spreadsheet range. The matrix must fit inside address: a matrix larger than the address region is rejected with ET_RANGE_SIZE_MISMATCH and nothing is written (WPS would silently drop the extra cells). A smaller matrix shrinks the region to the matrix size and the result reports the written address with addressResized true. numberFormats must match the written region exactly. Every matrix is checked before the first write. Writing into cells that already hold non-empty content is refused with TARGET_RANGE_NOT_EMPTY unless overwriteConfirmed is true. Every write is read back: when the host silently ignores it (a protected sheet, for example) the call fails with SHEET_PROTECTED or WRITE_NOT_APPLIED instead of reporting success, and a read-back that cannot be performed returns verified false with verification.status unverified. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
     inputSchema: {
       type: "object",
       properties: {
@@ -197,6 +197,7 @@ export const tools = [
         formulas: matrixSchema,
         formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema }, required: ["address", "formulas"], additionalProperties: false } },
         numberFormats: matrixSchema,
+        forceText: { type: "boolean", description: "开启后把文本型值以文本格式写入，避免宿主把 \"2025-12-31\"、\"1-5\"、\"2026E\" 静默转成日期序列值/数字；与 numberFormats 互斥（同传会报 INVALID_ARGUMENT）；不影响 formulas / formulaRanges。" },
         treatLeadingEqualsAsFormula: { type: "boolean" },
         overwriteConfirmed: { type: "boolean", description: "Set true to allow overwriting cells that already contain non-empty content." },
       },
@@ -206,7 +207,7 @@ export const tools = [
   },
   {
     name: "et.format_range",
-    description: "Format a WPS Spreadsheet range. horizontalAlignment accepts left / center / right / justify / distributed and verticalAlignment accepts top / center / bottom; any other value is rejected with INVALID_ARGUMENT instead of being skipped.",
+    description: "Format a WPS Spreadsheet range. horizontalAlignment accepts left / center / right / justify / distributed and verticalAlignment accepts top / center / bottom; any other value is rejected with INVALID_ARGUMENT instead of being skipped. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。columnWidth 作用于地址中包含的列（行号被忽略）；border 只支持 true（加边框），清除边框不支持（border: false 是 no-op），需要视觉抹平可传 borderColor: \"FFFFFF\"。",
     inputSchema: {
       type: "object",
       properties: {
@@ -240,12 +241,13 @@ export const tools = [
   },
   {
     name: "et.format_range_batch",
-    description: "Format multiple WPS Spreadsheet ranges in one tool call (title / header / data area / column widths). Each item takes the same flat format fields as et.format_range (bold, fillColor, numberFormat, horizontalAlignment, border, columnWidth, ...). All items are preflighted first (unknown fields, invalid addresses, missing worksheets are rejected with zero items formatted). Returns per-item applied field names.",
+    description: "Format multiple WPS Spreadsheet ranges in one tool call (title / header / data area / column widths). Each item takes the same flat format fields as et.format_range (bold, fillColor, numberFormat, horizontalAlignment, border, columnWidth, ...). All items are preflighted first (unknown fields, invalid addresses, missing worksheets are rejected with zero items formatted). Returns per-item applied field names. sheetName 必填（顶层 sheetName 或每个 item 各自 sheetName 均可），不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。verifyFormats 为 true 时逐项回读比对格式，每个 item 结果会带 formatVerified、formatMismatch（[{field, expected, actual}]）、formatUnverifiedFields（本工具无法可靠回读的字段，如 underline/indent*/rowHeight/columnWidth/border/borderColor/autofit），以及回读失败时的 formatVerifyError；验证失败不等于应用失败，item 的 ok 仍按应用结果判定。",
     inputSchema: {
       type: "object",
       properties: {
         sessionId: { type: "string" },
         sheetName: { type: "string" },
+        verifyFormats: { type: "boolean", description: "开启后逐项回读比对格式，item 结果带 formatVerified / formatMismatch / formatUnverifiedFields / formatVerifyError；验证失败不等于应用失败，item 的 ok 仍按应用结果判定。" },
         items: {
           type: "array",
           minItems: 1,
@@ -286,7 +288,7 @@ export const tools = [
   },
   {
     name: "et.merge_cells",
-    description: "Merge a WPS Spreadsheet range and verify the merged region by native readback (Range.MergeArea). Fails with MERGE_OVERLAP when the requested range partially overlaps an existing merged region; an exactly already-merged range returns alreadyMerged=true. Values/formulas outside the top-left cell are reported in droppedCells/warnings (center optionally centers the merged area). Row/column indexes and A1 output use indexBase 1.",
+    description: "Merge a WPS Spreadsheet range and verify the merged region by native readback (Range.MergeArea). Fails with MERGE_OVERLAP when the requested range partially overlaps an existing merged region; an exactly already-merged range returns alreadyMerged=true. Values/formulas outside the top-left cell are reported in droppedCells/warnings (center optionally centers the merged area). Row/column indexes and A1 output use indexBase 1. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
     inputSchema: {
       type: "object",
       properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, address: { type: "string" }, center: { type: "boolean" } },
@@ -296,7 +298,7 @@ export const tools = [
   },
   {
     name: "et.unmerge_cells",
-    description: "Unmerge a WPS Spreadsheet range and verify by native readback that no merged region remains in the range. Returns unmergedCells and remainingMergedCells.",
+    description: "Unmerge a WPS Spreadsheet range and verify by native readback that no merged region remains in the range. Returns unmergedCells and remainingMergedCells. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
     inputSchema: {
       type: "object",
       properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, address: { type: "string" }, maxCells: { type: "number" } },
@@ -334,7 +336,7 @@ export const tools = [
   },
   {
     name: "et.clear_range",
-    description: "Clear contents, formats, or all from a WPS Spreadsheet range.",
+    description: "Clear contents, formats, or all from a WPS Spreadsheet range. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
     inputSchema: {
       type: "object",
       properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, address: { type: "string" }, applyTo: { type: "string" } },
@@ -344,7 +346,7 @@ export const tools = [
   },
   {
     name: "et.insert_range",
-    description: "Insert cells at a WPS Spreadsheet range and shift existing cells.",
+    description: "Insert cells at a WPS Spreadsheet range and shift existing cells. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
     inputSchema: {
       type: "object",
       properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, address: { type: "string" }, shift: { type: "string" } },
@@ -354,7 +356,7 @@ export const tools = [
   },
   {
     name: "et.delete_range",
-    description: "Delete cells at a WPS Spreadsheet range and shift remaining cells.",
+    description: "Delete cells at a WPS Spreadsheet range and shift remaining cells. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
     inputSchema: {
       type: "object",
       properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, address: { type: "string" }, shift: { type: "string" } },
@@ -364,7 +366,7 @@ export const tools = [
   },
   {
     name: "et.group_rows",
-    description: "Group one or more contiguous WPS Spreadsheet row ranges into an outline, optionally collapsed after grouping.",
+    description: "Group one or more contiguous WPS Spreadsheet row ranges into an outline, optionally collapsed after grouping. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
     inputSchema: {
       type: "object",
       properties: {
@@ -376,7 +378,7 @@ export const tools = [
   },
   {
     name: "et.ungroup_rows",
-    description: "Remove outline grouping from one or more contiguous WPS Spreadsheet row ranges and expand them.",
+    description: "Remove outline grouping from one or more contiguous WPS Spreadsheet row ranges and expand them. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
     inputSchema: {
       type: "object",
       properties: {
@@ -410,10 +412,10 @@ export const tools = [
   },
   {
     name: "et.write_blocks",
-    description: "Apply multiple WPS Spreadsheet write and format blocks with per-block results. Each block follows et.write_range size rules: a matrix larger than its address fails that block with ET_RANGE_SIZE_MISMATCH and writes nothing. The run stops at the first failed block unless continueOnError is true. A block that fails after its write step keeps the applied steps in its result. If any block would overwrite non-empty cells without confirmation, the whole batch writes nothing and returns preflightFailed true (pass overwriteConfirmed at the top level or on that block). Written blocks are read back: a block the host silently ignored is reported ok false with SHEET_PROTECTED, WRITE_NOT_APPLIED or WRITE_VERIFICATION_UNAVAILABLE.",
+    description: "Apply multiple WPS Spreadsheet write and format blocks with per-block results. Each block follows et.write_range size rules: a matrix larger than its address fails that block with ET_RANGE_SIZE_MISMATCH and writes nothing. The run stops at the first failed block unless continueOnError is true. A block that fails after its write step keeps the applied steps in its result. If any block would overwrite non-empty cells without confirmation, the whole batch writes nothing and returns preflightFailed true (pass overwriteConfirmed at the top level or on that block). Written blocks are read back: a block the host silently ignored is reported ok false with SHEET_PROTECTED, WRITE_NOT_APPLIED or WRITE_VERIFICATION_UNAVAILABLE. sheetName 必填（顶层 sheetName 或每个 block 各自 sheetName 均可），不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。forceText 开启后把文本型值以文本格式写入（block 自身值优先于顶层；顶层值会下发给未自带值的 block）。",
     inputSchema: {
       type: "object",
-      properties: { sessionId: { type: "string" }, continueOnError: { type: "boolean" }, verifyAfterBatch: { type: "boolean" }, overwriteConfirmed: { type: "boolean", description: "Set true to allow every block in this batch to overwrite non-empty cells." }, blocks: { type: "array", items: { type: "object", properties: { sheetName: { type: "string" }, address: { type: "string" }, values: matrixSchema, formulas: matrixSchema, formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema }, required: ["address", "formulas"], additionalProperties: false } }, numberFormats: matrixSchema, treatLeadingEqualsAsFormula: { type: "boolean", description: "Set false to write leading-equals strings as text instead of formulas for this block." }, overwriteConfirmed: { type: "boolean", description: "Set true to allow this block to overwrite non-empty cells." }, format: { type: "object", additionalProperties: true } }, required: ["address"], additionalProperties: false } } },
+      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, forceText: { type: "boolean", description: "开启后把文本型值以文本格式写入，避免宿主把 \"2025-12-31\"、\"1-5\"、\"2026E\" 静默转成日期序列值/数字；与 numberFormats 互斥（同传会报 INVALID_ARGUMENT）；不影响 formulas / formulaRanges。block 自身值优先于顶层；顶层值会下发给未自带值的 block。" }, continueOnError: { type: "boolean" }, verifyAfterBatch: { type: "boolean" }, overwriteConfirmed: { type: "boolean", description: "Set true to allow every block in this batch to overwrite non-empty cells." }, blocks: { type: "array", items: { type: "object", properties: { sheetName: { type: "string" }, forceText: { type: "boolean", description: "开启后把本 block 的文本型值以文本格式写入；与 numberFormats 互斥。" }, address: { type: "string" }, values: matrixSchema, formulas: matrixSchema, formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema }, required: ["address", "formulas"], additionalProperties: false } }, numberFormats: matrixSchema, treatLeadingEqualsAsFormula: { type: "boolean", description: "Set false to write leading-equals strings as text instead of formulas for this block." }, overwriteConfirmed: { type: "boolean", description: "Set true to allow this block to overwrite non-empty cells." }, format: { type: "object", additionalProperties: true } }, required: ["address"], additionalProperties: false } } },
       required: ["blocks"],
       additionalProperties: false,
     },
@@ -429,7 +431,7 @@ export const tools = [
   },
   {
     name: "et.create_chart",
-    description: "Create or insert a chart in a WPS Spreadsheet worksheet as a floating object anchored to a cell.",
+    description: "Create or insert a chart in a WPS Spreadsheet worksheet as a floating object anchored to a cell. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
     inputSchema: {
       type: "object",
       properties: {
@@ -454,7 +456,7 @@ export const tools = [
   },
   {
     name: "et.insert_picture",
-    description: "Insert a local or remote picture into a WPS Spreadsheet worksheet as a floating object anchored to a cell.",
+    description: "Insert a local or remote picture into a WPS Spreadsheet worksheet as a floating object anchored to a cell. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
     inputSchema: {
       type: "object",
       properties: {
@@ -476,7 +478,7 @@ export const tools = [
   },
   {
     name: "et.insert_shape",
-    description: "Insert a floating shape such as a text box, rectangle, arrow, line, or oval into a WPS Spreadsheet worksheet.",
+    description: "Insert a floating shape such as a text box, rectangle, arrow, line, or oval into a WPS Spreadsheet worksheet. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
     inputSchema: {
       type: "object",
       properties: {
@@ -494,6 +496,36 @@ export const tools = [
         lineColor: { type: "string" }
       },
       required: ["sessionId", "sheetName", "address", "shapeType"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "et.freeze_panes",
+    description: "冻结或取消冻结 WPS 表格窗格。冻结是窗口级属性，只对当前活动表生效：传入非活动表的 sheetName 会返回 ET_FREEZE_REQUIRES_ACTIVE_SHEET（不会静默切表）。clear: true 取消冻结。rows 默认 1、columns 默认 0；rows 与 columns 同时为 0 会返回 INVALID_ARGUMENT。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string" },
+        sheetName: { type: "string", description: "目标工作表名；冻结只对当前活动表生效。" },
+        rows: { type: "number", description: "冻结的行数；默认 1。" },
+        columns: { type: "number", description: "冻结的列数；默认 0。" },
+        clear: { type: "boolean", description: "设为 true 取消冻结。" }
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "et.set_tab_color",
+    description: "设置或清除工作表标签颜色。clear: true、color 为空或 \"none\" 表示清除；否则 color 必须是 #RRGGBB。sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string" },
+        sheetName: { type: "string" },
+        color: { type: "string", description: "标签颜色，#RRGGBB 格式；留空或 \"none\" 表示清除。" },
+        clear: { type: "boolean", description: "设为 true 清除标签颜色。" }
+      },
+      required: ["sheetName"],
       additionalProperties: false,
     },
   },

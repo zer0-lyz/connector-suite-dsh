@@ -1,10 +1,8 @@
 # Connector Suite · DSH 插件形态
 
-> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.4.1**，自 v0.3.3 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
+> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.5.0**，自 v0.3.3 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
 
-> 下载安装包：[v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.1) · [v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
-
-> 下载安装包：[v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh-releases/releases/tag/v0.4.1) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh-releases/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
+> 下载安装包：[v0.5.0](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.5.0) · [v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.1) · [v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
 
 ## 许可 / License
 
@@ -42,9 +40,16 @@
 升级步骤：
 
 1. 保留原 `~/.local/share/connector-suite-dsh/runtime/`（绑定与对话状态不会随版本变化；不要删除）。如使用本地 clone，更新到 v0.3.9 并重新打包/替换 bundle。
-2. **完全退出并重启 DSH**（菜单退出或 `Cmd+Q`/关闭进程，不是刷新页面）：DSH 启动时才加载插件代码与工具白名单；本版新增 10 个工具、文档工具总数 192，未重启时旧进程看不到新工具，也可能仍返回 `Unsupported command`。
+2. **完全退出并重启 DSH**（菜单退出或 `Cmd+Q`/关闭进程，不是刷新页面）：DSH 启动时才加载插件代码与工具白名单；本版（v0.5.0）新增 2 个 et 工具（`et.freeze_panes`、`et.set_tab_color`）、文档工具总数 194，未重启时旧进程看不到新工具，也可能仍返回 `Unsupported command`。
 3. 重启后 WPS 侧 `pane.html`/`runtime.html` 的脚本缓存标记已更新为 `20261222-dsh.1`，重新打开 WPS 或重启 WPS 让加载项载入新 `main.js`。Office 侧 `taskpane.js` 与 `assets/office/manifest.xml` 的缓存标记已更新为 `20261222-merge-cells.1`；安装时 manifest 会复制到加载项目录，因此之前注册过 Office 加载项的环境建议重跑一次「一键配置」刷新清单，再关闭并重开 Office 任务窗格。
 4. 文档绑定数据不需要重新绑定；若未注册过 Office 加载项或证书丢失，按面板「一键配置」与信任提示处理。
+
+### 升级（v0.5.0）
+
+- 写入 / 格式化 / 清除类 et 工具现在**必须显式传 `sheetName`**：缺失返回 `ET_SHEET_NAME_REQUIRED`，不再静默写当前活动表。批量工具可传顶层 `sheetName` 或在每个 block / item 自带。
+- `et.write_range` / `et.write_blocks` 新增 `forceText`：开启后把文本型值以文本格式写入，避免宿主把 `"2025-12-31"`、`"1-5"`、`"2026E"` 静默转成日期序列值 / 数字。默认模式行为不变（宿主仍会转换，且既有写入回读校验会把这种转换判为不一致并报 `WRITE_NOT_APPLIED`），`forceText` 是消除该问题的手段。
+- `et.format_range_batch` 新增 `verifyFormats`：开启后逐项回读比对格式并在结果中标记 `formatVerified` / `formatMismatch` / `formatUnverifiedFields`。
+- 升级需**完全退出并重启 DSH**（WPS 加载项缓存标记同批更新）。
 
 ### 换机器要改什么
 
@@ -169,20 +174,28 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 
 ## 工具
 
-登记进 DSH 对话的文档工具共 192 个，按 `documentTools.js` 里的 `ALLOWED` 白名单放行，全部以 `connector_suite_` 前缀注册。白名单只收录两侧加载项里真的有 `command.toolName` 分支的能力：宣告了但没有处理器的工具一旦登记，DSH 里能调到、发到加载项必抛 `Unsupported command`，所以不放行。
+登记进 DSH 对话的文档工具共 194 个，按 `documentTools.js` 里的 `ALLOWED` 白名单放行，全部以 `connector_suite_` 前缀注册。白名单只收录两侧加载项里真的有 `command.toolName` 分支的能力：宣告了但没有处理器的工具一旦登记，DSH 里能调到、发到加载项必抛 `Unsupported command`，所以不放行。
 
 | 族 | 数量 | 例子 |
 |---|---|---|
-| `connector_suite_et_*` WPS 表格 | 30 | `connector_suite_et_read_range` `connector_suite_et_write_blocks` `connector_suite_et_format_range` |
+| `connector_suite_et_*` WPS 表格 | 32 | `connector_suite_et_read_range` `connector_suite_et_write_blocks` `connector_suite_et_format_range` `connector_suite_et_freeze_panes` `connector_suite_et_set_tab_color` |
 | `connector_suite_wpp_*` WPS 文字 | 92 | `connector_suite_wpp_read_document_text` `connector_suite_wpp_insert_text` `connector_suite_wpp_apply_style` |
-| `connector_suite_excel_*` Excel | 34 | `connector_suite_excel_read_range` `connector_suite_excel_write_blocks` `connector_suite_excel_format_range` |
-| `connector_suite_word_*` Word | 34 | `connector_suite_word_read_tables` `connector_suite_word_insert_text` `connector_suite_word_format_paragraphs` |
+| `connector_suite_excel_*` Excel | 35 | `connector_suite_excel_read_range` `connector_suite_excel_write_blocks` `connector_suite_excel_format_range` |
+| `connector_suite_word_*` Word | 35 | `connector_suite_word_read_tables` `connector_suite_word_insert_text` `connector_suite_word_format_paragraphs` |
 | `connector_suite_*` 插件自带 | 6 | `connector_suite_list_documents` `connector_suite_bind_document` |
 
-随包的两份工具定义（`assets/shared/toolSchemas.js` 141 条、`officeToolSchemas.js` 98 条，共 239 条）比白名单多 49 条，分两类，都不放行：
+随包的两份工具定义（`assets/shared/toolSchemas.js` 143 条、`officeToolSchemas.js` 100 条，共 243 条）比白名单多 49 条，分两类，都不放行：
 
 - **加载项没有实现**：表格格式模板的保存 / 列出 / 应用 / 删除（`wpp.*` 与 `word.*` 各 4 条）、`word.capture_table_format`、`wpp.apply_table_settings`。
-- **面板与同步编排**：`office.*` 25 条（项目 / 线程绑定、Excel↔Word 数据源与表同步、Agent 指令收发）和 `wps.*` 13 条（`wps.batch`、`wps.open_pane`、`wps.save_binding` 等）。这些由 DSH 侧发起，加载项面板不做入口。
+- **面板与同步编排**：`office.*` 25 条（项目 / 线程绑定、Excel↔Word 数据源与表同步、Agent 指令收发）和 `wps.*` 14 条（`wps.batch`、`wps.open_pane`、`wps.save_binding` 等）。这些由 DSH 侧发起，加载项面板不做入口。
+
+**v0.5.0 新增（et 族）。** 新增 `et.freeze_panes`（冻结 / 取消冻结窗格；冻结是窗口级属性，**只对当前活动表生效**，传入非活动表 `sheetName` 返回 `ET_FREEZE_REQUIRES_ACTIVE_SHEET`，不会静默切表；`clear: true` 取消冻结；`rows` 与 `columns` 同时为 0 返回 `INVALID_ARGUMENT`）与 `et.set_tab_color`（设置 / 清除工作表标签颜色；`clear: true` 或 `color` 为空 / `"none"` 表示清除；`color` 必须是 `#RRGGBB`）。
+
+`et.write_range` 与 `et.write_blocks` 新增可选 `forceText`：开启后把文本型值以文本格式写入，避免宿主把 `"2025-12-31"`、`"1-5"`、`"2026E"` 静默转成日期序列值 / 数字；与 `numberFormats` 互斥（同传报 `INVALID_ARGUMENT`），不影响 `formulas` / `formulaRanges`。默认模式行为不变：宿主仍会转换，且既有写入回读校验会把这种转换判为不一致并报 `WRITE_NOT_APPLIED`，`forceText` 是消除该问题的手段。`et.write_blocks` 的 `forceText` / `sheetName` 可在顶层与每个 block 各自带：block 自身值优先于顶层，顶层值会下发给未自带值的 block。
+
+`et.format_range_batch` 新增可选 `verifyFormats`（默认 false）：开启后逐项回读比对格式，每个 item 结果会带 `formatVerified`、`formatMismatch`（`[{field, expected, actual}]`）、`formatUnverifiedFields`（本工具无法可靠回读的字段，如 underline / indent* / rowHeight / columnWidth / border / borderColor / autofit），以及定位工作表/区域整体失败时的 `formatVerifyError`（单个字段读回失败则以 `actual: null` 的 mismatch 条目呈现）；验证失败不等于应用失败，item 的 `ok` 仍按应用结果判定。
+
+**sheetName 必填（v0.5.0 起）。** 写入 / 格式化 / 清除类 et 工具（`et.write_range`、`et.write_blocks`、`et.format_range`、`et.format_range_batch`、`et.clear_range`、`et.merge_cells`、`et.unmerge_cells`、`et.insert_range`、`et.delete_range`、`et.group_rows`、`et.ungroup_rows`、`et.insert_picture`、`et.insert_shape`、`et.create_chart`、`et.delete_sheet_overlays`、`et.set_tab_color`）现在**必须显式传 `sheetName`**，不会静默回退到当前活动表；缺失返回 `ET_SHEET_NAME_REQUIRED`（批量工具可传顶层 `sheetName` 或在每个 block / item 自带）。前置校验由加载项侧完成，schema 的 `required` 不含 `sheetName`。
 
 **合并单元格工具（v0.3.9 补齐）。** 四端各补齐三件套：`et.merge_cells` / `et.unmerge_cells` / `et.read_merged_cells`、`wpp.merge_table_cells` / `wpp.unmerge_table_cells` / `wpp.read_merged_cells`（后两件套中 `read_merged_cells` 与 `apply_merged_cells` 由旧版升级，`unmerge_table_cells` 为新增）、`excel.merge_cells` / `excel.unmerge_cells` / `excel.read_merged_cells`、`word.merge_table_cells` / `word.unmerge_table_cells` / `word.read_merged_cells`（DSH 注册名把点换成下划线并加 `connector_suite_` 前缀）。旧工具 `et.format_range`、`excel.format_range` 的 `merge` / `unmerge` 参数和 `wpp.merge_table_cells` / `wpp.apply_merged_cells` 继续兼容。约定：WPS 表格 ET、WPS 文字 WPP 与 Excel 的表格坐标对用户为 1-based（返回 `indexBase: 1`）；Word 保持其原有 0-based 索引（返回 `indexBase: 0`）。合并前检查与其他合并区的部分重叠并返回 `MERGE_OVERLAP`（不静默破坏）；Excel 合并多个非空单元格默认拒绝（`MERGE_WOULD_DISCARD_VALUES`），传 `allowDataLoss: true` 才丢弃并列出 `discardedCells`；WPS 文字与 Word 保留左上角值与既有单元格内容，合并前读取 `beforeTexts`，合并后回读 `mergedText`（Word）并列出缺失的 `missingTexts`、以 `contentPreserved` 标记是否保留。WPS 表格切穿已有合并区去合并返回 `UNMERGE_PARTIAL_REGION`；Excel/Word 部分切穿按原合并区边界拒绝并逐项报错（Excel 报 `UNMERGE_PARTIAL_REGION`，Word 对部分切穿返回含 error 的逐项结果且 `verified: false`）。合并后通过宿主原生读回（ET `MergeArea`、WPP OOXML、Excel `getMergedAreasOrNullObject`、Word OOXML）确认；Excel 需 ExcelApi 1.13，旧宿主不支持时返回 `HOST_UNSUPPORTED`。`read_merged_cells` 在当前范围内列出完整合并区，并在结果中给出 `partial` / `partialCount` / `partialMergedCells` 标记超出当前扫描范围的合并区。**未在四个真实宿主上验证**（本次仅 Node mock 自动化测试），首次使用请在小样例副本上按宿主分别复验。
 
@@ -253,12 +266,12 @@ DSH 派出的子智能体是独立会话（会话号与主对话不同），但�
 | `setupTool.js` | 配置工具 |
 | `statusTool.js` | 状态查询工具 |
 | `bindTools.js` | 列文档 / 绑定 / 解绑工具 |
-| `documentTools.js` | 192 个文档工具的登记与撞名跳过 |
+| `documentTools.js` | 194 个文档工具的登记与撞名跳过 |
 | `paneRoutes.js` | 侧边栏面板接口 |
 | `client.js` | 侧边栏面板前端 |
 | `skills/` | 三个独立技能：`connector-suite-dsh` / `connector-suite-dsh-wps` / `connector-suite-dsh-office` |
-| `assets/shared/toolSchemas.js` | 141 条 WPS 工具定义（随包分发） |
-| `assets/shared/officeToolSchemas.js` | 98 条 Office 工具定义（随包分发） |
+| `assets/shared/toolSchemas.js` | 143 条 WPS 工具定义（随包分发） |
+| `assets/shared/officeToolSchemas.js` | 100 条 Office 工具定义（随包分发） |
 | `assets/office/manifest.xml` | Office 加载项清单模板 |
 | `assets/office-addin/` | Office 加载项任务窗格页面（`taskpane.html/js/css` 等） |
 
