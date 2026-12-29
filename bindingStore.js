@@ -506,7 +506,7 @@ export async function acquireDocumentLock(store, session, actor = {}, demand = {
       reject(busyError(store, key, effDemand, holderThreadId, { waitedMs: Date.now() - waiter.enqueuedAt, position }));
       cleanupIfEmpty(store, key);
     }, waitMsEff);
-    waiter.timer.unref?.();
+    // A pending lock request is active work: keep the event loop alive until it settles.
     // 阻塞授权到期检查：TTL 收回持有者的锁时应立刻把排队的等待者放进来，而不是干等下一次触碰。
     const scheduleExpiryCheck = () => {
       const current = lockEntry(store, key);
@@ -519,7 +519,7 @@ export async function acquireDocumentLock(store, session, actor = {}, demand = {
         runGrantPass(store, key);
         if (entry.waiters.includes(waiter)) scheduleExpiryCheck();
       }, Math.max(soonest - Date.now() + 2, 1));
-      waiter.expiryTimer.unref?.();
+      // Expiry can grant an active waiter even when no other I/O is pending.
     };
     scheduleExpiryCheck();
     entry.waiters.push(waiter);
