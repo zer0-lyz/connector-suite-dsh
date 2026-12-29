@@ -266,12 +266,13 @@ window.__ModuleLoader__.load({
     // ---------- 图标 ----------
     function PanelIcon(props) {
       const size = (props && props.size) || 18;
-      // Office 原版品牌语汇：朱红双层方框；底色跟随 DSH 原生主题。
-      // DSH 采用微圆角与更稳的细线比例，让 16–24px 尺寸保持清晰。
+      // 保留双层方框图案，沿用 DSH 原生图标配色与亮暗主题。
+      const stroke = props?.active ? BRAND : 'currentColor';
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
-        h('rect', { x: 1, y: 1, width: 22, height: 22, rx: 4.5, fill: LAYER }),
-        h('rect', { x: 4.35, y: 4.35, width: 15.3, height: 15.3, rx: 1, stroke: '#E63516', strokeWidth: 2.1 }),
-        h('rect', { x: 9, y: 9, width: 6, height: 6, rx: 0.5, stroke: '#E63516', strokeWidth: 2.0 }));
+        // Header uses a themed tile; the navigation rail already owns its background.
+        props?.header && h('rect', { x: 1, y: 1, width: 22, height: 22, rx: 4.5, fill: LAYER }),
+        h('rect', { x: 4.35, y: 4.35, width: 15.3, height: 15.3, rx: 1, stroke, strokeWidth: 2.1 }),
+        h('rect', { x: 9, y: 9, width: 6, height: 6, rx: 0.5, stroke, strokeWidth: 2.0 }));
     }
 
     // ---------- 一键配置 ----------
@@ -711,7 +712,7 @@ window.__ModuleLoader__.load({
         toast && h('div', { role: toast.kind === 'danger' ? 'alert' : 'status', style: { ...S.toast, background: toast.kind === 'danger' ? BAD : toast.kind === 'ok' ? OK : BRAND } }, toast.msg),
 
         h('div', { style: S.head },
-          h('span', { style: S.headerIcon }, h(PanelIcon, { active: true, size: 26 })),
+          h('span', { style: S.headerIcon }, h(PanelIcon, { active: true, size: 26, header: true })),
           h('div', { style: S.headerText },
             h('span', { style: S.title }, 'Connector Suite'),
             status && status.version && h('span', { style: S.version }, 'v' + status.version)),
