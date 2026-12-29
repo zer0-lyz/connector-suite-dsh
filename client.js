@@ -147,6 +147,52 @@ window.__ModuleLoader__.load({
       toast: { ...S.toast, maxWidth: 'min(240px, 90%)', overflowWrap: 'anywhere' },
     });
 
+    // Codex-inspired hierarchy: quiet monochrome chrome, semantic status only.
+    const INK = 'var(--dsw-alias-label-primary,#24272d)';
+    const PANEL_BG = 'var(--dsw-alias-bg-layer-1,#f5f6f8)';
+    const PRIMARY_TEXT = 'var(--dsw-alias-bg-layer-1,#f5f6f8)';
+    Object.assign(S, {
+      root: { ...S.root, padding: '8px 10px 14px', fontSize: 12, lineHeight: 1.45 },
+      head: { ...S.head, gap: 6, marginBottom: 7 },
+      headerIcon: { ...S.headerIcon, width: 24, height: 25, color: INK },
+      headerText: { ...S.headerText, columnGap: 6 },
+      title: { ...S.title, fontSize: 14, fontWeight: 600, letterSpacing: '-.02em' },
+      version: { ...S.version, fontSize: 10.5, color: MUTED },
+      iconBtn: { ...S.iconBtn, border: 'none', background: 'transparent', width: 26, height: 26, color: MUTED },
+      section: { ...S.section, borderTop: 'none', marginTop: 12, paddingTop: 0 },
+      sectionLabel: { ...S.sectionLabel, fontWeight: 600, fontSize: 12, marginBottom: 4, columnGap: 5 },
+      count: { ...S.count, borderRadius: 4, fontSize: 10.5, padding: '1px 5px' },
+      hint: { ...S.hint, fontSize: 11.5, lineHeight: 1.45 },
+      // A single compact status strip, equal width cells, wraps safely.
+      bridgeRow: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(100px,1fr))', gap: 2, background: PANEL_BG, border:'none', borderRadius: 8, overflow:'hidden' },
+      bridgeItem: { ...S.bridgeItem, minWidth:0, border:'none',borderRadius:0,background:PANEL_BG,padding:'7px 8px',gap:5 },
+      bridgeLabel: { ...S.bridgeLabel, fontWeight:500, fontSize:12 },
+      // Project / thread are visually one row, wrapping only when useful.
+      contextCard: { display:'flex',alignItems:'baseline',flexWrap:'wrap',gap:'3px 8px',padding:'6px 8px',background:PANEL_BG,borderRadius:6,minWidth:0 },
+      contextLabel: { ...S.contextLabel, marginBottom:0, fontSize:11, flexShrink:0 },
+      contextTitle: { ...S.contextTitle, fontSize:12,fontWeight:600,flex:'1 1 130px',minWidth:0 },
+      // Native list rows: document icon, name, status and actions without cards.
+      row: { ...S.row, border:'none',borderBottom:'none',borderRadius:6,padding:'5px 2px',marginBottom:1,gap:3 },
+      docTop: { ...S.docTop, gap:7, alignItems:'flex-start' },
+      docIcon: { ...S.docIcon, width:23,height:25,background:'transparent',borderRadius:0,color:MUTED },
+      docName: { ...S.docName,fontWeight:550,fontSize:12,lineHeight:1.4 },
+      docBottom: { ...S.docBottom,marginTop:3,gap:'3px 5px' },
+      docMeta: { ...S.docMeta, gap:4 },
+      docActions: { ...S.docActions, gap:4 },
+      tag: { ...S.tag, fontSize:10.5,lineHeight:'18px',borderRadius:4,padding:'0 5px',background:PANEL_BG,color:MUTED },
+      badge: { ...S.badge, fontSize:10.5,borderRadius:4,padding:'0 5px',fontWeight:500,background:PANEL_BG,color:OK },
+      badgeSoft: { ...S.badgeSoft, color:MUTED,background:PANEL_BG },
+      btnPrimary: { ...S.btnPrimary,background:INK,color:PRIMARY_TEXT,border:'1px solid '+INK,borderRadius:6,fontSize:11.5,padding:'3px 9px',minHeight:24,fontWeight:550 },
+      btn: { ...S.btn,fontSize:11.5,background:'transparent',border:'1px solid '+BORDER,borderRadius:6,padding:'3px 7px' },
+      btnGhost: { ...S.btnGhost,fontSize:11.5,border:'1px solid transparent',background:'transparent',padding:'3px 6px',color:MUTED },
+      disclosure:{ ...S.disclosure, padding:'3px 0',fontSize:12,fontWeight:600 },
+      empty:{ padding:'3px 0 2px',fontSize:11.5,color:MUTED,lineHeight:1.5,border:'none',borderRadius:0 },
+      inheritedRow:{ ...S.inheritedRow, flex:'1 0 100%',fontSize:11,marginTop:2,padding:'3px 5px',background:PANEL_BG },
+      statRow:{ ...S.statRow,padding:'4px 0',gap:6 },
+      statName:{ ...S.statName,fontSize:11.5,width:74 },
+      statNote:{ ...S.statNote,fontSize:11.5 }
+    });
+
     const HOST_LABEL = { et: 'WPS 表格', wpp: 'WPS 文字', excel: 'Excel', word: 'Word' };
     function hostLabel(host) {
       const key = String(host || '').split('.')[0].toLowerCase();
@@ -167,7 +213,7 @@ window.__ModuleLoader__.load({
     }
     function DocIcon({ host }) {
       const sheet = /^(et|excel)(?:\.|$)/i.test(String(host || ''));
-      return h('span', { style: { ...S.docIcon, color: sheet ? OK : BRAND }, 'aria-hidden': true },
+      return h('span', { style: { ...S.docIcon, color: MUTED }, 'aria-hidden': true },
         h('svg', { width: 20, height: 22, viewBox: '0 0 24 26', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' },
           h('path', { d: 'M5.5 2.5H14l5 5V23a1.5 1.5 0 0 1-1.5 1.5h-12A1.5 1.5 0 0 1 4 23V4A1.5 1.5 0 0 1 5.5 2.5z M14 2.5V8h5' }),
           sheet ? h('path', { d: 'M8 12h7v8H8z M8 16h7 M11.5 12v8' }) : h('path', { d: 'M8 13h7 M8 16.5h7 M8 20h5' })));
@@ -175,7 +221,7 @@ window.__ModuleLoader__.load({
     function DocumentCard({ doc, fallback, statusTag, action, inherited }) {
       const label = documentLabel(doc, fallback);
       return h('div', {
-        style: inherited ? { ...S.row, paddingLeft: 14, borderLeft: '2px solid ' + BRAND } : S.row,
+        style: inherited ? { ...S.row, paddingLeft: 14, borderLeft: 'none' } : S.row,
         class: inherited ? INHERITED_CLASS : undefined,
         className: inherited ? INHERITED_CLASS : undefined,
         'data-cs-document-card': 'true',
@@ -279,10 +325,9 @@ window.__ModuleLoader__.load({
     function PanelIcon(props) {
       const size = (props && props.size) || 18;
       // 保留双层方框图案，沿用 DSH 原生图标配色与亮暗主题。
-      const stroke = props?.active ? BRAND : 'currentColor';
+      const stroke = props?.header ? INK : props?.active ? BRAND : 'currentColor';
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
-        // Header uses a themed tile; the navigation rail already owns its background.
-        props?.header && h('rect', { x: 1, y: 1, width: 22, height: 22, rx: 4.5, fill: LAYER }),
+        // Header and navigation glyph share the transparent double frame.
         h('rect', { x: 4.35, y: 4.35, width: 15.3, height: 15.3, rx: 1, stroke, strokeWidth: 2.1 }),
         h('rect', { x: 9, y: 9, width: 6, height: 6, rx: 0.5, stroke, strokeWidth: 2.0 }));
     }
@@ -760,7 +805,7 @@ window.__ModuleLoader__.load({
         threadId && h('div', { style: S.section },
           h('div', { style: S.sectionLabel }, '当前对话'),
           identity ? h('div', { style: S.contextCard },
-            h('div', { style: S.contextLabel }, identity.projectName || identity.projectId || '未知项目'),
+            h('div', { style: S.contextLabel }, (identity.projectName || identity.projectId || '未知项目') + ' ›'),
             h('div', { style: S.contextTitle }, identity.threadTitle || identity.threadId || '未知对话'),
             // 子智能体面板：身份字段来自 /pane/documents 响应里 resolveThreadIdentity 的全量透传。
             // inherited 不存在或为 false 时这里渲染 null，行和空白都不留。
@@ -773,7 +818,7 @@ window.__ModuleLoader__.load({
         // Current bindings first: distinguish offline records from usable documents.
         threadId && h('div', { style: S.section },
           h(SectionHeading, { text: '当前对话绑定总览', count: bindings.length, note: bindings.length ? onlineBindings + ' 个已打开' : undefined }),
-          bindings.length === 0 && h('div', { style: S.empty }, '当前对话还没有绑定任何文档。从下方打开的文档中选择绑定。'),
+          bindings.length === 0 && h('div', { style: S.empty }, '暂无绑定文档 · 可从下方选择绑定。'),
           bindings.map((b) => h(DocumentCard, {
             key: b.host + ':' + b.documentKey,
             doc: b,
@@ -790,7 +835,7 @@ window.__ModuleLoader__.load({
         h('div', { style: S.section },
           h(SectionHeading, { text: '打开着的文档', count: threadId ? openDocuments.length : undefined, note: availableCount ? availableCount + ' 个可绑定' : undefined }),
           openDocuments.length === 0 && h('div', { style: S.empty },
-            threadId ? '暂无其他打开的文档。打开 WPS 或 Office 文档后可在这里绑定。' : '打开对话后才会列出文档。'),
+            threadId ? '暂无其他打开的文档 · 打开 WPS 或 Office 后即可绑定。' : '打开对话后才会列出文档。'),
           openDocuments.map((d) => {
             const statusTag = d.claimedOwnership === 'other-thread'
               ? h('span', { style: S.badgeWarn, title: d.ownerThreadLabel ? '绑定在对话：' + d.ownerThreadLabel : '' },
@@ -827,7 +872,7 @@ window.__ModuleLoader__.load({
           })),
 
         h('div', { style: { ...S.hint, marginTop: 6 } },
-          '绑定后，在这个对话里直接说「读一下 A1 到 B10」就能操作文档。'),
+          '绑定后，可在当前对话中直接读取或编辑文档。'),
 
         !setupNeedsAction && setupCard());
     }
