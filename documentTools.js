@@ -99,12 +99,51 @@ const ROUTING_FIELDS = [
   'documentRole', 'bindingId', 'documentKey', 'binding',
 ];
 
+// Some DSH/provider schema transports strip nested array items before the
+// registered tool is invoked. A JSON string alternative preserves exact matrices
+// without guessing dimensions or weakening the existing document/overwrite guards.
+function decodeMatrixFields(input, fields, label) {
+  const normalized = { ...input };
+  for (const field of fields) {
+    const jsonField = field + 'Json';
+    if (normalized[jsonField] === undefined) {
+      const matrix = normalized[field];
+      if (matrix != null && (!Array.isArray(matrix) || !matrix.length || matrix.some(row => !Array.isArray(row) || !row.length))) {
+        throw new Error(`${label}.${field} must be a non-empty two-dimensional matrix with non-empty rows; use ${jsonField} if the model drops nested items.`);
+      }
+      continue;
+    }
+    if (normalized[field] !== undefined) throw new Error(`${label} requires either ${field} or ${jsonField}, not both.`);
+    const raw = normalized[jsonField];
+    if (typeof raw !== 'string' || raw.length > 4000000) throw new Error(`${label}.${jsonField} must be a JSON string of at most 4000000 characters.`);
+    let matrix;
+    try { matrix = JSON.parse(raw); } catch { throw new Error(`${label}.${jsonField} is invalid JSON.`); }
+    const columns = Array.isArray(matrix?.[0]) ? matrix[0].length : 0;
+    const scalar = value => value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value));
+    if (!Array.isArray(matrix) || !matrix.length || !columns || !matrix.every(row => Array.isArray(row) && row.length === columns && row.every(scalar))) {
+      throw new Error(`${label}.${jsonField} must encode a rectangular two-dimensional scalar matrix; for A1 use [["value"]].`);
+    }
+    normalized[field] = matrix;
+    delete normalized[jsonField];
+  }
+  if (Array.isArray(normalized.formulaRanges)) normalized.formulaRanges = normalized.formulaRanges.map((range, i) => decodeMatrixFields(range, ['formulas'], `${label}.formulaRanges[${i}]`));
+  return normalized;
+}
+function normalizeDocumentMatrixInput(toolName, input) {
+  if (toolName === 'excel.write_range' || toolName === 'et.write_range') return decodeMatrixFields(input, ['values','formulas','numberFormats'], toolName);
+  if ((toolName === 'excel.write_blocks' || toolName === 'et.write_blocks') && Array.isArray(input.blocks)) {
+    return { ...input, blocks: input.blocks.map((block, i) => decodeMatrixFields(block, ['values','formulas','numberFormats'], `blocks[${i}]`)) };
+  }
+  if (toolName === 'et.verify_range') return decodeMatrixFields(input, ['expectedValues','expectedFormulas'], toolName);
+  return input;
+}
+
 async function callTool(toolName, input, exec, runner, ctx, call = {}) {
   // 模型输入不能决定身份或绑定范围；sessionId 是明确选择文档的业务参数。
   const safeInput = { ...(input || {}) };
   for (const field of ROUTING_FIELDS) delete safeInput[field];
   const identity = call.identity = await resolveThreadIdentity(ctx, threadIdOf(exec), undefined, lineageHintOf(exec));
-  const result = await runner(toolName, safeInput, { identity });
+  const result = await runner(toolName, normalizeDocumentMatrixInput(toolName, safeInput), { identity });
   // verify_range uses ok for the verification verdict, not execution status.
   const verificationVerdict = toolName === 'et.verify_range'
     && !result?.error && result?.checks && typeof result.formulaErrorCount === 'number';

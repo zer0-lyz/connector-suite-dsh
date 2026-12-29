@@ -246,15 +246,22 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
     }
 
     if (path === '/pane/documents' && method === 'POST') {
-      const declaredThreadId = requireThreadId(await readJson(request));
+      const body = await readJson(request);
+      const declaredThreadId = requireThreadId(body);
       // 目录仅核对声明的对话与项目关系，不证明请求来自该对话。
       const resolved = await resolveThreadIdentity(dshContext, declaredThreadId, request.signal);
       // 面板挂在子智能体会话上时，按它继承的根对话列出绑定。
       const threadId = resolved.rootThreadId || declaredThreadId;
       // 对话标题从 DSH 目录补，用来显示"被哪个对话绑定"；目录读不到时只显示对话号。
       const catalog = await readDeepseekCatalog(dshContext, request.signal).catch(() => null);
-      const result = await listDocuments({ threadId, identity: paneIdentity(resolved), claimedProjectId: resolved.projectId, catalog });
-      return json(200, { ...result, identity: { ...resolved, source: 'pane-request+catalog', trusted: true } });
+      const identity = paneIdentity(resolved);
+      const result = await listDocuments({ threadId, identity, claimedProjectId: resolved.projectId, catalog });
+      // A combined read uses the same already-validated root identity and the
+      // same catalog. Legacy callers still get the exact original response.
+      const bindingSummary = body.includeBindings === true
+        ? await listThreadBindings({ threadId, identity, catalog }).catch(() => null)
+        : null;
+      return json(200, { ...result, ...(Array.isArray(bindingSummary?.bindings) ? { bindings: bindingSummary.bindings } : {}), identity: { ...resolved, source: 'pane-request+catalog', trusted: true } });
     }
 
     if (path === '/pane/bindings' && method === 'POST') {

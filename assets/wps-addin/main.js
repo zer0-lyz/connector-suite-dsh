@@ -7,8 +7,8 @@ function resolveWpsConnectorBridgeUrl() {
   }
   return origin;
 }
-const WPS_CONNECTOR_CLIENT_VERSION = "0.4.7";
-const WPS_CONNECTOR_CLIENT_BUILD = "2026.12.28-dsh.2";
+const WPS_CONNECTOR_CLIENT_VERSION = "0.4.8";
+const WPS_CONNECTOR_CLIENT_BUILD = "2026.12.29-dsh.4";
 const WPS_CONNECTOR_SELECTION_PREVIEW_CELL_LIMIT = 256;
 const WPS_CONNECTOR_ET_DISPLAY_TEXT_CELL_LIMIT = 256;
 const WPS_CONNECTOR_ET_SOURCE_MAX_CELLS = 100000;
@@ -72,6 +72,7 @@ let wpsConnectorStartPromise = null;
 let wpsConnectorAutoStartTimer = null;
 let wpsConnectorAutoStartScheduled = false;
 let wpsConnectorLastIdentityRefreshAt = 0;
+let wpsConnectorReconciledHeartbeatAt = new Map();
 let wpsConnectorReconcileTimer = null;
 let wpsConnectorReconcileInFlight = false;
 let wpsConnectorKnownHost = "";
@@ -374,8 +375,8 @@ function wpsConnectorRangeShape(range, values) {
 }
 function wpsConnectorEtAssertReadLimit(shape, input = {}) {
   const requested = Number(input.maxCellCount);
-  const limit = Number.isFinite(requested) && requested > 0 ? requested : 0;
-  if (!limit || shape.cellCount <= limit) return;
+  const limit = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), WPS_CONNECTOR_ET_SOURCE_MAX_CELLS) : WPS_CONNECTOR_ET_SOURCE_MAX_CELLS;
+  if (shape.cellCount <= limit) return;
   wpsConnectorFail(
     "ET_RANGE_TOO_LARGE",
     `当前选区有 ${shape.cellCount} 个单元格，超过安全上限 ${limit}，为避免 WPS 卡死已停止读取。请缩小选区后重试。`,
@@ -391,17 +392,20 @@ async function wpsConnectorEtReadValues(sheet, range, shape, input = {}) {
   const requestedChunkRows = Number(input.chunkRows);
   const chunkRows = Number.isFinite(requestedChunkRows) && requestedChunkRows > 0
     ? Math.max(1, Math.floor(requestedChunkRows))
-    : 0;
+    : (shape.cellCount > 25000 ? Math.max(1, Math.floor(20000 / shape.columnCount)) : 0);
   if (!chunkRows || shape.rowCount <= chunkRows) return wpsConnectorNormalizeValues(wpsConnectorMember(range, "Value2"));
   const values = [];
   for (let rowStart = 0; rowStart < shape.rowCount; rowStart += chunkRows) {
     const rowEnd = Math.min(shape.rowCount - 1, rowStart + chunkRows - 1);
     const chunkAddress = wpsConnectorEtReadChunkAddress(shape, rowStart, rowEnd);
     const chunkRange = sheet.Range(chunkAddress);
-    const chunk = wpsConnectorNormalizeValues(wpsConnectorMember(chunkRange, "Value2"));
-    for (let index = 0; index <= rowEnd - rowStart; index += 1) {
-      values.push(Array.isArray(chunk[index]) ? chunk[index].slice(0, shape.columnCount) : []);
+    const chunk = wpsConnectorEtTryMatrix(wpsConnectorMember(chunkRange, "Value2"), { rowCount: rowEnd - rowStart + 1, columnCount: shape.columnCount });
+    if (!chunk) {
+      const full = wpsConnectorEtTryMatrix(wpsConnectorMember(range, "Value2"), shape);
+      if (!full) wpsConnectorFail("ET_READ_MATRIX_UNAVAILABLE", "Host did not return the requested complete range matrix. Split into smaller explicit ranges.", { address: input.address });
+      return full;
     }
+    for (const row of chunk) values.push(row);
     if (rowEnd < shape.rowCount - 1) await new Promise((resolve) => setTimeout(resolve, 0));
   }
   return values;
@@ -582,11 +586,11 @@ function wpsConnectorEtCellCoordinatesMatch(cell, row, column) {
   if (!Number.isFinite(actualRow) || !Number.isFinite(actualColumn)) return true;
   return actualRow === row && actualColumn === column;
 }
-function wpsConnectorEtCellAt(range, row, column, worksheet = null) {
+function wpsConnectorEtCellAt(range, row, column, worksheet = null, origin = null) {
   const relativeRow = Math.max(1, Number(row) || 1);
   const relativeColumn = Math.max(1, Number(column) || 1);
-  const startRow = Number(wpsConnectorMember(range, "Row")) || 1;
-  const startColumn = Number(wpsConnectorMember(range, "Column")) || 1;
+  const startRow = origin?.startRow || Number(wpsConnectorMember(range, "Row")) || 1;
+  const startColumn = origin?.startColumn || Number(wpsConnectorMember(range, "Column")) || 1;
   const absoluteRow = startRow + relativeRow - 1;
   const absoluteColumn = startColumn + relativeColumn - 1;
   const absoluteAddress = wpsConnectorA1(absoluteRow, absoluteColumn);
@@ -1335,6 +1339,14 @@ async function wpsConnectorReconcile() {
     if (error?.code !== "ROUTE_NOT_FOUND" && error?.httpStatus !== 404) throw error;
     return null;
   }
+  // A new server explicitly acknowledges which sessions were refreshed by
+  // reconcile. Skip redundant per-document heartbeats while that ack is fresh.
+  // A legacy server, rejected session or failed reconcile keeps normal heartbeats.
+  if (json?.reconcileHeartbeat === true) {
+    const at = Date.now();
+    wpsConnectorReconciledHeartbeatAt = new Map((json.sessions || []).filter(session => wpsConnectorOpenSessionIds.includes(session.sessionId)).map(session => [session.sessionId, at]));
+  } else wpsConnectorReconciledHeartbeatAt.clear();
+  if (wpsConnectorStarted && wpsConnectorOpenSessionIds.some(id => !wpsConnectorPollInFlightSessions.has(id))) wpsConnectorSchedulePoll(WPS_CONNECTOR_POLL_WAKE_DELAY_MS, { explicit: true });
   // 用户切了标签页以后，"当前活跃文档"会变。活跃文档决定命令发到哪个会话，
   // 所以这里按服务端返回的清单重新认一次活跃文档的会话号。
   const active = wpsConnectorScope();
@@ -1511,8 +1523,8 @@ function wpsConnectorNormalizeValues(values) {
 }
 function wpsConnectorRequireMatrix(value, field) {
   if (value === undefined || value === null) return null;
-  if (!Array.isArray(value) || !value.every((row) => Array.isArray(row))) {
-    wpsConnectorFail("INVALID_ARGUMENT", String(field) + " must be a two-dimensional array.", { field, expected: "array[]", valueType: Array.isArray(value) ? "array" : typeof value });
+  if (!Array.isArray(value) || !value.length || !value.every((row) => Array.isArray(row) && row.length > 0)) {
+    wpsConnectorFail("INVALID_ARGUMENT", String(field) + " must be a non-empty two-dimensional array with non-empty rows.", { field, expected: "array[]", valueType: Array.isArray(value) ? "array" : typeof value });
   }
   return value;
 }
@@ -2202,8 +2214,11 @@ function wpsConnectorEtDeleteWorksheet(input = {}) {
 async function wpsConnectorEtReadRange(input = {}) {
   const { sheet, range, address } = wpsConnectorRange(input);
   const shape = wpsConnectorRangeShape(range);
+  if (input.metadataOnly === true) return { host: "et", sheetName: String(wpsConnectorMember(sheet, "Name") || input.sheetName || ""), address, rowCount: shape.rowCount, columnCount: shape.columnCount, metadataOnly: true };
   wpsConnectorEtAssertReadLimit(shape, input);
+  const valueReadStarted = Date.now();
   const values = await wpsConnectorEtReadValues(sheet, range, shape, input);
+  const valueReadMs = Date.now() - valueReadStarted;
   const requestedDisplayText = input.includeDisplayText === true;
   const allowDisplayTextCellFallback = requestedDisplayText && wpsConnectorCanReadEtDisplayText(shape);
   const bulkDisplayText = requestedDisplayText ? wpsConnectorEtTryMatrix(wpsConnectorMember(range, "Text"), shape) : null;
@@ -2234,16 +2249,19 @@ async function wpsConnectorEtReadRange(input = {}) {
   result.textPreview = wpsConnectorPreviewMeta(includeDisplayText ? displayTextMatrix : values);
   if (includeDisplayText) result.displayText = displayTextMatrix;
   if (requestedDisplayText && !includeDisplayText) result.displayTextSkipped = true;
+  const scanStarted = Date.now();
   try {
     const errorScan = wpsConnectorEtScanFormulaErrors(range, shape, sheet);
-    if (errorScan.skipped) {
-      result.formulaErrorScan = { skipped: true, reason: errorScan.reason, cellCount: errorScan.cellCount, limit: errorScan.limit };
-    } else {
+    result.formulaErrorScan = wpsConnectorEtFormulaErrorScanSummary(errorScan);
+    if (!errorScan.skipped) {
       result.formulaErrors = errorScan.errors;
       result.formulaErrorCount = errorScan.errors.length;
-      result.formulaErrorScan = { skipped: false, cellCount: errorScan.cellCount, limit: errorScan.limit };
     }
-  } catch (error) { result.formulaErrorWarning = error.message; }
+  } catch (error) {
+    result.formulaErrorWarning = error.message;
+    result.formulaErrorScan = { skipped: true, complete: false, reason: error.message };
+  }
+  result.readTiming = { valueReadMs, formulaErrorScanMs: Date.now() - scanStarted };
   if (input.includeFormulas) {
     try { result.formulas = wpsConnectorMember(range, "Formula") || wpsConnectorMember(range, "FormulaLocal"); } catch (error) { result.formulaWarning = error.message; }
   }
@@ -2288,6 +2306,9 @@ async function wpsConnectorEtReadUsedRange(input = {}) {
 }
 const WPS_CONNECTOR_ET_ERROR_TOKENS = new Set(["#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NULL!", "#NUM!", "#GETTING_DATA"]);
 const WPS_CONNECTOR_ET_ERROR_SCAN_CELL_LIMIT = 2000;
+// Native Range.Text may be scalar on WPS: each fallback cell crosses the host bridge.
+// A bounded best-effort read must never block a normal value read for the full command timeout.
+const WPS_CONNECTOR_ET_ERROR_SCAN_BUDGET_MS = 3000;
 function wpsConnectorEtSheetProtection(sheet) {
   const value = wpsConnectorSafeGet(sheet, "ProtectContents");
   if (value === null || value === undefined || value === "") return null;
@@ -2314,26 +2335,49 @@ function wpsConnectorEtCountNonEmptyCells(range) {
   }
   return count;
 }
-// 公式错误在 Value2 上表现为 null，只能逐格读宿主 Text 才能看见。
+// 公式错误可能在 Value2 上表现为 null。优先使用可证明尺寸完整的宿主 Text 矩阵。
+// 对无批量 Text 的宿主限制逐格回退耗时；未检查的单元格必须标明，不得认作无错误。
+function wpsConnectorEtFormulaErrorScanSummary(scan) {
+  const { errors, ...summary } = scan;
+  return summary;
+}
 function wpsConnectorEtScanFormulaErrors(range, shape, worksheet = null, limit = WPS_CONNECTOR_ET_ERROR_SCAN_CELL_LIMIT) {
+  const started = Date.now();
   const cellCount = shape.rowCount * shape.columnCount;
   if (cellCount > limit) {
-    return { skipped: true, reason: `cell count ${cellCount} exceeds the ${limit} cell formula error scan limit`, cellCount, limit, errors: [] };
+    return { skipped: true, complete: false, reason: `cell count ${cellCount} exceeds the ${limit} cell formula error scan limit`, cellCount, limit, examined: 0, unreadable: 0, remaining: cellCount, errors: [] };
   }
   const startRow = Number(wpsConnectorMember(range, "Row")) || 1;
   const startColumn = Number(wpsConnectorMember(range, "Column")) || 1;
   const errors = [];
-  for (let row = 1; row <= shape.rowCount; row += 1) {
+  const matrix = wpsConnectorEtTryMatrix(wpsConnectorSafeGet(range, "Text"), shape);
+  let unreadable = 0;
+  let examined = 0;
+  let budgetExceeded = false;
+  scan: for (let row = 1; row <= shape.rowCount; row += 1) {
     for (let column = 1; column <= shape.columnCount; column += 1) {
-      const cell = wpsConnectorEtCellAt(range, row, column, worksheet);
-      if (!cell) continue;
-      const text = String(wpsConnectorSafeGet(cell, "Text") ?? "").trim();
+      const bulkText = matrix?.[row - 1]?.[column - 1];
+      let cell = null;
+      let raw = bulkText;
+      if (typeof bulkText !== "string") {
+        if (Date.now() - started >= WPS_CONNECTOR_ET_ERROR_SCAN_BUDGET_MS) { budgetExceeded = true; break scan; }
+        cell = wpsConnectorEtCellAt(range, row, column, worksheet, { startRow, startColumn });
+        raw = cell ? wpsConnectorSafeGet(cell, "Text") : null;
+      }
+      examined += 1;
+      if (raw === null || raw === undefined || !["string", "number", "boolean"].includes(typeof raw)) { unreadable += 1; continue; }
+      const text = String(raw).trim();
       if (!text || !WPS_CONNECTOR_ET_ERROR_TOKENS.has(text.toUpperCase())) continue;
-      const formula = String(wpsConnectorSafeGet(cell, "Formula") ?? wpsConnectorSafeGet(cell, "FormulaLocal") ?? "");
+      // Preserve error evidence even if the optional diagnostic Formula cannot be fetched.
+      if (!cell && Date.now() - started < WPS_CONNECTOR_ET_ERROR_SCAN_BUDGET_MS) cell = wpsConnectorEtCellAt(range, row, column, worksheet, { startRow, startColumn });
+      const formula = cell && Date.now() - started < WPS_CONNECTOR_ET_ERROR_SCAN_BUDGET_MS
+        ? String(wpsConnectorSafeGet(cell, "Formula") ?? wpsConnectorSafeGet(cell, "FormulaLocal") ?? "") : "";
       errors.push({ address: wpsConnectorA1(startRow + row - 1, startColumn + column - 1), text, formula });
     }
   }
-  return { skipped: false, reason: "", cellCount, limit, errors };
+  const remaining = cellCount - examined;
+  const complete = remaining === 0 && unreadable === 0;
+  return { skipped: false, complete, reason: budgetExceeded ? "native Text scan time budget exceeded; split into smaller explicit ranges" : unreadable ? "some host Text cells were unreadable" : "", cellCount, limit, errors, examined, unreadable, remaining, elapsedMs: Date.now() - started, ...(complete ? {} : { partial: true }) };
 }
 function wpsConnectorEtOverwritePreview(prepared) {
   const targets = [];
@@ -3285,15 +3329,15 @@ function wpsConnectorEtVerifyRange(input = {}) {
   let formulaErrorScan = null;
   try {
     const scan = wpsConnectorEtScanFormulaErrors(range, shape, sheet);
-    formulaErrorScan = { skipped: scan.skipped, reason: scan.reason, cellCount: scan.cellCount, limit: scan.limit };
+    formulaErrorScan = wpsConnectorEtFormulaErrorScanSummary(scan);
     if (!scan.skipped) {
       for (const item of scan.errors) {
         if (errors.some((existing) => existing.address === item.address)) continue;
         errors.push({ address: item.address, value: item.text, formula: item.formula });
       }
     }
-  } catch (error) { formulaErrorScan = { skipped: true, reason: error.message }; }
-  const checks = { formulaErrors: errors.length === 0 };
+  } catch (error) { formulaErrorScan = { skipped: true, complete: false, reason: error.message }; }
+  const checks = { formulaErrors: formulaErrorScan?.complete === true && errors.length === 0 };
   // 只匹配错误串不足以核对写入：给了期望值/期望公式就逐格比对。
   const expectedValues = input.expectedValues !== undefined ? wpsConnectorRequireMatrix(input.expectedValues, "expectedValues") : null;
   const expectedFormulas = input.expectedFormulas !== undefined ? wpsConnectorRequireMatrix(input.expectedFormulas, "expectedFormulas") : null;
@@ -3305,7 +3349,7 @@ function wpsConnectorEtVerifyRange(input = {}) {
     host: "et",
     sheetName: String(wpsConnectorCall(sheet.Name) || input.sheetName || ""),
     address,
-    ok: errors.length === 0 && valueDiffs.length === 0 && formulaDiffs.length === 0,
+    ok: checks.formulaErrors && valueDiffs.length === 0 && formulaDiffs.length === 0,
     checks,
     formulaErrorCount: errors.length,
     formulaErrors: errors,
@@ -3434,8 +3478,9 @@ function wpsConnectorAddressForCell(cell) {
 function wpsConnectorEtFindCells(input = {}) {
   const sheet = wpsConnectorSheet(input);
   const used = input.address ? wpsConnectorRange(input).range : (sheet.UsedRange || sheet.Range("A1:Z200"));
+  const shape = wpsConnectorRangeShape(used);
+  wpsConnectorEtAssertReadLimit(shape, input);
   const values = wpsConnectorNormalizeValues(wpsConnectorMember(used, "Value2"));
-  const shape = wpsConnectorRangeShape(used, values);
   const query = String(input.query || "");
   const needle = input.matchCase ? query : query.toLowerCase();
   const max = Number(input.maxResults || 50);
@@ -4162,8 +4207,14 @@ function wpsConnectorWppSelectRange(input = {}) {
 
 function wpsConnectorWppNativeToNormalized(model, nativeOffset) {
   const rawOffset = Math.max(0, Number(nativeOffset || 0) - model.contentStart);
-  for (let i = 0; i < model.normalizedToRaw.length; i += 1) if (model.normalizedToRaw[i] >= rawOffset) return i;
-  return model.text.length;
+  let lo = 0;
+  let hi = model.normalizedToRaw.length;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (model.normalizedToRaw[mid] < rawOffset) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < model.normalizedToRaw.length ? lo : model.text.length;
 }
 function wpsConnectorWppRangeDetails(range, options = {}) {
   const model = options.model || wpsConnectorWppTextModel();
@@ -4690,9 +4741,9 @@ function wpsConnectorWppDeleteExtraBlankParagraphs() {
 }
 
 
-function wpsConnectorWppRangeContext(range, cachedParagraphs = null) {
-  const context = { paragraphIndex: null, isInsideTable: false, tableIndex: null, cellRow: null, cellColumn: null };
-  try {
+function wpsConnectorWppRangeContext(range, cachedParagraphs = null, knownParagraphIndex = null, cachedTables = null) {
+  const context = { paragraphIndex: knownParagraphIndex, isInsideTable: false, tableIndex: null, cellRow: null, cellColumn: null };
+  if (knownParagraphIndex === null) try {
     const paragraphs = cachedParagraphs ? null : wpsConnectorApp().ActiveDocument?.Paragraphs;
     const count = cachedParagraphs ? cachedParagraphs.length : Number(wpsConnectorSafeGet(paragraphs, "Count") || 0);
     const start = Number(wpsConnectorSafeGet(range, "Start"));
@@ -4730,13 +4781,14 @@ function wpsConnectorWppRangeContext(range, cachedParagraphs = null) {
     }
   } catch {}
   try {
-    const tables = wpsConnectorApp().ActiveDocument?.Tables;
-    const tableCount = Number(wpsConnectorSafeGet(tables, "Count") || 0);
+    const tables = cachedTables === null ? wpsConnectorApp().ActiveDocument?.Tables : null;
+    const tableCount = cachedTables === null ? Number(wpsConnectorSafeGet(tables, "Count") || 0) : cachedTables.length;
     const start = Number(wpsConnectorSafeGet(range, "Start"));
     for (let i = 1; i <= tableCount; i += 1) {
-      const tr = tables.Item(i).Range;
-      const ts = Number(wpsConnectorSafeGet(tr, "Start"));
-      const te = Number(wpsConnectorSafeGet(tr, "End"));
+      const tr = cachedTables === null ? tables.Item(i).Range : cachedTables[i - 1];
+      if (!tr) continue;
+      const ts = cachedTables === null ? Number(wpsConnectorSafeGet(tr, "Start")) : tr.start;
+      const te = cachedTables === null ? Number(wpsConnectorSafeGet(tr, "End")) : tr.end;
       if (Number.isFinite(start) && start >= ts && start <= te) { context.tableIndex = i; break; }
     }
   } catch {}
@@ -4775,10 +4827,12 @@ function wpsConnectorWppCombinedParagraphRange(indexes) {
 }
 function wpsConnectorWppParagraphItem(index, options = null) {
   const { paragraphIndex, paragraphCount, range } = options ? { paragraphIndex: index, paragraphCount: options.count, range: options.paragraphs.Item(index).Range } : wpsConnectorWppParagraphRange(index);
-  const context = options ? wpsConnectorWppRangeContext(range, options.bounds()) : null;
-  const details = wpsConnectorWppRangeDetails(range, options ? { model: options.model(), context } : {});
+  // This range comes from the exact native Paragraphs.Item(index); never
+  // rediscover its index by scanning the entire document (also on writes).
+  const context = wpsConnectorWppRangeContext(range, null, paragraphIndex, options ? options.tableBounds() : null);
+  const details = wpsConnectorWppRangeDetails(range, { ...(options ? { model: options.model() } : {}), context });
   const text = details.text.replace(new RegExp("\\n+$", "g"), "");
-  return { index: paragraphIndex, paragraphIndex, paragraphCount, text, preview: text.slice(0, 240), range: details, styleName: wpsConnectorWppRangeStyleName(range), formatSummary: wpsConnectorWppParagraphFormatSummary(range), ...(context || wpsConnectorWppRangeContext(range)) };
+  return { index: paragraphIndex, paragraphIndex, paragraphCount, text, preview: text.slice(0, 240), range: details, styleName: wpsConnectorWppRangeStyleName(range), formatSummary: wpsConnectorWppParagraphFormatSummary(range), ...context };
 }
 function wpsConnectorWppParagraphLightItem(index, options = {}) {
   const { paragraphIndex, paragraphCount, range } = wpsConnectorWppParagraphRange(index);
@@ -4895,19 +4949,24 @@ function wpsConnectorWppListParagraphs(input = {}) {
   // Snapshot expensive document-wide data once per listing; never persist host
   // ranges across calls, as the document can change between pages.
   let cachedModel = null;
-  let cachedBounds = null;
+  let cachedTables;
   const fullOptions = {
     paragraphs, count,
     model: () => cachedModel || (cachedModel = wpsConnectorWppTextModel()),
-    bounds: () => {
-      if (cachedBounds) return cachedBounds;
-      cachedBounds = Array.from({ length: count }, (_, n) => {
-        try {
-          const range = paragraphs.Item(n + 1).Range;
+    // Native Paragraphs.Item(i) supplies its own index; only table bounds need
+    // lookup. Read once per listing and never cache across document changes.
+    tableBounds: () => {
+      if (cachedTables !== undefined) return cachedTables;
+      try {
+        const tables = wpsConnectorApp().ActiveDocument?.Tables;
+        const count = Number(wpsConnectorSafeGet(tables, "Count"));
+        if (!tables || !Number.isInteger(count) || count < 0) return (cachedTables = null);
+        cachedTables = Array.from({ length: count }, (_, n) => {
+          const range = tables.Item(n + 1).Range;
           return { start: Number(wpsConnectorSafeGet(range, "Start")), end: Number(wpsConnectorSafeGet(range, "End")) };
-        } catch { return null; }
-      });
-      return cachedBounds;
+        });
+      } catch { cachedTables = null; }
+      return cachedTables;
     },
   };
   let lastIndex = startIndex - 1;
@@ -5711,13 +5770,18 @@ function wpsConnectorWppReadTable(input = {}) {
   const table = tables.Item(tableIndex);
   const rowCount = Number(wpsConnectorMember(wpsConnectorMember(table, "Rows"), "Count") || 0);
   const columnCount = Number(wpsConnectorMember(wpsConnectorMember(table, "Columns"), "Count") || 0);
+  const startRow = wpsConnectorInteger(input.startRow ?? 1, "startRow", 1);
+  const startColumn = wpsConnectorInteger(input.startColumn ?? 1, "startColumn", 1);
+  const endRow = Math.min(rowCount, input.maxRows === undefined ? rowCount : startRow + wpsConnectorInteger(input.maxRows, "maxRows", 1) - 1);
+  const endColumn = Math.min(columnCount, input.maxColumns === undefined ? columnCount : startColumn + wpsConnectorInteger(input.maxColumns, "maxColumns", 1) - 1);
   const values = [];
-  for (let r = 1; r <= rowCount; r += 1) {
+  for (let r = startRow; r <= endRow; r += 1) {
     const row = [];
-    for (let c = 1; c <= columnCount; c += 1) row.push(wpsConnectorWppTableCellText(table, r, c));
+    for (let c = startColumn; c <= endColumn; c += 1) row.push(wpsConnectorWppTableCellText(table, r, c));
     values.push(row);
   }
-  return { host: "wpp", tableIndex, tableCount: count, rowCount, columnCount, values };
+  return { host: "wpp", tableIndex, tableCount: count, rowCount, columnCount, values,
+    startRow, startColumn, endRow, endColumn, truncated: startRow > 1 || startColumn > 1 || endRow < rowCount || endColumn < columnCount };
 }
 
 function wpsConnectorWppListTables(input = {}) {
@@ -5725,12 +5789,13 @@ function wpsConnectorWppListTables(input = {}) {
   const tables = app.ActiveDocument?.Tables;
   if (!tables) wpsConnectorFail("HOST_UNSUPPORTED", "WPS Writer tables collection is not available.");
   const count = Number(wpsConnectorMember(tables, "Count") || 0);
-  const maxTables = Math.min(count, input.maxTables === undefined ? count : wpsConnectorInteger(input.maxTables, "maxTables", 1));
+  const startTableIndex = wpsConnectorInteger(input.startTableIndex ?? 0, "startTableIndex", 0);
+  const maxTables = Math.min(count, startTableIndex + (input.maxTables === undefined ? count : wpsConnectorInteger(input.maxTables, "maxTables", 1)));
   const includeValues = input.includeValues !== false;
   const maxRows = input.maxRows === undefined ? 500 : wpsConnectorInteger(input.maxRows, "maxRows", 1);
   const maxColumns = input.maxColumns === undefined ? 200 : wpsConnectorInteger(input.maxColumns, "maxColumns", 1);
   const items = [];
-  for (let oneBased = 1; oneBased <= maxTables; oneBased += 1) {
+  for (let oneBased = startTableIndex + 1; oneBased <= maxTables; oneBased += 1) {
     let table = null;
     try { table = tables.Item(oneBased); } catch { continue; }
     const rowCount = Number(wpsConnectorMember(wpsConnectorMember(table, "Rows"), "Count") || 0);
@@ -5750,7 +5815,7 @@ function wpsConnectorWppListTables(input = {}) {
     }
     items.push(item);
   }
-  return { host: "wpp", count, tableCount: count, tables: items, truncated: maxTables < count };
+  return { host: "wpp", count, tableCount: count, tables: items, truncated: startTableIndex > 0 || maxTables < count, nextStartTableIndex: maxTables < count ? maxTables : null };
 }
 function wpsConnectorWppOneBasedTableIndex(input = {}) {
   const raw = input.tableIndex === undefined ? 0 : Math.floor(Number(input.tableIndex));
@@ -8462,7 +8527,21 @@ async function wpsConnectorPollSession(sessionId, waitMs = 0) {
     clearInterval(heartbeatTimer);
   }
   // Keep the exact receipt until acknowledged; never re-execute on transport failure.
-  const receiptBody = JSON.stringify(receipt);
+  let receiptBody = JSON.stringify(receipt);
+  // Read-only results may exceed the bridge's 8 MiB receipt limit. Return a
+  // small explicit error instead of permanently blocking the command channel.
+  // Never replace the receipt of any write or ambiguous operation.
+  if (receipt.ok && receiptBody.length > 2796202 && /^(?:et\.(?:read_range|read_used_range|find_cells)|wpp\.(?:list_paragraphs|list_tables|read_table))$/.test(identity.toolName)) {
+    let bytes = 0;
+    for (const char of receiptBody) {
+      const code = char.codePointAt(0);
+      bytes += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+      if (bytes > 8388608) break;
+    }
+    if (bytes > 8388608) receiptBody = JSON.stringify({ ...identity, ok: false, error: {
+      code: "READ_RESULT_TOO_LARGE", message: "Read result exceeds the bridge limit; retry with smaller ranges, pages or fewer fields.", details: { maxBytes: 8388608 },
+    } });
+  }
   for (;;) {
     try {
       await wpsConnectorRequest(`/api/commands/${json.command.commandId}/result`, { method: "POST", body: receiptBody });
@@ -8517,6 +8596,14 @@ async function wpsConnectorPollOnce(options = {}) {
     }
     wpsConnectorPollInFlightSessions.add(sessionId);
     const task = wpsConnectorPollSessionLoop(sessionId, waitMs)
+      .then((outcome) => {
+        // A successful long wait completed; don't leave Writer idle until the
+        // next 15s timer. A busy/error reply still uses the existing backoff.
+        if (background && wpsConnectorStarted && outcome.waited && !outcome.busy) {
+          wpsConnectorSchedulePoll(WPS_CONNECTOR_POLL_WAKE_DELAY_MS, { explicit: true });
+        }
+        return outcome;
+      })
       .finally(() => { wpsConnectorPollInFlightSessions.delete(sessionId); });
     started.push(background ? task.catch((error) => { console.error(error); return { handled: false }; }) : task);
   }
@@ -8547,7 +8634,10 @@ function wpsConnectorSchedulePoll(delay, options = {}) {
     finally {
       wpsConnectorPollInFlight = false;
       // 下一轮按当前间隔扣掉本轮耗时，避免"每轮白等一个完整间隔"。
-      wpsConnectorSchedulePoll(Math.max(WPS_CONNECTOR_POLL_MIN_INTERVAL_MS, wpsConnectorCurrentPollDelay() - (Date.now() - startedAt)));
+      const known = wpsConnectorSessionInfo?.host === "et" ? wpsConnectorOpenSessionIds : (wpsConnectorSessionId ? [wpsConnectorSessionId] : []);
+      const allWaiting = wpsConnectorStarted && known?.length && known.every(id => wpsConnectorPollInFlightSessions.has(id));
+      const delay = allWaiting ? Math.max(3000, wpsConnectorCurrentPollDelay()) : wpsConnectorCurrentPollDelay();
+      wpsConnectorSchedulePoll(Math.max(WPS_CONNECTOR_POLL_MIN_INTERVAL_MS, delay - (Date.now() - startedAt)));
     }
   }, Math.max(floor, target));
 }
@@ -8560,7 +8650,9 @@ async function wpsConnectorHeartbeat() {
   // Reconcile establishes the authoritative open-document set. Keep every open
   // background document alive too; command polling itself is not a heartbeat.
   // This transport-only fan-out avoids COM calls (especially important for Writer).
-  const backgroundSessionIds = openSessionIds.filter((sessionId) => sessionId !== activeSessionId);
+  const ackFreshMs = currentHost === "wpp" ? 12000 : 6000;
+  const recentlyReconciled = id => wpsConnectorReconciledHeartbeatAt.has(id) && Date.now() - wpsConnectorReconciledHeartbeatAt.get(id) < ackFreshMs;
+  const backgroundSessionIds = openSessionIds.filter((sessionId) => sessionId !== activeSessionId && !recentlyReconciled(sessionId));
   if (backgroundSessionIds.length) {
     const heartbeatBody = JSON.stringify({ commandProtocol: "execution-id-v1", clientVersion: WPS_CONNECTOR_CLIENT_VERSION, clientBuild: WPS_CONNECTOR_CLIENT_BUILD });
     const outcomes = await Promise.allSettled(backgroundSessionIds.map((sessionId) => wpsConnectorRequest(`/api/sessions/${sessionId}/heartbeat`, {
@@ -8574,6 +8666,10 @@ async function wpsConnectorHeartbeat() {
     }
   }
   if (!activeSessionId || !openSessionIds.includes(activeSessionId)) return;
+  // Reconcile already observed the authoritative active identity and refreshed
+  // the session. Commands still verify their target immediately before use.
+  if (recentlyReconciled(activeSessionId) && wpsConnectorSessionInfo?.documentName && wpsConnectorSessionInfo?.documentKey
+    && !(currentHost === "wpp" && /^wpp::[0-9a-f-]{20,}$/i.test(wpsConnectorSessionInfo.documentKey))) return;
   // WPS Writer typing is very sensitive to background Automation calls. Once the
   // Writer session is registered, keep heartbeat transport-only: do not re-read
   // document identity, selection, active context, or Tables unless the user clicks

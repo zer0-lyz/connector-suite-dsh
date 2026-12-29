@@ -3,9 +3,10 @@ import { readFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { resolvePaths } from './setup.js';
 import {
-  handleConnectorFetch, ROUTE_PREFIX, listenFixedPort, listenFixedPortHttps, ensureLoaded, loadTools,
+  handleConnectorFetch, ROUTE_PREFIX, listenFixedPort, listenFixedPortHttps, ensureLoaded, loadTools, getStore,
 } from './routes.js';
 import { registerStatusTool } from './statusTool.js';
+import { pruneCommands } from './sessionStore.js';
 import { registerSetupTools } from './setupTool.js';
 import { registerBindTools } from './bindTools.js';
 import { registerDocumentTools } from './documentTools.js';
@@ -365,6 +366,19 @@ export function apply(ctx, config = {}) {
   const fixedPort = Number(config.fixedPort ?? 40260);
 
   ctx.effect(() => registerBundledSkills(ctx), 'connector-suite: bundled skills');
+
+  // Idle results must respect the same TTL as enqueue-driven cleanup. Reuse
+  // the existing retention/lock/dedupe rules, never collect unresolved writes.
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      try {
+        const store = getStore();
+        if (store.commands.size || store.dedupe.size) pruneCommands(store);
+      } catch (error) { ctx.logger?.warn?.(`connector-suite: retention cleanup: ${error?.message || error}`); }
+    }, 60000);
+    timer.unref?.();
+    return () => clearInterval(timer);
+  }, 'connector-suite: idle retention');
 
   // 固定端口只供加载项协议使用，不暴露面板操作。
   const paneHandler = async () => {

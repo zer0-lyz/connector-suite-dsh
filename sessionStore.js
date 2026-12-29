@@ -220,6 +220,10 @@ function createPollMetrics() {
     wakeCount: 0,
     wakeLatencyMsSum: 0,
     wakeLatencyMsMax: 0,
+    receiptCount: 0,
+    receiptBytes: 0,
+    receiptLatencyMsSum: 0,
+    receiptLatencyMsMax: 0,
   };
 }
 
@@ -245,6 +249,12 @@ export function recordPollMetric(store, name, value = 1) {
       if (ms > metrics.wakeLatencyMsMax) metrics.wakeLatencyMsMax = ms;
       return;
     }
+    if (name === 'receiptLatencyMs') {
+      const ms = Math.max(0, Number(value) || 0);
+      metrics.receiptLatencyMsSum += ms;
+      metrics.receiptLatencyMsMax = Math.max(metrics.receiptLatencyMsMax, ms);
+      return;
+    }
     if (Object.prototype.hasOwnProperty.call(metrics, name)) metrics[name] += Number(value) || 0;
   } catch { /* 测量失败不影响派发 */ }
 }
@@ -255,6 +265,7 @@ export function pollMetricsSnapshot(store) {
   return {
     ...metrics,
     wakeLatencyMsAvg: wakeCount ? Math.round((Number(metrics.wakeLatencyMsSum) || 0) / wakeCount) : 0,
+    receiptLatencyMsAvg: metrics.receiptCount ? Math.round(metrics.receiptLatencyMsSum / metrics.receiptCount) : 0,
   };
 }
 

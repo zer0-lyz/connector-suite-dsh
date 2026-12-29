@@ -263,6 +263,18 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // One snapshot request per refresh on new servers. Older servers ignore the
+    // flag; fall back to their independent binding endpoint.
+    function paneSummaryPromises(threadId) {
+      if (!threadId) return [Promise.resolve(null), Promise.resolve(null)];
+      const documents = callPane('/pane/documents', { threadId, includeBindings: true });
+      const bindings = documents.then(
+        value => Array.isArray(value?.bindings) ? { bindings: value.bindings } : callPane('/pane/bindings', { threadId }),
+        () => callPane('/pane/bindings', { threadId }),
+      );
+      return [documents, bindings];
+    }
+
     // ---------- 图标 ----------
     function PanelIcon(props) {
       const size = (props && props.size) || 18;
@@ -482,22 +494,24 @@ window.__ModuleLoader__.load({
       }, []);
 
       const refreshSeq = useRef(0);
+      const refreshingSeq = useRef(0);
 
       const refresh = useCallback(async (tid) => {
         const id = tid === undefined ? threadId : tid;
         const seq = ++refreshSeq.current;
+        refreshingSeq.current = seq;
         setBusy(true);
         setError('');
         setSetupError('');
-        // 四个接口互不强依赖，并发发起以消除 4 段串行 RTT；
+        // 状态、文档/绑定摘要、配置检查并发发起以消除串行 RTT；
         // 各自用 allSettled 隔离错误，配置检查失败不影响文档列表显示。
         const [statusRes, docsRes, bindingsRes, setupRes] = await Promise.allSettled([
           callPane('/pane/status'),
-          id ? callPane('/pane/documents', { threadId: id }) : Promise.resolve(null),
-          id ? callPane('/pane/bindings', { threadId: id }) : Promise.resolve(null),
+          ...paneSummaryPromises(id),
           callPane('/pane/setup/check'),
         ]);
         if (seq !== refreshSeq.current) return;
+        refreshingSeq.current = 0;
 
         if (statusRes.status === 'fulfilled') {
           setStatus(statusRes.value);
@@ -550,16 +564,14 @@ window.__ModuleLoader__.load({
         let active = true;
         let inFlight = false;
         const pollNow = async () => {
-          if (!active || inFlight || !threadId) return;
+          if (!active || inFlight || !threadId || refreshingSeq.current) return;
           if (typeof document !== 'undefined' && document.hidden) return;
           inFlight = true;
           const targetThreadId = threadId;
+          const seq = refreshSeq.current;
           try {
-            const [docsRes, bindingsRes] = await Promise.allSettled([
-              callPane('/pane/documents', { threadId: targetThreadId }),
-              callPane('/pane/bindings', { threadId: targetThreadId }),
-            ]);
-            if (!active || currentThread.current !== targetThreadId) return;
+            const [docsRes, bindingsRes] = await Promise.allSettled(paneSummaryPromises(targetThreadId));
+            if (!active || currentThread.current !== targetThreadId || seq !== refreshSeq.current) return;
             if (docsRes.status === 'fulfilled' && docsRes.value) {
               const list = docsRes.value;
               setDocuments(Array.isArray(list.documents) ? list.documents : []);

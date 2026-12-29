@@ -45,7 +45,7 @@ description: |
 - `connector_suite_et_read_selection` — 读用户当前选中的
 - `connector_suite_et_read_format_sample` — 读指定单元格的格式
 - `connector_suite_et_find_cells` — 按内容找单元格
-- `connector_suite_et_verify_range` — 检查区域有没有公式错误
+- `connector_suite_et_verify_range` — 检查区域有没有公式错误；只有 `formulaErrorScan.complete: true` 且无错误才算通过。批量 Text 不可用时扫描有时间预算，partial/skipped 或 remaining > 0 必须缩小区域复查；普通读取值不代表公式扫描完整。
 - `connector_suite_et_inspect_sheet_overlays` — 看浮动形状、批注、数据验证
 
 **写**
@@ -116,3 +116,10 @@ description: |
 - **批量改段落格式**：一次 `connector_suite_wpp_apply_paragraph_format_by_indexes` 传一组段落号，不要一个一个调。
 - **表格格式复制**：`connector_suite_wpp_copy_table_style` 默认不复制列宽行高合并单元格，要一起复制就显式给 `scope`。
 - **WPS Mac 版功能比 Windows 少**：个别工具在 Mac 上会返回宿主不支持，这时如实告诉用户，不要重试同一个工具。
+
+## 大文档性能
+- 只做目录/定位：WPS 文字 `list_tables {includeValues:false}`、Word `read_tables {metadataOnly:true}`；逐表使用分页。WPS 段落仅文本时显式 `fields:["index","text"]`；需核对表内归属和格式则请求相应完整信息。
+- Excel 值读取默认主动传 `fields:["values"]`；需要公式/显示文本/数字格式时显式增加字段。WPS/Excel 大表先 `metadataOnly:true` 获取边界，再按明确 A1 地址分块（单次最多 100000 格，复杂文本宜更小）。查找指定地址，避免扫描不相关 UsedRange。收到 READ_RESULT_TOO_LARGE 等错误应缩小范围，而非重放写命令。
+- 连续写入使用既有批量工具，保留目标文档身份、覆盖确认、公式/格式和写后校验；性能选项仅用于读取，不得降低核验标准。
+
+DSH 对话侧优先使用 `valuesJson`、`formulasJson` 或 `numberFormatsJson` 传送精确二维矩阵的 JSON 字符串（如 `formulasJson: "[[\"=1/0\"]]" `）；同字段的数组和 JSON 字符串不得同时传。空矩阵或空行会在下发前拒绝，避免上游丢失内层元素却误报成功。验算预期可使用 `expectedValuesJson` / `expectedFormulasJson`。

@@ -77,3 +77,8 @@ WPS 工具只用本插件独立名称 `connector_suite_et_*` 和 `connector_suit
 - 不要为了"确认文档在哪"去翻文件系统、OneDrive 目录或用户的下载文件夹——文档就在用户开着的窗口里。
 - 不要在用户没要求时执行保存。
 - 不要在没问过用户的情况下自动跑 `connector_suite_setup`。
+
+## 大文档性能
+- 只做目录/定位：WPS 文字 `list_tables {includeValues:false}`、Word `read_tables {metadataOnly:true}`；逐表使用分页。WPS 段落仅文本时显式 `fields:["index","text"]`；需核对表内归属和格式则请求相应完整信息。
+- Excel 值读取默认主动传 `fields:["values"]`；需要公式/显示文本/数字格式时显式增加字段。WPS/Excel 大表先 `metadataOnly:true` 获取边界，再按明确 A1 地址分块（单次最多 100000 格，复杂文本宜更小）。查找指定地址，避免扫描不相关 UsedRange。收到 READ_RESULT_TOO_LARGE 等错误应缩小范围，而非重放写命令。
+- 连续写入使用既有批量工具，保留目标文档身份、覆盖确认、公式/格式和写后校验；性能选项仅用于读取，不得降低核验标准。

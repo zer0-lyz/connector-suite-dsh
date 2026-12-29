@@ -96,3 +96,8 @@ description: |
 - **Excel 没有保存工具**：Excel 侧的 34 个工具里没有任何一个是保存，改动在用户窗口里实时生效。不要去编一个保存工具的名字。
 - **列宽单位**：`connector_suite_excel_format_range` 的 `columnWidthUnit` 选 `auto` 让它按宿主判断，`officeJs` 和 `excelUi` 数值不一样。
 - **写入前先确认区域是不是空的**：`connector_suite_excel_read_used_range` 看一下，别把用户原有数据盖掉。
+
+## 大文档性能
+- 只做目录/定位：WPS 文字 `list_tables {includeValues:false}`、Word `read_tables {metadataOnly:true}`（仅 `dimensionsComplete:true` 的尺寸可信）；逐表使用分页。WPS 段落仅文本时显式 `fields:["index","text"]`；需核对表内归属和格式则请求相应完整信息。
+- Excel 写入值必须传严格二维矩阵（单格 A1 为 `values:[["内容"]]`），禁止一维数组；若上游模型丢弃二维数组内层，用 `valuesJson`（JSON 字符串，例如 `"[[\"内容\"]]"`）代替 `values`，两者只能传一种。Excel 值读取默认主动传 `fields:["values"]`；需要公式/显示文本/数字格式时显式增加字段。WPS/Excel 大表先 `metadataOnly:true` 获取边界，再按明确 A1 地址分块（单次最多 100000 格，复杂文本宜更小）。查找指定地址，避免扫描不相关 UsedRange。收到 READ_RESULT_TOO_LARGE 等错误应缩小范围，而非重放写命令。
+- 连续写入使用既有批量工具，保留目标文档身份、覆盖确认、公式/格式和写后校验；性能选项仅用于读取，不得降低核验标准。

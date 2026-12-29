@@ -464,7 +464,7 @@ async function dispatch(request, url, path, method, dshContext) {
       await Promise.all([persistBindings(store), persistAgentProviderState(store)]);
     }
     for (const session of result.sessions) paneViews.delete(session.sessionId);
-    return json(200, { ok: true, ...result, count: result.sessions.length });
+    return json(200, { ok: true, ...result, count: result.sessions.length, reconcileHeartbeat: true });
   }
 
   // HTTP bodies, including forwarded /api/call bodies, cannot authenticate a DSH conversation.
@@ -601,9 +601,14 @@ async function dispatch(request, url, path, method, dshContext) {
   if (commandResult && method === 'POST') {
     const command = store.commands.get(commandResult[1]);
     if (!command) throw { code: 'COMMAND_NOT_FOUND', message: `Command not found: ${commandResult[1]}` };
-    const body = await readJson(request, MAX_RESULT_JSON_BODY_BYTES);
+    const { value: body, bytes } = await readJsonWithBytes(request, MAX_RESULT_JSON_BODY_BYTES);
     // 回执只认"同一份"：重送同一份直接返回已记账结论，不会让宿主把写操作再执行一遍。
     const outcome = submitReceipt(store, command, body);
+    if (!outcome.duplicate && command.deliveredAt) {
+      recordPollMetric(store, 'receiptCount');
+      recordPollMetric(store, 'receiptBytes', bytes);
+      recordPollMetric(store, 'receiptLatencyMs', Date.now() - Date.parse(command.deliveredAt));
+    }
     return json(200, {
       ok: true,
       commandId: command.commandId,

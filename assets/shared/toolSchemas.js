@@ -170,7 +170,7 @@ export const tools = [
     description: "Read a specific WPS Spreadsheet range.",
     inputSchema: {
       type: "object",
-      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, address: { type: "string" }, includeFormulas: { type: "boolean" }, includeFormats: { type: "boolean" }, includeCellFormats: { type: "boolean" }, includeDisplayText: { type: "boolean" }, formatMode: { type: "string", enum: ["full", "profile"] }, formatProfileHeaderRows: { type: "number" }, chunkRows: { type: "number", description: "Read values in row chunks of this size instead of one whole-range read; use for very large ranges." }, maxCellCount: { type: "number", description: "Reject the read when the range exceeds this cell count." } },
+      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, address: { type: "string" }, includeFormulas: { type: "boolean" }, includeFormats: { type: "boolean" }, includeCellFormats: { type: "boolean" }, includeDisplayText: { type: "boolean" }, formatMode: { type: "string", enum: ["full", "profile"] }, formatProfileHeaderRows: { type: "number" }, chunkRows: { type: "number", description: "Read values in row chunks of this size instead of one whole-range read; use for very large ranges." }, metadataOnly: { type: "boolean", description: "Return range dimensions without reading cells." }, maxCellCount: { type: "number", description: "Limit cell count (default and hard maximum 100000). Use metadataOnly or split ranges." } },
       required: ["address"],
       additionalProperties: false,
     },
@@ -180,7 +180,7 @@ export const tools = [
     description: "Read the used range (sheet.UsedRange) of a WPS Spreadsheet worksheet without knowing its address in advance.",
     inputSchema: {
       type: "object",
-      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, includeFormulas: { type: "boolean" }, includeFormats: { type: "boolean" }, includeCellFormats: { type: "boolean" }, includeDisplayText: { type: "boolean" }, formatMode: { type: "string", enum: ["full", "profile"] }, formatProfileHeaderRows: { type: "number" }, chunkRows: { type: "number", description: "Read values in row chunks of this size instead of one whole-range read; use for very large ranges." }, maxCellCount: { type: "number", description: "Reject the read when the range exceeds this cell count." } },
+      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, includeFormulas: { type: "boolean" }, includeFormats: { type: "boolean" }, includeCellFormats: { type: "boolean" }, includeDisplayText: { type: "boolean" }, formatMode: { type: "string", enum: ["full", "profile"] }, formatProfileHeaderRows: { type: "number" }, chunkRows: { type: "number", description: "Read values in row chunks of this size instead of one whole-range read; use for very large ranges." }, metadataOnly: { type: "boolean", description: "Return range dimensions without reading cells." }, maxCellCount: { type: "number", description: "Limit cell count (default and hard maximum 100000). Use metadataOnly or split ranges." } },
       additionalProperties: false,
     },
   },
@@ -193,10 +193,10 @@ export const tools = [
         sessionId: { type: "string" },
         sheetName: { type: "string" },
         address: { type: "string" },
-        values: matrixSchema,
-        formulas: matrixSchema,
-        formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema }, required: ["address", "formulas"], additionalProperties: false } },
-        numberFormats: matrixSchema,
+        values: matrixSchema, valuesJson: { type: "string", description: "Exact JSON-encoded 2D matrix; prefer this if DSH provider strips nested array items. Mutually exclusive with values." },
+        formulas: matrixSchema, formulasJson: { type: "string", description: "Exact JSON-encoded 2D matrix; prefer this if DSH provider strips nested array items. Mutually exclusive with formulas." },
+        formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema, formulasJson: { type: "string" } }, required: ["address"], anyOf: [{ required: ["formulas"] }, { required: ["formulasJson"] }], additionalProperties: false } },
+        numberFormats: matrixSchema, numberFormatsJson: { type: "string", description: "Exact JSON-encoded 2D matrix; prefer this if DSH provider strips nested array items. Mutually exclusive with numberFormats." },
         forceText: { type: "boolean", description: "字符串值默认已按文本格式写入（默认隐式开启），通常无需传。显式传 false 恢复旧的宿主类型推断行为（\"2025-12-31\" 可能被转成日期序列值/数字）；显式传 true 与 numberFormats 互斥（同传会报 INVALID_ARGUMENT）；不影响 formulas / formulaRanges。" },
         treatLeadingEqualsAsFormula: { type: "boolean", description: "默认 false：以 = 开头的字符串值按字面文本写入；显式传 true 才把该字符串作为公式写入。formulas / formulaRanges 不受影响，仍写真实公式。" },
         overwriteConfirmed: { type: "boolean", description: "Set true to allow overwriting cells that already contain non-empty content." },
@@ -326,10 +326,10 @@ export const tools = [
   },
   {
     name: "et.verify_range",
-    description: "Verify a WPS Spreadsheet range for common daily-use acceptance checks: formula error cells, plus optional expected value / expected formula comparison.",
+    description: "Verify a WPS Spreadsheet range for common daily-use acceptance checks: formula error cells, plus optional expected value / expected formula comparison. If formulaErrorScan.complete is false, ok and checks.formulaErrors are false even with zero detected errors; split into smaller ranges for a complete audit.",
     inputSchema: {
       type: "object",
-      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, address: { type: "string" }, checks: { type: "object", additionalProperties: true }, expectedValues: { type: "array", items: { type: "array" }, description: "Expected Value2 matrix; mismatches are reported and make ok false." }, expectedFormulas: { type: "array", items: { type: "array" }, description: "Expected formula matrix; blank cells mean do-not-touch and are skipped." } },
+      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, address: { type: "string" }, checks: { type: "object", additionalProperties: true }, expectedValuesJson: { type: "string", description: "Exact JSON-encoded expected 2D values matrix; mutually exclusive with expectedValues." }, expectedValues: { type: "array", items: { type: "array" }, description: "Expected Value2 matrix; mismatches are reported and make ok false." }, expectedFormulasJson: { type: "string", description: "Exact JSON-encoded expected 2D formulas matrix; mutually exclusive with expectedFormulas." }, expectedFormulas: { type: "array", items: { type: "array" }, description: "Expected formula matrix; blank cells mean do-not-touch and are skipped." } },
       required: ["address"],
       additionalProperties: false,
     },
@@ -405,7 +405,7 @@ export const tools = [
     description: "Find cells in a WPS Spreadsheet used range by displayed text or value. Pass address to limit the search to one range instead of the whole used range.",
     inputSchema: {
       type: "object",
-      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, query: { type: "string" }, matchCase: { type: "boolean" }, matchEntireCell: { type: "boolean" }, maxResults: { type: "number" }, address: { type: "string", description: "Limit the search to this range instead of the used range." } },
+      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, query: { type: "string" }, matchCase: { type: "boolean" }, matchEntireCell: { type: "boolean" }, maxResults: { type: "number" }, maxCellCount: { type: "number" }, address: { type: "string", description: "Limit the search to this range instead of the used range." } },
       required: ["query"],
       additionalProperties: false,
     },
@@ -415,7 +415,7 @@ export const tools = [
     description: "Apply multiple WPS Spreadsheet write and format blocks with per-block results. Each block follows et.write_range size rules: a matrix larger than its address fails that block with ET_RANGE_SIZE_MISMATCH and writes nothing. The run stops at the first failed block unless continueOnError is true. A block that fails after its write step keeps the applied steps in its result. If any block would overwrite non-empty cells without confirmation, the whole batch writes nothing and returns preflightFailed true (pass overwriteConfirmed at the top level or on that block). 字符串值默认按文本写入（不做宿主类型推断，\"2025-12-31\"、\"1-5\" 保持文本；显式传 forceText: false 恢复宿主推断；调用方提供的 numberFormats 优先于默认文本格式）；以 = 开头的字符串值默认按字面文本写入，除非 block 显式传 treatLeadingEqualsAsFormula: true。Written blocks are read back: a block the host silently ignored is reported ok false with SHEET_PROTECTED, WRITE_NOT_APPLIED or WRITE_VERIFICATION_UNAVAILABLE; readback that differs only by host normalization (全角 ↔ 半角标点，如 （ ） ， 。 ： ； ＋ － ＝、去首尾 / 折叠空白) or by text→number/date coercion of an intended-text value is only a warning (verificationOnly 风格), the block stays ok, and the batch continues with the remaining blocks. sheetName 必填（顶层 sheetName 或每个 block 各自 sheetName 均可），不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。forceText 可在顶层与每个 block 各自带：block 自身值优先于顶层，顶层值会下发给未自带值的 block。",
     inputSchema: {
       type: "object",
-      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, forceText: { type: "boolean", description: "字符串值默认已按文本格式写入（默认隐式开启），通常无需传。显式传 false 恢复旧的宿主类型推断行为；显式传 true 与 numberFormats 互斥（同传会报 INVALID_ARGUMENT）；不影响 formulas / formulaRanges。block 自身值优先于顶层；顶层值会下发给未自带值的 block。" }, treatLeadingEqualsAsFormula: { type: "boolean", description: "默认 false：以 = 开头的字符串值按字面文本写入；显式传 true 才作为公式写入。顶层值会下发给未自带该字段的 block（block 自身值优先）；formulas / formulaRanges 不受影响。" }, continueOnError: { type: "boolean" }, verifyAfterBatch: { type: "boolean" }, overwriteConfirmed: { type: "boolean", description: "Set true to allow every block in this batch to overwrite non-empty cells." }, blocks: { type: "array", items: { type: "object", properties: { sheetName: { type: "string" }, forceText: { type: "boolean", description: "显式设置时覆盖顶层；默认继承顶层（缺省时字符串一律按文本格式写入），显式 false 恢复宿主推断；与 numberFormats 互斥。" }, address: { type: "string" }, values: matrixSchema, formulas: matrixSchema, formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema }, required: ["address", "formulas"], additionalProperties: false } }, numberFormats: matrixSchema, treatLeadingEqualsAsFormula: { type: "boolean", description: "默认 false：本 block 以 = 开头的字符串按字面文本写入；传 true 才作为公式写入。" }, overwriteConfirmed: { type: "boolean", description: "Set true to allow this block to overwrite non-empty cells." }, format: { type: "object", additionalProperties: true } }, required: ["address"], additionalProperties: false } } },
+      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, forceText: { type: "boolean", description: "字符串值默认已按文本格式写入（默认隐式开启），通常无需传。显式传 false 恢复旧的宿主类型推断行为；显式传 true 与 numberFormats 互斥（同传会报 INVALID_ARGUMENT）；不影响 formulas / formulaRanges。block 自身值优先于顶层；顶层值会下发给未自带值的 block。" }, treatLeadingEqualsAsFormula: { type: "boolean", description: "默认 false：以 = 开头的字符串值按字面文本写入；显式传 true 才作为公式写入。顶层值会下发给未自带该字段的 block（block 自身值优先）；formulas / formulaRanges 不受影响。" }, continueOnError: { type: "boolean" }, verifyAfterBatch: { type: "boolean" }, overwriteConfirmed: { type: "boolean", description: "Set true to allow every block in this batch to overwrite non-empty cells." }, blocks: { type: "array", items: { type: "object", properties: { sheetName: { type: "string" }, forceText: { type: "boolean", description: "显式设置时覆盖顶层；默认继承顶层（缺省时字符串一律按文本格式写入），显式 false 恢复宿主推断；与 numberFormats 互斥。" }, address: { type: "string" }, values: matrixSchema, valuesJson: { type: "string", description: "Exact JSON-encoded 2D matrix; prefer this if DSH provider strips nested array items. Mutually exclusive with values." }, formulas: matrixSchema, formulasJson: { type: "string", description: "Exact JSON-encoded 2D matrix; prefer this if DSH provider strips nested array items. Mutually exclusive with formulas." }, formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema, formulasJson: { type: "string" } }, required: ["address"], anyOf: [{ required: ["formulas"] }, { required: ["formulasJson"] }], additionalProperties: false } }, numberFormats: matrixSchema, numberFormatsJson: { type: "string", description: "Exact JSON-encoded 2D matrix; prefer this if DSH provider strips nested array items. Mutually exclusive with numberFormats." }, treatLeadingEqualsAsFormula: { type: "boolean", description: "默认 false：本 block 以 = 开头的字符串按字面文本写入；传 true 才作为公式写入。" }, overwriteConfirmed: { type: "boolean", description: "Set true to allow this block to overwrite non-empty cells." }, format: { type: "object", additionalProperties: true } }, required: ["address"], additionalProperties: false } } },
       required: ["blocks"],
       additionalProperties: false,
     },
@@ -732,8 +732,8 @@ export const tools = [
 
   {
     name: "wpp.list_tables",
-    description: "List WPS Writer tables with 0-based table indexes for sync workflows.",
-    inputSchema: { type: "object", properties: { sessionId: { type: "string" }, includeValues: { type: "boolean" }, maxTables: { type: "number" }, maxRows: { type: "number" }, maxColumns: { type: "number" } }, additionalProperties: false },
+    description: "List WPS Writer tables with 0-based table indexes; use includeValues:false for fast metadata-only inventory. Use startTableIndex/maxTables to page.",
+    inputSchema: { type: "object", properties: { sessionId: { type: "string" }, includeValues: { type: "boolean" }, startTableIndex: { type: "integer", minimum: 0 }, maxTables: { type: "number" }, maxRows: { type: "number" }, maxColumns: { type: "number" } }, additionalProperties: false },
   },
   {
     name: "wpp.apply_table_settings",
@@ -771,10 +771,10 @@ export const tools = [
   },
   {
     name: "wpp.read_table",
-    description: "Read a WPS Writer table by one-based index.",
+    description: "Read a WPS Writer table by one-based index; use startRow/startColumn (one-based) and maxRows/maxColumns to page large tables.",
     inputSchema: {
       type: "object",
-      properties: { sessionId: { type: "string" }, tableIndex: { type: "number" } },
+      properties: { sessionId: { type: "string" }, tableIndex: { type: "number" }, startRow: { type: "integer", minimum: 1 }, startColumn: { type: "integer", minimum: 1 }, maxRows: { type: "integer", minimum: 1 }, maxColumns: { type: "integer", minimum: 1 } },
       additionalProperties: false,
     },
   },

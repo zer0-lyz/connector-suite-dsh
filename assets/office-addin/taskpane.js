@@ -4,7 +4,7 @@
 // 绑定、授权、表格同步、表格格式、Agent 对话全部由 DSH 侧发起，这里不再提供任何入口，
 // 也不保存任何连接配置——接口地址固定取当前页面 origin。
 const OFFICE_CONNECTOR_CLIENT_VERSION = "0.1.0";
-const OFFICE_CONNECTOR_CLIENT_BUILD = "20261222-merge-cells.1";
+const OFFICE_CONNECTOR_CLIENT_BUILD = "20261229-perf.2";
 const OFFICE_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS = 10000;
 
 // 面板上只有四个展示节点和一个刷新按钮。
@@ -485,37 +485,69 @@ async function excelDeleteWorksheet(input) {
   });
 }
 
-async function excelReadRange(input) {
-  return Excel.run(async (context) => {
-    const sheet = input.sheetName
-      ? context.workbook.worksheets.getItem(input.sheetName)
-      : context.workbook.worksheets.getActiveWorksheet();
-    const range = sheet.getRange(input.address);
-    range.load(["address", "values", "formulas", "numberFormat", "text", "rowCount", "columnCount"]);
-    const formatWarnings = [];
-    let loadedBorders = {};
-    if (input.includeFormats) {
-      loadedBorders = loadRangeFormats(range, formatWarnings);
-    }
-    sheet.load("name");
+// Explicit field projection prevents materializing/serializing unused matrices.
+// With no fields, keep the existing public result shape.
+const EXCEL_READ_FIELDS = Object.freeze({ values: "values", formulas: "formulas", numberFormats: "numberFormat", text: "text" });
+const EXCEL_READ_CELL_LIMIT = 100000;
+function excelReadFields(input, defaults) {
+  const fields = Array.isArray(input.fields) ? [...new Set(input.fields)] : defaults;
+  if (fields.some((field) => !Object.prototype.hasOwnProperty.call(EXCEL_READ_FIELDS, field))) {
+    throw wordBatchError("INVALID_ARGUMENT", "fields must contain values, formulas, numberFormats or text");
+  }
+  return fields;
+}
+function excelReadLimit(input, rows, columns, address) {
+  const requested = input.maxCellCount === undefined ? EXCEL_READ_CELL_LIMIT : Number(input.maxCellCount);
+  if (!Number.isInteger(requested) || requested <= 0) throw wordBatchError("INVALID_ARGUMENT", "maxCellCount must be a positive integer");
+  const limit = Math.min(requested, EXCEL_READ_CELL_LIMIT);
+  if (!Number.isFinite(rows * columns) || rows * columns > limit) {
+    throw wordBatchError("EXCEL_RANGE_TOO_LARGE", "Excel read exceeds the cell budget; use metadataOnly or smaller A1 ranges.", { address, rowCount: rows, columnCount: columns, maxCellCount: limit });
+  }
+}
+// Small simple A1 addresses do not need a separate preflight round-trip.
+function excelExplicitAddressShape(address) {
+  const local = String(address || "").split("!").pop().replace(/\$/g, "");
+  const match = /^([A-Z]{1,3}[1-9][0-9]*)(?::([A-Z]{1,3}[1-9][0-9]*))?$/i.exec(local);
+  if (!match) return null;
+  const a = parseWorksheetAddress(match[1]), b = parseWorksheetAddress(match[2] || match[1]);
+  return { rows: Math.abs(a.startRowIndex - b.startRowIndex) + 1, columns: Math.abs(a.startColumnIndex - b.startColumnIndex) + 1 };
+}
+async function excelLoadReadRange(context, sheet, range, input, defaults, { preflight = true, emptyAllowed = false } = {}) {
+  const fields = excelReadFields(input, defaults);
+  const metadata = ["address", "rowCount", "columnCount"];
+  const metadataOnly = input.metadataOnly === true;
+  sheet.load("name");
+  if (preflight || metadataOnly) {
+    range.load(metadata);
+    if (emptyAllowed) range.load("isNullObject");
     await context.sync();
-    const output = {
-      host: "Excel",
-      sheetName: sheet.name,
-      address: range.address,
-      rowCount: range.rowCount,
-      columnCount: range.columnCount,
-      values: range.values,
-      formulas: range.formulas,
-      numberFormats: range.numberFormat,
-      text: range.text,
-    };
-    if (input.includeFormats) {
-      output.formats = readRangeFormats(range, loadedBorders, formatWarnings);
-      output.format = output.formats;
-      if (formatWarnings.length) output.formatWarnings = formatWarnings;
-    }
-    return output;
+    if (range.isNullObject === true) return { host: "Excel", sheetName: sheet.name, address: "", rowCount: 0, columnCount: 0, ...Object.fromEntries((input.fields ? fields : [...new Set([...fields, "formulas"])]).map(field => [field, []])), warnings: [] };
+    if (!metadataOnly) excelReadLimit(input, Number(range.rowCount), Number(range.columnCount), range.address);
+  }
+  if (metadataOnly) {
+    return { host: "Excel", sheetName: sheet.name, address: range.address, rowCount: range.rowCount, columnCount: range.columnCount, metadataOnly: true };
+  }
+  const formatWarnings = [];
+  const loadFields = [...(preflight ? [] : metadata), ...fields.map(field => EXCEL_READ_FIELDS[field])];
+  if (loadFields.length) range.load(loadFields);
+  const loadedBorders = input.includeFormats ? loadRangeFormats(range, formatWarnings) : {};
+  await context.sync();
+  const output = { host: "Excel", sheetName: sheet.name, address: range.address, rowCount: range.rowCount, columnCount: range.columnCount };
+  for (const field of fields) output[field] = range[EXCEL_READ_FIELDS[field]];
+  if (input.includeFormats) {
+    output.formats = readRangeFormats(range, loadedBorders, formatWarnings);
+    output.format = output.formats;
+    if (formatWarnings.length) output.formatWarnings = formatWarnings;
+  }
+  return output;
+}
+async function excelReadRange(input = {}) {
+  return Excel.run(async (context) => {
+    const sheet = input.sheetName ? context.workbook.worksheets.getItem(input.sheetName) : context.workbook.worksheets.getActiveWorksheet();
+    const shape = excelExplicitAddressShape(input.address);
+    if (shape && !input.metadataOnly) excelReadLimit(input, shape.rows, shape.columns, input.address);
+    const range = sheet.getRange(input.address);
+    return excelLoadReadRange(context, sheet, range, input, ["values", "formulas", "numberFormats", "text"], { preflight: !shape });
   });
 }
 
@@ -988,7 +1020,26 @@ async function excelWriteRangeConfirmedFast(input) {
   });
 }
 
+function excelValidateWriteMatrices(input) {
+  const match = /^\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/.exec(String(input.address || "").split("!").pop());
+  const expectedRows = match ? Math.abs(Number(match[4] || match[2]) - Number(match[2])) + 1 : null;
+  const columnIndex = name => [...name.toUpperCase()].reduce((index, char) => index * 26 + char.charCodeAt(0) - 64, 0);
+  const expectedColumns = match ? Math.abs(columnIndex(match[3] || match[1]) - columnIndex(match[1])) + 1 : null;
+  for (const field of ["values", "numberFormats"]) {
+    const matrix = input[field];
+    if (matrix === undefined || matrix === null) continue;
+    const columns = Array.isArray(matrix?.[0]) ? matrix[0].length : 0;
+    if (!Array.isArray(matrix) || !matrix.length || !columns || !matrix.every(row => Array.isArray(row) && row.length === columns)
+        || (expectedRows !== null && (matrix.length !== expectedRows || columns !== expectedColumns))) {
+      const error = new Error(`${field} must be a rectangular two-dimensional array matching the target range. For A1 use [["value"]], not ["value"].`);
+      error.code = "INVALID_ARGUMENT";
+      error.details = { field, address: input.address, expectedRows, expectedColumns, actualRows: Array.isArray(matrix) ? matrix.length : null, actualColumns: columns };
+      throw error;
+    }
+  }
+}
 async function excelWriteRange(input) {
+  excelValidateWriteMatrices(input);
   if (!input.previewOnly && input.overwriteConfirmed === true) return excelWriteRangeConfirmedFast(input);
   return Excel.run(async (context) => {
     const sheet = input.sheetName
@@ -2472,37 +2523,11 @@ async function excelListComments(input = {}) {
 
 async function excelReadUsedRange(input = {}) {
   return Excel.run(async (context) => {
-    const warnings = [];
-    const sheet = input.sheetName
-      ? context.workbook.worksheets.getItem(input.sheetName)
-      : context.workbook.worksheets.getActiveWorksheet();
-    const range = sheet.getUsedRangeOrNullObject
-      ? sheet.getUsedRangeOrNullObject()
-      : sheet.getUsedRange();
-    sheet.load("name");
-    range.load(["address", "values", "text", "rowCount", "columnCount"]);
-    if (input.includeFormulas) range.load("formulas");
-    const loadedBorders = input.includeFormats ? loadRangeFormats(range, warnings) : {};
-    await context.sync();
-    if (range.isNullObject) {
-      return { host: "Excel", sheetName: sheet.name, address: "", rowCount: 0, columnCount: 0, values: [], text: [], formulas: [], warnings };
-    }
-    const output = {
-      host: "Excel",
-      sheetName: sheet.name,
-      address: range.address,
-      rowCount: range.rowCount,
-      columnCount: range.columnCount,
-      values: range.values,
-      text: range.text,
-    };
-    if (input.includeFormulas) output.formulas = range.formulas;
-    if (input.includeFormats) {
-      output.formats = readRangeFormats(range, loadedBorders, warnings);
-      output.format = output.formats;
-    }
-    if (warnings.length) output.formatWarnings = warnings;
-    return output;
+    const sheet = input.sheetName ? context.workbook.worksheets.getItem(input.sheetName) : context.workbook.worksheets.getActiveWorksheet();
+    const nullable = typeof sheet.getUsedRangeOrNullObject === "function";
+    const range = nullable ? sheet.getUsedRangeOrNullObject() : sheet.getUsedRange();
+    const fields = ["values", "text", ...(input.includeFormulas ? ["formulas"] : [])];
+    return excelLoadReadRange(context, sheet, range, input, fields, { preflight: true, emptyAllowed: nullable });
   });
 }
 
@@ -2521,45 +2546,77 @@ async function excelFindCells(input) {
     const sheet = input.sheetName
       ? context.workbook.worksheets.getItem(input.sheetName)
       : context.workbook.worksheets.getActiveWorksheet();
-    const range = sheet.getUsedRangeOrNullObject
-      ? sheet.getUsedRangeOrNullObject()
-      : sheet.getUsedRange();
+    const nullable = !input.address && typeof sheet.getUsedRangeOrNullObject === "function";
+    const range = input.address ? sheet.getRange(input.address) : nullable ? sheet.getUsedRangeOrNullObject() : sheet.getUsedRange();
     sheet.load("name");
-    range.load(["address", "values", "formulas", "text", "rowCount", "columnCount"]);
+    range.load(["address", "rowCount", "columnCount"]);
+    if (nullable) range.load("isNullObject");
     await context.sync();
     if (range.isNullObject) {
       return { host: "Excel", sheetName: sheet.name, query, matchedCount: 0, matches: [], warnings: ["Worksheet used range is empty."] };
     }
+    excelReadLimit(input, Number(range.rowCount), Number(range.columnCount), range.address);
     const searchIn = input.searchIn || "values";
-    const sourceMatrix = searchIn === "formulas" ? range.formulas : searchIn === "text" ? range.text : range.values;
+    if (!["values", "formulas", "text"].includes(searchIn)) throw wordBatchError("INVALID_ARGUMENT", "Invalid searchIn");
     const origin = parseWorksheetAddress(range.address);
     const maxResults = Math.max(1, Math.floor(input.maxResults || 100));
-    const matches = [];
-    for (let rowIndex = 0; rowIndex < range.rowCount; rowIndex += 1) {
-      for (let columnIndex = 0; columnIndex < range.columnCount; columnIndex += 1) {
-        const candidate = sourceMatrix?.[rowIndex]?.[columnIndex];
-        if (!matchCellText(candidate, query, input)) continue;
-        const absoluteRow = origin.startRowIndex + rowIndex;
-        const absoluteColumn = origin.startColumnIndex + columnIndex;
-        const localAddress = cellAddressFromIndexes(absoluteRow, absoluteColumn);
-        matches.push({
-          address: `${sheet.name}!${localAddress}`,
-          value: range.values?.[rowIndex]?.[columnIndex],
-          formula: range.formulas?.[rowIndex]?.[columnIndex],
-          text: range.text?.[rowIndex]?.[columnIndex],
-          rowIndex: absoluteRow,
-          columnIndex: absoluteColumn,
+    const projected = range.rowCount * range.columnCount >= 10000 && maxResults <= 1000 && typeof range.getCell === "function";
+    range.load(projected ? [searchIn] : ["values", "formulas", "text"]);
+    await context.sync();
+    const scan = () => {
+      const sourceMatrix = range[searchIn];
+      const matches = [];
+      let matchedCount = 0;
+      for (let rowIndex = 0; rowIndex < range.rowCount; rowIndex += 1) {
+        for (let columnIndex = 0; columnIndex < range.columnCount; columnIndex += 1) {
+          const candidate = sourceMatrix?.[rowIndex]?.[columnIndex];
+          if (!matchCellText(candidate, query, input)) continue;
+          matchedCount += 1;
+          if (matches.length >= maxResults) continue;
+          const absoluteRow = origin.startRowIndex + rowIndex;
+          const absoluteColumn = origin.startColumnIndex + columnIndex;
+          const localAddress = cellAddressFromIndexes(absoluteRow, absoluteColumn);
+          matches.push({ row: rowIndex, column: columnIndex, candidate, address: `${sheet.name}!${localAddress}`, rowIndex: absoluteRow, columnIndex: absoluteColumn });
+        }
+      }
+      return { matches, matchedCount };
+    };
+    let { matches, matchedCount } = scan();
+    let samples = null;
+    if (projected && matches.length) {
+      try {
+        samples = matches.map(match => {
+          const cell = range.getCell(match.row, match.column);
+          cell.load(["values", "formulas", "text"]);
+          return cell;
         });
+        await context.sync();
+        if (samples.some((cell, index) => !Object.is(cell[searchIn]?.[0]?.[0], matches[index].candidate))) {
+          // The document changed between scans, so perform a fresh coherent
+          // full read instead of returning a sample with inconsistent metadata.
+          throw new Error("search sample changed");
+        }
+        if (samples.some(cell => !Array.isArray(cell.values) || !Array.isArray(cell.formulas) || !Array.isArray(cell.text))) throw new Error("sample metadata unavailable");
+      } catch {
+        samples = null;
+        range.load(["values", "formulas", "text"]);
+        await context.sync();
+        ({ matches, matchedCount } = scan());
       }
     }
+    matches = matches.map((match, i) => {
+      const cell = samples?.[i];
+      const field = key => cell ? cell[key]?.[0]?.[0] : range[key]?.[match.row]?.[match.column];
+      return { address: match.address, value: field("values"), formula: field("formulas"), text: field("text"), rowIndex: match.rowIndex, columnIndex: match.columnIndex };
+    });
     return {
       host: "Excel",
       sheetName: sheet.name,
       query,
       searchIn,
-      matchedCount: matches.length,
-      matches: matches.slice(0, maxResults),
-      truncated: matches.length > maxResults,
+      matchedCount,
+      matches,
+      truncated: matchedCount > matches.length,
       usedRangeAddress: range.address,
     };
   });
@@ -4849,17 +4906,55 @@ async function probeWordParagraphContainers(context, items, indexes, warnings = 
   return result;
 }
 
+// Only the public read path can use this shortcut; role/container/format
+// consumers (including all write preflight) keep the full original reader.
+async function wordReadTextPage(context, input, fields) {
+  const range = input.target === "Selection" ? context.document.getSelection() : context.document.body;
+  const paragraphs = range.paragraphs;
+  paragraphs.load("items");
+  await context.sync();
+  const items = paragraphs.items || [];
+  const total = items.length;
+  const startIndex = input.startIndex !== undefined ? Math.max(0, Math.min(total, Math.floor(Number(input.startIndex)))) : 0;
+  const endIndex = input.endIndex !== undefined ? Math.max(startIndex - 1, Math.min(total - 1, Math.floor(Number(input.endIndex)))) : total - 1;
+  const needText = fields.includes("previewText") || (fields.includes("text") && input.includeText !== false);
+  const selected = [];
+  for (let index = startIndex; index <= endIndex; index += 1) {
+    if (needText) items[index].load("text");
+    selected.push(index);
+  }
+  if (needText && selected.length) await context.sync();
+  const structures = selected.map(index => {
+    const item = { index };
+    if (needText) {
+      const text = items[index].text;
+      if (typeof text !== "string") throw new Error("Requested paragraph text unavailable");
+      if (fields.includes("previewText")) item.previewText = previewText(text, input.maxTextLength || 120);
+      if (fields.includes("text") && input.includeText !== false) item.text = text;
+    }
+    return item;
+  });
+  const truncated = endIndex < total - 1;
+  return { structures, totalCount: total, startIndex, endIndex, truncated, nextStartIndex: truncated ? endIndex + 1 : null, warnings: [] };
+}
+
 async function wordReadDocumentStructure(input) {
   input = input || {};
   const mode = ["text", "structure", "full"].includes(input.mode) ? input.mode : "full";
   const fields = Array.isArray(input.fields) && input.fields.length ? input.fields : null;
   return Word.run(async (context) => {
-    const result = await loadWordParagraphStructures(context, {
-      preset: "news_article",
-      detectHeadings: true,
-      ...input,
-      mode,
-    });
+    const containerFields = new Set(["container", "insideTable", "tableIndex", "tableRowCount", "tableColumnCount"]);
+    const includeContainer = input.includeContainer === true || (input.includeContainer !== false && (!fields || fields.some(field => containerFields.has(field))));
+    const options = { preset: "news_article", detectHeadings: true, ...input, mode, includeContainer,
+      ...(fields?.includes("text") && input.includeText === undefined ? { includeText: true } : {}) };
+    const textPage = !includeContainer && fields?.every(field => ["index", "text", "previewText"].includes(field))
+      && (input.startIndex !== undefined || input.endIndex !== undefined);
+    let result;
+    if (textPage) {
+      try { result = await wordReadTextPage(context, options, fields); }
+      catch { /* old hosts: preserve the existing full-load fallback */ }
+    }
+    if (!result) result = await loadWordParagraphStructures(context, options);
     const paragraphs = fields
       ? result.structures.map((item) => Object.fromEntries(fields.filter((field) => field in item).map((field) => [field, item[field]])))
       : result.structures;
@@ -7695,7 +7790,7 @@ function collectWordTableRangesForLoad(table, tableIndex, includeStyle = false, 
 }
 
 async function loadWordTableForRead(context, table, tableIndex, includeStyle = false, warnings = []) {
-  const stableProps = ["rowCount", "columnCount", "values"];
+  const stableProps = ["rowCount", "values"];
   const optionalProps = [
     "style",
     "styleBuiltIn",
@@ -7976,43 +8071,140 @@ async function wordReadTables(input = {}) {
   return Word.run(async (context) => {
     const warnings = [];
     const { tables, warnings: tableWarnings } = await loadWordTables(context, warnings);
+    const startTableIndex = Math.max(0, Math.floor(Number(input.startTableIndex) || 0));
     const maxTables = Math.max(1, Math.floor(input.maxTables || 20));
     const maxRows = Math.max(1, Math.floor(input.maxRows || 5));
     const maxColumns = Math.max(1, Math.floor(input.maxColumns || 5));
     const includeStyles = Boolean(input.includeStyles);
-    const limit = Math.min(tables.length, maxTables);
-    const loadedRanges = [];
-    for (let tableIndex = 0; tableIndex < limit; tableIndex += 1) {
-      loadedRanges.push(...await loadWordTableForRead(context, tables[tableIndex], tableIndex, includeStyles, tableWarnings));
-    }
-    await context.sync();
-    if (includeStyles) await loadWordRangeParagraphProperties(context, loadedRanges, tableWarnings);
+    const metadataOnly = input.metadataOnly === true;
+    if (metadataOnly && (includeStyles || input.includeValues)) throw wordBatchError("INVALID_ARGUMENT", "metadataOnly cannot be combined with includeValues or includeStyles");
+    const limit = Math.min(tables.length, startTableIndex + maxTables);
+    const selected = tables.slice(startTableIndex, limit);
     const output = [];
-    for (let tableIndex = 0; tableIndex < limit; tableIndex += 1) {
+    const loadedRanges = [];
+    let batchShapes = false;
+    const previews = new Map();
+    const fallbacks = new Set();
+    const shapes = new Map();
+    if (!includeStyles && selected.length) {
+      try {
+        // Word.Table has rowCount and isUniform, not columnCount. Derive
+        // the column count from actual TableRow.cellCount without reading text.
+        // For nonuniform tables the count is the maximum native row cell count.
+        for (const table of selected) table.load(["rowCount", "isUniform"]);
+        await context.sync();
+        const rowProbes = new Map();
+        for (let offset = 0; offset < selected.length; offset += 1) {
+          const table = selected[offset];
+          const rows = Number(table.rowCount);
+          if (!Number.isInteger(rows) || rows <= 0) continue;
+          shapes.set(offset, { rowCount: rows, columnCount: null });
+          try {
+            if (table.isUniform === true && typeof table.rows?.getFirst === "function") {
+              const row = table.rows.getFirst();
+              row.load("cellCount");
+              rowProbes.set(offset, { row });
+            } else if (rows <= 2000 && typeof table.rows?.load === "function") {
+              table.rows.load("items/cellCount");
+              rowProbes.set(offset, { rows: table.rows });
+            }
+          } catch (error) { tableWarnings.push("table row shape: " + formatOfficeError(error)); }
+        }
+        if (rowProbes.size) await context.sync();
+        for (const [offset, probe] of rowProbes) {
+          const shape = shapes.get(offset);
+          try {
+            const counts = probe.row ? [Number(probe.row.cellCount)] : probe.rows.items.map(row => Number(row.cellCount));
+            if ((probe.row || counts.length === shape.rowCount) && counts.length && counts.every(value => Number.isInteger(value) && value > 0)) {
+              shape.columnCount = Math.max(...counts);
+            }
+          } catch (error) { tableWarnings.push("table cell count: " + formatOfficeError(error)); }
+        }
+        batchShapes = selected.every((_, offset) => shapes.get(offset)?.columnCount > 0);
+      } catch (error) { tableWarnings.push("table shape batch: " + formatOfficeError(error)); }
+      if (batchShapes && !metadataOnly) {
+        // Large previews use cell.value only when supported; small tables and
+        // explicit includeValues use a single batched full matrix load.
+        for (let offset = 0; offset < selected.length; offset += 1) {
+          const table = selected[offset];
+          const { rowCount: rows, columnCount: cols } = shapes.get(offset);
+          const pr = Math.min(rows, maxRows), pc = Math.min(cols, maxColumns);
+          if (input.includeValues || table.isUniform !== true || rows * cols <= pr * pc || typeof table.getCell !== "function") {
+            fallbacks.add(offset);
+            continue;
+          }
+          try {
+            const cells = [];
+            for (let row = 0; row < pr; row += 1) {
+              const line = [];
+              for (let column = 0; column < pc; column += 1) {
+                const cell = table.getCell(row, column);
+                if (!cell || typeof cell.load !== "function") throw new Error("table cell value unavailable");
+                cell.load("value");
+                line.push(cell);
+              }
+              cells.push(line);
+            }
+            previews.set(offset, cells);
+          } catch { fallbacks.add(offset); }
+        }
+        try {
+          for (const offset of fallbacks) selected[offset].load("values");
+          await context.sync();
+          for (const [offset, cells] of previews) {
+            try {
+              const matrix = cells.map(row => row.map(cell => {
+                if (typeof cell.value !== "string") throw new Error("table cell value unavailable");
+                return cell.value;
+              }));
+              previews.set(offset, matrix);
+            } catch { previews.delete(offset); fallbacks.add(offset); }
+          }
+          const missing = [...fallbacks].filter(offset => {
+            try { return !Array.isArray(selected[offset].values); } catch { return true; }
+          });
+          if (missing.length) {
+            for (const offset of missing) selected[offset].load("values");
+            await context.sync();
+          }
+        } catch (error) {
+          tableWarnings.push("table preview batch fallback: " + formatOfficeError(error));
+          batchShapes = false;
+          previews.clear();
+        }
+      }
+    }
+    if (!batchShapes && metadataOnly && selected.length) tableWarnings.push("Some table dimensions are unavailable without reading full contents; metadata is partial.");
+    if (!batchShapes && !metadataOnly) {
+      for (let tableIndex = startTableIndex; tableIndex < limit; tableIndex += 1) {
+        loadedRanges.push(...await loadWordTableForRead(context, tables[tableIndex], tableIndex, includeStyles, tableWarnings));
+      }
+      await context.sync();
+      if (includeStyles) await loadWordRangeParagraphProperties(context, loadedRanges, tableWarnings);
+    }
+    for (let tableIndex = startTableIndex; tableIndex < limit; tableIndex += 1) {
       const table = tables[tableIndex];
-      const values = readTableValues(table, tableWarnings, `table ${tableIndex}`);
-      const shape = readWordTableShape(table, tableWarnings, `table ${tableIndex}`);
+      const preview = batchShapes ? previews.get(tableIndex - startTableIndex) : undefined;
+      const values = metadataOnly || preview ? [] : readTableValues(table, tableWarnings, `table ${tableIndex}`);
+      const shape = metadataOnly
+        ? (shapes.get(tableIndex - startTableIndex) || { rowCount: null, columnCount: null })
+        : batchShapes ? shapes.get(tableIndex - startTableIndex) : readWordTableShape(table, tableWarnings, `table ${tableIndex}`);
+      const cellPreview = metadataOnly ? [] : tableCellPreview(preview || values, maxRows, maxColumns);
+      const unavailable = !metadataOnly && !preview && shape.rowCount > 0 && !values.length;
+      if (unavailable) tableWarnings.push(`table ${tableIndex}: values unavailable; preview is partial`);
       const item = {
-        tableIndex,
-        index: tableIndex,
-        ...shape,
-        preview: tableCellPreview(values, maxRows, maxColumns),
-        cellPreview: tableCellPreview(values, maxRows, maxColumns),
+        tableIndex, index: tableIndex, ...shape,
+        preview: cellPreview, cellPreview,
         values: input.includeValues ? values : undefined,
-        truncated: values.length > maxRows || values.some((row) => Array.isArray(row) && row.length > maxColumns),
-        maxRows,
-        maxColumns,
+        truncated: metadataOnly || unavailable || (preview ? shape.rowCount > maxRows || shape.columnCount > maxColumns : values.length > maxRows || values.some(row => Array.isArray(row) && row.length > maxColumns)),
+        ...(unavailable ? { previewUnavailable: true } : {}),
+        ...(metadataOnly ? { dimensionsComplete: shape.rowCount > 0 && shape.columnCount > 0 } : {}),
+        maxRows, maxColumns,
       };
       if (includeStyles) item.style = readWordTableStyleSnapshot(table, tableWarnings, tableIndex);
       output.push(item);
     }
-    return {
-      host: "Word",
-      count: tables.length,
-      returnedCount: output.length,
-      tables: output,
-      warnings: tableWarnings,
-    };
+    return { host: "Word", count: tables.length, returnedCount: output.length, tables: output, nextStartTableIndex: limit < tables.length ? limit : null, warnings: tableWarnings };
   });
 }
 
@@ -9005,6 +9197,8 @@ async function registerSession() {
   });
   token = json.token;
   sessionId = json.session.sessionId;
+  officeHeartbeatIdentityAt = Date.now();
+  officeHeartbeatIdentityUrl = Office.context?.document?.url || "";
   localStorage.setItem("officeConnectorSessionToken", token);
   localStorage.removeItem("officeConnectorSessionId");
   if (sessionNode) sessionNode.textContent = sessionId;
@@ -9012,22 +9206,35 @@ async function registerSession() {
   setStatus("已连接 DSH，等待指令");
 }
 
+let officeHeartbeatInFlight = false;
+let officeHeartbeatIdentityAt = 0;
+let officeHeartbeatIdentityUrl = null;
 async function heartbeat() {
-  if (!token || !sessionId) return;
-  const documentIdentity = await readDocumentIdentity().catch(() => null);
-  await request(`/api/sessions/${sessionId}/heartbeat`, {
-    method: "POST",
-    body: JSON.stringify({ documentIdentity, commandProtocol: "execution-id-v1" }),
-  }).catch(async (error) => {
+  if (!token || !sessionId || officeHeartbeatInFlight) return;
+  officeHeartbeatInFlight = true;
+  try {
+    const url = Office.context?.document?.url || "";
+    let documentIdentity = null;
+    if (url !== officeHeartbeatIdentityUrl || Date.now() - officeHeartbeatIdentityAt >= 15000) {
+      documentIdentity = await readDocumentIdentity().catch(() => null);
+      if (documentIdentity) {
+        officeHeartbeatIdentityAt = Date.now();
+        officeHeartbeatIdentityUrl = url;
+      }
+    }
+    await request(`/api/sessions/${sessionId}/heartbeat`, {
+      method: "POST",
+      // Transport-only heartbeat cannot change the authoritative document key.
+      body: JSON.stringify({ ...(documentIdentity ? { documentIdentity } : {}), commandProtocol: "execution-id-v1" }),
+    });
+  } catch (error) {
     if (isRecoverableSessionError(error)) {
       setStatus("连接已刷新，正在重新注册会话");
       token = "";
       localStorage.removeItem("officeConnectorSessionToken");
-      await registerSession();
-      return;
-    }
-    setStatus(`心跳失败：${error.message}`);
-  });
+      try { await registerSession(); } catch (registerError) { setStatus(`重新连接失败：${registerError.message}`); }
+    } else setStatus(`心跳失败：${error.message}`);
+  } finally { officeHeartbeatInFlight = false; }
 }
 
 const OFFICE_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
@@ -9156,7 +9363,21 @@ async function pollOnce(waitMs = 0) {
   } finally {
     clearInterval(heartbeatTimer);
   }
-  const receiptBody = JSON.stringify(receipt);
+  let receiptBody = JSON.stringify(receipt);
+  // Read-only results may exceed the bridge's 8 MiB receipt limit. Return a
+  // small explicit error instead of permanently blocking the command channel.
+  // Never replace the receipt of any write or ambiguous operation.
+  if (receipt.ok && receiptBody.length > 2796202 && /^(?:excel\.(?:read_range|read_used_range|find_cells)|word\.(?:read_document_structure|read_tables))$/.test(identity.toolName)) {
+    let bytes = 0;
+    for (const char of receiptBody) {
+      const code = char.codePointAt(0);
+      bytes += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+      if (bytes > 8388608) break;
+    }
+    if (bytes > 8388608) receiptBody = JSON.stringify({ ...identity, ok: false, error: {
+      code: "READ_RESULT_TOO_LARGE", message: "Read result exceeds the bridge limit; retry with smaller ranges, pages or fewer fields.", details: { maxBytes: 8388608 },
+    } });
+  }
   for (;;) {
     try {
       await request(`/api/commands/${json.command.commandId}/result`, { method: "POST", body: receiptBody });

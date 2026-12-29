@@ -1,8 +1,8 @@
 # Connector Suite · DSH 插件形态
 
-> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.4.7**，自 v0.3.3 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
+> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.4.8**，自 v0.2.6 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
 
-> 下载安装包：[v0.4.7](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.7) · [v0.4.6](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.6) · [v0.4.5](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.5) · [v0.4.4](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.4) · [v0.4.3](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.3) · [v0.4.2](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.2) · [v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.1) · [v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
+> 下载安装包：[v0.4.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.8) · [v0.4.7](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.7) · [v0.4.6](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.6) · [v0.4.5](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.5) · [v0.4.4](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.4) · [v0.4.3](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.3) · [v0.4.2](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.2) · [v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.1) · [v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
 
 ## 许可 / License
 
@@ -194,6 +194,8 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 **v0.4.3 修复（et 族）。** `et.write_range` / `et.write_blocks` 写入默认值修复：以 `=` 开头的字符串值默认按字面文本写入，字符串值默认不做宿主类型推断（`"2025-12-31"`、`"1-5"` 保持文本）；显式传 `forceText: false` 或 `treatLeadingEqualsAsFormula: true` 可恢复旧的宿主推断 / 公式行为。回读校验改为宽容判定：回读与写入值仅在宿主归一化（全角 ↔ 半角标点、去首尾 / 折叠空白）或文本→数字 / 日期强转上不同时，只作为 warning 上报，block 仍为 `ok`，不再中断 `et.write_blocks` 批次；`et.write_blocks` 顶层新增 `treatLeadingEqualsAsFormula`。
 
 `et.write_range` 与 `et.write_blocks` 的写入路径行为（**本段为 v0.4.3 起的新默认，取代 v0.4.2 的旧行为**）：字符串值现在**默认按文本写入**，不做宿主类型推断——`"2025-12-31"`、`"1-5"`、`"2026E"` 保持文本，不会静默转成日期序列值 / 数字；数值保持数值；显式传 `forceText: false` 恢复旧的宿主推断行为；调用方提供的 `numberFormats` 优先于默认文本格式。以 `=` 开头的字符串值现在**默认按字面文本写入**，除非显式传 `treatLeadingEqualsAsFormula: true`；`formulas` / `formulaRanges` 不受影响，仍写真实公式。写入后回读校验**为宽容判定**：回读与写入值仅在宿主归一化上不同（全角 ↔ 半角标点，如 `（ ） ， 。 ： ； ＋ － ＝`、去首尾 / 折叠空白），或对预期文本值发生文本→数字 / 日期强转时，只作为 warning（`verificationOnly` 风格）上报，block 仍为 `ok`，也不会中断 `et.write_blocks` 的后续 block；真实失败（工作表受保护、写入完全未生效）仍是致命错误（`SHEET_PROTECTED` / `WRITE_NOT_APPLIED`）。`et.write_blocks` 的 `forceText` / `sheetName` 可在顶层与每个 block 各自带：block 自身值优先于顶层，顶层值会下发给未自带值的 block。
+
+**v0.4.8 性能专项。** 四宿主按需读取、范围预算与分页；WPS 公式错误矩阵快速路径、原生段落索引、表格目录分页；Excel 字段投影与有界搜索；Word 多表批量加载及预览、纯文本段落页按需加载、按需容器探测；Office 心跳单飞、WPS 对账合并心跳与长轮询及时重新挂起、侧栏合并摘要、闲置终态结果定期回收、回执大小及耗时统计。覆盖确认、目标身份校验、写锁、写后验证、幂等/对账机制保持不变。596 项自动测试通过、14 项跳过，Mac 四宿主核心读写、落盘及 A/B 隔离实机验收通过；Windows 已通过 CI，尚未实际宿主验收。WPS 文字与表格建议顺序启动加载项；大范围公式完整核验须按分块结果确认。
 
 **v0.4.7 界面微调。** 根据真实 DSH 导航栏试用反馈，双层方框图标改为原生 DSH 配色：未选中继承宿主图标颜色，选中跟随主题品牌色。导航 SVG 无背景方块，完全透出宿主选择态底色；标题图标仍可使用主题底色。增加导航透明度与原生配色回归断言。连接器标识、工具协议、文档操作与配置逻辑不变。WPS 客户端版本及脚本缓存标记 20261229-dsh.11 同步更新。
 
