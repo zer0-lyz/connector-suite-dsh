@@ -7,8 +7,8 @@ function resolveWpsConnectorBridgeUrl() {
   }
   return origin;
 }
-const WPS_CONNECTOR_CLIENT_VERSION = "0.4.2";
-const WPS_CONNECTOR_CLIENT_BUILD = "2026.12.27-dsh.1";
+const WPS_CONNECTOR_CLIENT_VERSION = "0.4.3";
+const WPS_CONNECTOR_CLIENT_BUILD = "2026.12.28-dsh.2";
 const WPS_CONNECTOR_SELECTION_PREVIEW_CELL_LIMIT = 256;
 const WPS_CONNECTOR_ET_DISPLAY_TEXT_CELL_LIMIT = 256;
 const WPS_CONNECTOR_ET_SOURCE_MAX_CELLS = 100000;
@@ -2377,6 +2377,7 @@ function wpsConnectorEtVerifyPreparedWrite(prepared) {
     ? wpsConnectorNormalizeValues(wpsConnectorMember(range, "Formula") || wpsConnectorMember(range, "FormulaLocal"))
     : null;
   const diffs = [];
+  const warnings = [];
   const pushDiff = (row, column, field, expected, actual) => {
     if (diffs.length >= 20) return;
     diffs.push({ address: wpsConnectorA1(row, column), field, expected, actual: actual ?? null });
@@ -2402,8 +2403,13 @@ function wpsConnectorEtVerifyPreparedWrite(prepared) {
           continue;
         }
         const actualValue = actualValues[r]?.[c] ?? null;
-        if (wpsConnectorEtNormalizeCompareValue(row[c]) !== wpsConnectorEtNormalizeCompareValue(actualValue)) {
+        const cellAddress = wpsConnectorA1(absoluteRow, absoluteColumn);
+        const classification = wpsConnectorEtClassifyValueDiff(row[c], actualValue);
+        if (classification === "mismatch") {
           pushDiff(absoluteRow, absoluteColumn, "values", row[c], actualValue);
+        } else if (classification !== "match") {
+          // 归一化等价/推断等价不是差异：记 warning，绝不能算 WRITE_NOT_APPLIED。
+          if (warnings.length < 20) warnings.push(wpsConnectorEtVerificationWarning(classification, cellAddress, "values", row[c], actualValue));
         }
       }
     }
@@ -2424,6 +2430,7 @@ function wpsConnectorEtVerifyPreparedWrite(prepared) {
     checkedCount,
     mismatchCount: diffs.length,
     diffs,
+    warnings,
     truncated: diffs.length >= 20,
     sheetProtected: wpsConnectorEtSheetProtection(sheet),
   };
@@ -2505,7 +2512,10 @@ function wpsConnectorEtPrepareWrite(input = {}) {
     explicitFormulas,
     numberFormats,
     formulaRanges,
-    treatLeadingEqualsAsFormula: input.treatLeadingEqualsAsFormula !== false,
+    treatLeadingEqualsAsFormula: input.treatLeadingEqualsAsFormula === true,
+    // P0-3 文本保真默认开启：字符串值默认按文本写入（宿主不得做日期/数字推断）。
+    // 逃生舱：显式 forceText:false 恢复宿主推断；显式 numberFormats 对命中单元格优先于默认文本格式。
+    textPreserveStrings: input.forceText !== false,
     forceText,
     skipOverwriteCheck: input.skipOverwriteCheck === true,
   };
@@ -2514,11 +2524,13 @@ function wpsConnectorEtPrepareWrite(input = {}) {
   if (!prepared.skipOverwriteCheck) wpsConnectorEtAssertOverwriteAllowed(prepared, input.overwriteConfirmed === true);
   return prepared;
 }
-// P0-2 forceText 支撑：找出"会被宿主静默转换的文本单元格"在矩阵里的位置。
+// P0-2/P0-3 forceText 支撑：找出"会被宿主静默转换的文本单元格"在矩阵里的位置。
 // 只挑非空字符串且不是派生公式的格子：数字/布尔/null 保持宿主默认推断；
-// 以 "=" 开头的串按公式写入（treatLeadingEqualsAsFormula=false 时全部按文本），不能套 "@"。
-function wpsConnectorEtForceTextCells(values, treatLeadingEqualsAsFormula) {
+// 以 "=" 开头的串在 treatLeadingEqualsAsFormula=true 时按公式写入，不能套 "@"。
+// numberFormats 显式覆盖到的单元格不套 "@"：调用方的数字格式优先于默认文本保真。
+function wpsConnectorEtForceTextCells(values, treatLeadingEqualsAsFormula, numberFormats) {
   const normalized = wpsConnectorNormalizeValues(values);
+  const formatMatrix = numberFormats != null ? wpsConnectorNormalizeValues(numberFormats) : null;
   const cells = [];
   let nonEmptyCount = 0;
   let onlyStrings = true;
@@ -2530,15 +2542,20 @@ function wpsConnectorEtForceTextCells(values, treatLeadingEqualsAsFormula) {
       nonEmptyCount += 1;
       if (typeof value !== "string") { onlyStrings = false; continue; }
       if (treatLeadingEqualsAsFormula && value.trimStart().startsWith("=")) continue;
+      if (formatMatrix) {
+        const formatRow = Array.isArray(formatMatrix[r]) ? formatMatrix[r] : [formatMatrix[r]];
+        const formatValue = formatRow[c];
+        if (formatValue !== null && formatValue !== undefined && String(formatValue).trim() !== "") continue;
+      }
       cells.push({ row: r + 1, column: c + 1 });
     }
   }
   return { normalized, cells, nonEmptyCount };
 }
 function wpsConnectorEtApplyForceTextFormat(prepared) {
-  const { sheet, range, values, treatLeadingEqualsAsFormula } = prepared;
-  const { cells, nonEmptyCount } = wpsConnectorEtForceTextCells(values, treatLeadingEqualsAsFormula);
-  if (!cells.length) return;
+  const { sheet, range, values, treatLeadingEqualsAsFormula, numberFormats } = prepared;
+  const { cells, nonEmptyCount } = wpsConnectorEtForceTextCells(values, treatLeadingEqualsAsFormula, numberFormats);
+  if (!cells.length) return 0;
   // 两种属性都能设为文本格式：优先 NumberFormatLocal，宿主不支持时回退 NumberFormat；
   // 两者都失败说明 forceText 在这个宿主上无法兑现，必须显式报错而不是假装成功。
   const setTextFormat = (target) => {
@@ -2551,7 +2568,7 @@ function wpsConnectorEtApplyForceTextFormat(prepared) {
   // 才整段设一次 "@"；否则逐格设置，避免把 "@" 套到公式格上导致公式被当成文本写入。
   if (cells.length === nonEmptyCount) {
     if (!setTextFormat(range)) refuse();
-    return;
+    return cells.length;
   }
   const startRow = Number(wpsConnectorMember(range, "Row")) || 1;
   const startColumn = Number(wpsConnectorMember(range, "Column")) || 1;
@@ -2560,21 +2577,27 @@ function wpsConnectorEtApplyForceTextFormat(prepared) {
     try { cellRange = sheet.Range(wpsConnectorA1(startRow + cell.row - 1, startColumn + cell.column - 1)); } catch {}
     if (!cellRange || !setTextFormat(cellRange)) refuse();
   }
+  return cells.length;
 }
 function wpsConnectorEtApplyPreparedWrite(prepared) {
   const { sheet, range, address, requestedAddress, values, explicitFormulas, numberFormats, formulaRanges, treatLeadingEqualsAsFormula } = prepared;
   let formulasApplied = false;
   let numberFormatsApplied = false;
-  if (prepared.forceText && values) wpsConnectorEtApplyForceTextFormat(prepared);
+  let textCellsFormatted = 0;
+  // numberFormats 必须先于默认文本保真应用：文本保真只对 numberFormats 未覆盖的
+  // 字符串单元格补 "@"，两者不会互相覆盖（显式 forceText 与 numberFormats 冲突仍在预检拒绝）。
+  if (numberFormats) {
+    // numberFormats 与写入区域同尺寸（上面已校验），不会再触发 WPS 的"同一格式铺满"或"丢行"。
+    numberFormatsApplied = wpsConnectorSetMatrixProperty(range, "NumberFormatLocal", numberFormats);
+  }
+  if (values && (prepared.forceText === true || prepared.textPreserveStrings === true)) {
+    textCellsFormatted = wpsConnectorEtApplyForceTextFormat(prepared);
+  }
   if (values) range.Value2 = wpsConnectorNormalizeValues(values);
   const formulas = explicitFormulas || (treatLeadingEqualsAsFormula && values ? wpsConnectorLeadingEqualsToFormulas(values) : null);
   if (formulas) formulasApplied = wpsConnectorApplyFormulaMatrix(sheet, range, formulas);
   for (const item of formulaRanges) {
     if (wpsConnectorApplyFormulaMatrix(sheet, sheet.Range(item.address), item.formulas)) formulasApplied = true;
-  }
-  if (numberFormats) {
-    // numberFormats 与写入区域同尺寸（上面已校验），不会再触发 WPS 的"同一格式铺满"或"丢行"。
-    numberFormatsApplied = wpsConnectorSetMatrixProperty(range, "NumberFormatLocal", numberFormats);
   }
   const shape = wpsConnectorRangeShape(range, values || formulas || [[null]]);
   return {
@@ -2587,7 +2610,7 @@ function wpsConnectorEtApplyPreparedWrite(prepared) {
     columnCount: shape.columnCount,
     formulasApplied,
     numberFormatsApplied,
-    forceText: prepared.forceText === true,
+    forceText: prepared.forceText === true || textCellsFormatted > 0,
   };
 }
 function wpsConnectorEtWriteRange(input = {}) {
@@ -2606,10 +2629,20 @@ function wpsConnectorEtWriteRange(input = {}) {
     };
   }
   wpsConnectorEtAssertWriteApplied(prepared, verification);
+  const passed = verification.warnings.length === 0;
   return {
     ...output,
     verified: true,
-    verification: { status: "passed", ok: true, expectedCount: verification.expectedCount, checkedCount: verification.checkedCount, mismatchCount: 0, diffs: [], truncated: false },
+    verification: {
+      status: passed ? "passed" : "passed_with_warnings",
+      ok: true,
+      expectedCount: verification.expectedCount,
+      checkedCount: verification.checkedCount,
+      mismatchCount: 0,
+      diffs: [],
+      warnings: verification.warnings,
+      truncated: false,
+    },
   };
 }
 function wpsConnectorColorValue(value) {
@@ -3444,6 +3477,7 @@ function wpsConnectorEtNormalizeBlocks(input = {}) {
   const blocks = Array.isArray(input.blocks) ? input.blocks : [];
   const topSheetName = input.sheetName;
   const topForceText = input.forceText;
+  const topTreatLeadingEquals = input.treatLeadingEqualsAsFormula;
   return blocks.map((block) => {
     if (!block || typeof block !== "object" || Array.isArray(block)) return block;
     const normalized = { ...block };
@@ -3452,6 +3486,9 @@ function wpsConnectorEtNormalizeBlocks(input = {}) {
     }
     if (topForceText !== undefined && normalized.forceText === undefined) {
       normalized.forceText = topForceText;
+    }
+    if (topTreatLeadingEquals !== undefined && normalized.treatLeadingEqualsAsFormula === undefined) {
+      normalized.treatLeadingEqualsAsFormula = topTreatLeadingEquals;
     }
     return normalized;
   });
@@ -3499,6 +3536,7 @@ function wpsConnectorEtWriteBlocks(input = {}) {
   for (const [index, block] of blocks.entries()) {
     const steps = [];
     let blockForceText = false;
+    let blockWarnings = null;
     try {
       if (!block.address) wpsConnectorFail("INVALID_ADDRESS", "blocks[].address is required.", { field: "blocks[].address", index });
       if (block.values !== undefined || block.formulas || block.formulaRanges || block.numberFormats) {
@@ -3530,11 +3568,14 @@ function wpsConnectorEtWriteBlocks(input = {}) {
           if (!input.continueOnError) break;
           continue;
         }
+        // T2：归一化/推断等价只记 warning，这一块保持 ok:true，批量继续执行后续块。
+        if (verification.warnings.length) steps.push({ step: "verify", ok: true, warnings: verification.warnings });
+        blockWarnings = verification.warnings.length ? verification.warnings : null;
       }
       if (block.format) {
         steps.push({ step: "format", ok: true, result: wpsConnectorEtFormatRange({ ...block.format, sheetName: block.sheetName, address: block.address, sessionId: input.sessionId }) });
       }
-      results.push({ index, address: block.address, ok: true, steps, forceText: blockForceText });
+      results.push({ index, address: block.address, ok: true, steps, forceText: blockForceText, ...(blockWarnings ? { warnings: blockWarnings } : {}) });
     } catch (error) {
       const details = wpsConnectorErrorDetails(error, `block:${index}`);
       // 写后格式失败也要记录前一步已写：steps 必须保留。
@@ -3549,6 +3590,66 @@ function wpsConnectorEtNormalizeCompareValue(value) {
   if (typeof value === "number" && Object.is(value, -0)) return "0";
   if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
   return String(value);
+}
+// T2 验证容差：宿主可能把全角标点回读成半角（或相反），也可能增删首尾/内部空白。
+// 这些是"同一文本"的不同呈现，比较前统一归一化；归一化后相同不算差异、
+// 至多作为 warning 报告给调用方，绝不能变成 WRITE_NOT_APPLIED / 中断批量。
+function wpsConnectorEtNormalizePunctuationText(text) {
+  // 全角 ASCII 区（U+FF01–U+FF5E：（）＋－＝，。：；等）折算成半角。
+  return String(text ?? "").replace(/[\uFF01-\uFF5E]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
+}
+function wpsConnectorEtNormalizeCompareText(value) {
+  return wpsConnectorEtNormalizePunctuationText(value).trim().replace(/\s+/g, " ");
+}
+// T2 容差：expected 是字符串而宿主把它推断成了数字/日期序列值 —— 只要这个数字
+// 恰好是该字符串的标准推断结果（日期串/月-日串/纯数字/百分比），视为"推断等价"，
+// 降级为 warning 而不是失败（forceText:false 逃生舱下这是宿主的合法行为）。
+function wpsConnectorEtCoercionEquivalent(expected, actual) {
+  if (typeof expected !== "string" || typeof actual !== "number" || !Number.isFinite(actual)) return false;
+  const candidates = [String(expected).trim(), wpsConnectorEtNormalizeCompareText(expected)];
+  for (const text of candidates) {
+    if (!text) continue;
+    const date = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(text);
+    if (date) {
+      const [year, month, day] = [Number(date[1]), Number(date[2]), Number(date[3])];
+      const serial = Math.round((Date.UTC(year, month - 1, day) - Date.UTC(1899, 11, 30)) / 86400000);
+      if (actual === serial) return true;
+    }
+    const monthDay = /^(\d{1,2})-(\d{1,2})$/.exec(text);
+    if (monthDay) {
+      // 宿主按"本月 M 月 D 日"推断出日期序列值（年份随运行时），或只保留日号。
+      const year = new Date().getFullYear();
+      for (const offset of [-1, 0, 1]) {
+        const serial = Math.round((Date.UTC(year + offset, Number(monthDay[1]) - 1, Number(monthDay[2])) - Date.UTC(1899, 11, 30)) / 86400000);
+        if (actual === serial) return true;
+      }
+      if (actual === Number(monthDay[2])) return true;
+    }
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(text) && Number(text) === actual) return true;
+    if (/^[+-]?\d+(?:\.\d+)?%$/.test(text) && Number(text.slice(0, -1)) / 100 === actual) return true;
+  }
+  return false;
+}
+// 单元格值比对分类：match / normalization(全角半角+空白) / coercion(文本→数字日期推断) / mismatch。
+function wpsConnectorEtClassifyValueDiff(expected, actual) {
+  const expectedText = wpsConnectorEtNormalizeCompareValue(expected);
+  const actualText = wpsConnectorEtNormalizeCompareValue(actual);
+  if (expectedText === actualText) return "match";
+  if (expectedText !== "" && actualText !== "" && wpsConnectorEtNormalizeCompareText(expectedText) === wpsConnectorEtNormalizeCompareText(actualText)) return "normalization";
+  if (wpsConnectorEtCoercionEquivalent(expected, actual)) return "coercion";
+  return "mismatch";
+}
+function wpsConnectorEtVerificationWarning(kind, address, field, expected, actual) {
+  return {
+    kind,
+    address: address ?? null,
+    field,
+    expected: expected ?? null,
+    actual: actual ?? null,
+    note: kind === "normalization"
+      ? "Read-back differs only by full-width/half-width punctuation or whitespace normalization; treated as equivalent."
+      : "The host coerced the intended text into a number/date serial; treated as equivalent-with-warning, not a write failure.",
+  };
 }
 // 公式比较前去掉工作表引用两侧的单引号：WPS 回读 `=ROUND('复核报告结论表'!B5/10000,2)` 时
 // 可能省掉引号变成 `=ROUND(复核报告结论表!B5/10000,2)`，两者是同一个公式。
@@ -3604,7 +3705,10 @@ function wpsConnectorEtStripSheetReferenceQuotes(text) {
   return out;
 }
 function wpsConnectorEtNormalizeFormulaText(value) {
-  return wpsConnectorEtStripSheetReferenceQuotes(String(value ?? "")).replace(/\s+/g, "").toLowerCase();
+  // 公式文本同样容忍全角/半角标点差异：宿主或调用方都可能以全角形式书写运算符/括号。
+  return wpsConnectorEtNormalizePunctuationText(wpsConnectorEtStripSheetReferenceQuotes(String(value ?? "")))
+    .replace(/\s+/g, "")
+    .toLowerCase();
 }
 function wpsConnectorEtCompareValueMatrix(expected, actual, field, targetAddress) {
   const exp = wpsConnectorNormalizeValues(expected);
@@ -3614,9 +3718,13 @@ function wpsConnectorEtCompareValueMatrix(expected, actual, field, targetAddress
     const expRow = Array.isArray(exp[r]) ? exp[r] : [exp[r]];
     const actRow = Array.isArray(act[r]) ? act[r] : [act[r]];
     for (let c = 0; c < expRow.length && diffs.length < 20; c += 1) {
-      if (wpsConnectorEtNormalizeCompareValue(expRow[c]) !== wpsConnectorEtNormalizeCompareValue(actRow[c])) {
-        diffs.push({ address: targetAddress, field, row: r + 1, col: c + 1, expected: expRow[c], actual: actRow[c] ?? null });
-      }
+      // T2 容差：全角/半角标点与空白归一化后相同 = 匹配；文本→数字/日期推断 = 等价差异（tolerant 标记）。
+      const classification = wpsConnectorEtClassifyValueDiff(expRow[c], actRow[c]);
+      if (classification === "match" || classification === "normalization") continue;
+      diffs.push({
+        address: targetAddress, field, row: r + 1, col: c + 1, expected: expRow[c], actual: actRow[c] ?? null,
+        ...(classification === "coercion" ? { tolerant: "coercion" } : {}),
+      });
     }
   }
   return diffs;
@@ -3639,14 +3747,15 @@ function wpsConnectorEtCompareFormulaMatrix(expected, actual, targetAddress) {
   return diffs;
 }
 function wpsConnectorEtVerifyBlockWrite(record, diffs) {
+  const warnings = [];
   const block = record.block;
   const sheet = record.preparedWrite?.sheet || wpsConnectorSheet({ sheetName: block.sheetName });
   const targetAddress = record.output?.address || block.address;
   const range = sheet.Range(targetAddress);
-  // values 里以 "=" 开头的串会按公式写入（treatLeadingEqualsAsFormula 默认 true），
+  // values 里以 "=" 开头的串在 treatLeadingEqualsAsFormula=true（显式开启）时按公式写入，
   // 回读 Value2 得到的是计算结果：这些单元格必须改比公式文本，否则必然误报
   // WRITE_NOT_APPLIED（与 wpsConnectorEtVerifyPreparedWrite 同一规则）。
-  const treatLeadingEqualsAsFormula = block.treatLeadingEqualsAsFormula !== false;
+  const treatLeadingEqualsAsFormula = block.treatLeadingEqualsAsFormula === true;
   const derivedFormulas = block.values && treatLeadingEqualsAsFormula ? wpsConnectorLeadingEqualsToFormulas(block.values) : null;
   const actualFormulas = (block.values && derivedFormulas)
     ? wpsConnectorNormalizeValues(wpsConnectorMember(range, "Formula") || wpsConnectorMember(range, "FormulaLocal"))
@@ -3656,27 +3765,30 @@ function wpsConnectorEtVerifyBlockWrite(record, diffs) {
   if (block.values !== undefined) {
     expectedCount += 1;
     checkedCount += 1;
-    if (derivedFormulas) {
-      const expected = wpsConnectorNormalizeValues(block.values);
-      const actualValues = wpsConnectorNormalizeValues(wpsConnectorMember(range, "Value2"));
-      const startRow = Number(wpsConnectorMember(range, "Row")) || 1;
-      const startColumn = Number(wpsConnectorMember(range, "Column")) || 1;
-      for (let r = 0; r < expected.length && diffs.length < 20; r += 1) {
-        const row = Array.isArray(expected[r]) ? expected[r] : [expected[r]];
-        for (let c = 0; c < row.length && diffs.length < 20; c += 1) {
-          const expectedFormula = Array.isArray(derivedFormulas[r]) ? derivedFormulas[r][c] : "";
-          if (typeof expectedFormula === "string" && expectedFormula.trim()) {
-            const actualFormula = actualFormulas[r]?.[c] ?? "";
-            if (wpsConnectorEtNormalizeFormulaText(expectedFormula) !== wpsConnectorEtNormalizeFormulaText(actualFormula)) {
-              diffs.push({ address: wpsConnectorA1(startRow + r, startColumn + c), field: "formulas", expected: expectedFormula, actual: actualFormula || null });
-            }
-          } else if (wpsConnectorEtNormalizeCompareValue(row[c]) !== wpsConnectorEtNormalizeCompareValue(actualValues[r]?.[c] ?? null)) {
-            diffs.push({ address: wpsConnectorA1(startRow + r, startColumn + c), field: "values", expected: row[c], actual: actualValues[r]?.[c] ?? null });
+    const expected = wpsConnectorNormalizeValues(block.values);
+    const actualValues = wpsConnectorNormalizeValues(wpsConnectorMember(range, "Value2"));
+    const startRow = Number(wpsConnectorMember(range, "Row")) || 1;
+    const startColumn = Number(wpsConnectorMember(range, "Column")) || 1;
+    for (let r = 0; r < expected.length && diffs.length < 20; r += 1) {
+      const row = Array.isArray(expected[r]) ? expected[r] : [expected[r]];
+      for (let c = 0; c < row.length && diffs.length < 20; c += 1) {
+        const expectedFormula = derivedFormulas && Array.isArray(derivedFormulas[r]) ? derivedFormulas[r][c] : "";
+        if (typeof expectedFormula === "string" && expectedFormula.trim()) {
+          const actualFormula = actualFormulas[r]?.[c] ?? "";
+          if (wpsConnectorEtNormalizeFormulaText(expectedFormula) !== wpsConnectorEtNormalizeFormulaText(actualFormula)) {
+            diffs.push({ address: wpsConnectorA1(startRow + r, startColumn + c), field: "formulas", expected: expectedFormula, actual: actualFormula || null });
           }
+          continue;
+        }
+        const actualValue = actualValues[r]?.[c] ?? null;
+        const classification = wpsConnectorEtClassifyValueDiff(row[c], actualValue);
+        if (classification === "mismatch") {
+          diffs.push({ address: wpsConnectorA1(startRow + r, startColumn + c), field: "values", expected: row[c], actual: actualValue });
+        } else if (classification !== "match") {
+          // T2：归一化/推断等价降级为 warning，块保持 ok，批量继续。
+          if (warnings.length < 20) warnings.push(wpsConnectorEtVerificationWarning(classification, wpsConnectorA1(startRow + r, startColumn + c), "values", row[c], actualValue));
         }
       }
-    } else {
-      diffs.push(...wpsConnectorEtCompareValueMatrix(block.values, wpsConnectorMember(range, "Value2"), "values", targetAddress));
     }
   }
   if (block.formulas !== undefined || (Array.isArray(block.formulaRanges) && block.formulaRanges.length)) {
@@ -3716,7 +3828,7 @@ function wpsConnectorEtVerifyBlockWrite(record, diffs) {
       if (expected !== actual) diffs.push({ address: targetAddress, field: "fontColor", expected, actual });
     }
   }
-  return { expectedCount, checkedCount };
+  return { expectedCount, checkedCount, warnings };
 }
 function wpsConnectorEtWriteBlocksVerified(input = {}) {
   const blocks = wpsConnectorEtNormalizeBlocks(input);
@@ -3787,6 +3899,7 @@ function wpsConnectorEtWriteBlocksVerified(input = {}) {
   }
   // Phase 3: one logical verification pass over applied blocks (readback per block).
   const diffs = [];
+  const verificationWarnings = [];
   let expectedCount = 0;
   let checkedCount = 0;
   let verificationError = null;
@@ -3807,6 +3920,11 @@ function wpsConnectorEtWriteBlocksVerified(input = {}) {
       }
       expectedCount += counted.expectedCount;
       checkedCount += counted.checkedCount;
+      if (counted.warnings?.length) {
+        record.warnings = counted.warnings;
+        record.steps.push({ step: "verify", ok: true, warnings: counted.warnings });
+        verificationWarnings.push(...counted.warnings);
+      }
       diffs.push(...blockDiffs);
       if (blockDiffs.length === 0) continue;
       // 块级归因：这一块没写进去就必须 ok:false，不能只在汇总里报 mismatch。
@@ -3832,19 +3950,21 @@ function wpsConnectorEtWriteBlocksVerified(input = {}) {
     verificationError = wpsConnectorErrorDetails(error, "verification");
   }
   const verification = verificationError
-    ? { status: "error", ok: false, expectedCount, checkedCount, mismatchCount: diffs.length, diffs: diffs.slice(0, 20), truncated: diffs.length > 20, error: verificationError }
+    ? { status: "error", ok: false, expectedCount, checkedCount, mismatchCount: diffs.length, diffs: diffs.slice(0, 20), warnings: verificationWarnings, truncated: diffs.length > 20, error: verificationError }
     : {
-        status: diffs.length === 0 ? "passed" : "mismatch",
+        status: diffs.length === 0 ? (verificationWarnings.length === 0 ? "passed" : "passed_with_warnings") : "mismatch",
         ok: diffs.length === 0,
         expectedCount,
         checkedCount,
         mismatchCount: diffs.length,
         diffs: diffs.slice(0, 20),
+        warnings: verificationWarnings,
         truncated: diffs.length > 20,
       };
   const results = records.map((record) => {
     const output = { index: record.index, address: record.block.address || "", ok: record.ok, steps: record.steps || [] };
     if (record.output) output.forceText = record.output.forceText === true;
+    if (record.warnings?.length) output.warnings = record.warnings;
     if (record.skipped) output.skipped = true;
     if (record.error) output.error = record.error;
     return output;

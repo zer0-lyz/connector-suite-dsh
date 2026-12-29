@@ -1,8 +1,8 @@
 # Connector Suite · DSH 插件形态
 
-> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.4.2**，自 v0.3.3 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
+> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.4.3**，自 v0.3.3 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
 
-> 下载安装包：[v0.4.2](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.2) · [v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.1) · [v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
+> 下载安装包：[v0.4.3](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.3) · [v0.4.2](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.2) · [v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.1) · [v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
 
 ## 许可 / License
 
@@ -191,7 +191,9 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 
 **v0.4.2 新增（et 族）。** 新增 `et.freeze_panes`（冻结 / 取消冻结窗格；冻结是窗口级属性，**只对当前活动表生效**，传入非活动表 `sheetName` 返回 `ET_FREEZE_REQUIRES_ACTIVE_SHEET`，不会静默切表；`clear: true` 取消冻结；`rows` 与 `columns` 同时为 0 返回 `INVALID_ARGUMENT`）与 `et.set_tab_color`（设置 / 清除工作表标签颜色；`clear: true` 或 `color` 为空 / `"none"` 表示清除；`color` 必须是 `#RRGGBB`）。
 
-`et.write_range` 与 `et.write_blocks` 新增可选 `forceText`：开启后把文本型值以文本格式写入，避免宿主把 `"2025-12-31"`、`"1-5"`、`"2026E"` 静默转成日期序列值 / 数字；与 `numberFormats` 互斥（同传报 `INVALID_ARGUMENT`），不影响 `formulas` / `formulaRanges`。默认模式行为不变：宿主仍会转换，且既有写入回读校验会把这种转换判为不一致并报 `WRITE_NOT_APPLIED`，`forceText` 是消除该问题的手段。`et.write_blocks` 的 `forceText` / `sheetName` 可在顶层与每个 block 各自带：block 自身值优先于顶层，顶层值会下发给未自带值的 block。
+**v0.4.3 修复（et 族）。** `et.write_range` / `et.write_blocks` 写入默认值修复：以 `=` 开头的字符串值默认按字面文本写入，字符串值默认不做宿主类型推断（`"2025-12-31"`、`"1-5"` 保持文本）；显式传 `forceText: false` 或 `treatLeadingEqualsAsFormula: true` 可恢复旧的宿主推断 / 公式行为。回读校验改为宽容判定：回读与写入值仅在宿主归一化（全角 ↔ 半角标点、去首尾 / 折叠空白）或文本→数字 / 日期强转上不同时，只作为 warning 上报，block 仍为 `ok`，不再中断 `et.write_blocks` 批次；`et.write_blocks` 顶层新增 `treatLeadingEqualsAsFormula`。
+
+`et.write_range` 与 `et.write_blocks` 的写入路径行为（**本段为 v0.4.3 起的新默认，取代 v0.4.2 的旧行为**）：字符串值现在**默认按文本写入**，不做宿主类型推断——`"2025-12-31"`、`"1-5"`、`"2026E"` 保持文本，不会静默转成日期序列值 / 数字；数值保持数值；显式传 `forceText: false` 恢复旧的宿主推断行为；调用方提供的 `numberFormats` 优先于默认文本格式。以 `=` 开头的字符串值现在**默认按字面文本写入**，除非显式传 `treatLeadingEqualsAsFormula: true`；`formulas` / `formulaRanges` 不受影响，仍写真实公式。写入后回读校验**为宽容判定**：回读与写入值仅在宿主归一化上不同（全角 ↔ 半角标点，如 `（ ） ， 。 ： ； ＋ － ＝`、去首尾 / 折叠空白），或对预期文本值发生文本→数字 / 日期强转时，只作为 warning（`verificationOnly` 风格）上报，block 仍为 `ok`，也不会中断 `et.write_blocks` 的后续 block；真实失败（工作表受保护、写入完全未生效）仍是致命错误（`SHEET_PROTECTED` / `WRITE_NOT_APPLIED`）。`et.write_blocks` 的 `forceText` / `sheetName` 可在顶层与每个 block 各自带：block 自身值优先于顶层，顶层值会下发给未自带值的 block。
 
 `et.format_range_batch` 新增可选 `verifyFormats`（默认 false）：开启后逐项回读比对格式，每个 item 结果会带 `formatVerified`、`formatMismatch`（`[{field, expected, actual}]`）、`formatUnverifiedFields`（本工具无法可靠回读的字段，如 underline / indent* / rowHeight / columnWidth / border / borderColor / autofit），以及定位工作表/区域整体失败时的 `formatVerifyError`（单个字段读回失败则以 `actual: null` 的 mismatch 条目呈现）；验证失败不等于应用失败，item 的 `ok` 仍按应用结果判定。
 
