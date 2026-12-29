@@ -1,8 +1,8 @@
 # Connector Suite · DSH 插件形态
 
-> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.4.3**，自 v0.3.3 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
+> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.4.4**，自 v0.3.3 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
 
-> 下载安装包：[v0.4.3](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.3) · [v0.4.2](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.2) · [v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.1) · [v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
+> 下载安装包：[v0.4.4](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.4) · [v0.4.3](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.3) · [v0.4.2](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.2) · [v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.1) · [v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
 
 ## 许可 / License
 
@@ -194,6 +194,8 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 **v0.4.3 修复（et 族）。** `et.write_range` / `et.write_blocks` 写入默认值修复：以 `=` 开头的字符串值默认按字面文本写入，字符串值默认不做宿主类型推断（`"2025-12-31"`、`"1-5"` 保持文本）；显式传 `forceText: false` 或 `treatLeadingEqualsAsFormula: true` 可恢复旧的宿主推断 / 公式行为。回读校验改为宽容判定：回读与写入值仅在宿主归一化（全角 ↔ 半角标点、去首尾 / 折叠空白）或文本→数字 / 日期强转上不同时，只作为 warning 上报，block 仍为 `ok`，不再中断 `et.write_blocks` 批次；`et.write_blocks` 顶层新增 `treatLeadingEqualsAsFormula`。
 
 `et.write_range` 与 `et.write_blocks` 的写入路径行为（**本段为 v0.4.3 起的新默认，取代 v0.4.2 的旧行为**）：字符串值现在**默认按文本写入**，不做宿主类型推断——`"2025-12-31"`、`"1-5"`、`"2026E"` 保持文本，不会静默转成日期序列值 / 数字；数值保持数值；显式传 `forceText: false` 恢复旧的宿主推断行为；调用方提供的 `numberFormats` 优先于默认文本格式。以 `=` 开头的字符串值现在**默认按字面文本写入**，除非显式传 `treatLeadingEqualsAsFormula: true`；`formulas` / `formulaRanges` 不受影响，仍写真实公式。写入后回读校验**为宽容判定**：回读与写入值仅在宿主归一化上不同（全角 ↔ 半角标点，如 `（ ） ， 。 ： ； ＋ － ＝`、去首尾 / 折叠空白），或对预期文本值发生文本→数字 / 日期强转时，只作为 warning（`verificationOnly` 风格）上报，block 仍为 `ok`，也不会中断 `et.write_blocks` 的后续 block；真实失败（工作表受保护、写入完全未生效）仍是致命错误（`SHEET_PROTECTED` / `WRITE_NOT_APPLIED`）。`et.write_blocks` 的 `forceText` / `sheetName` 可在顶层与每个 block 各自带：block 自身值优先于顶层，顶层值会下发给未自带值的 block。
+
+**v0.4.4 修复（打包完整性）。** v0.4.3 公开包缺两个运行时模块：`lockPolicy.js` 与 `toolFailure.js` 未列入 `package.json` 的 `files`，导致公开包内 4 处相对模块引用无法解析（`toolRunner.js` / `bindingStore.js` → `lockPolicy.js`，`documentTools.js` / `bindTools.js` → `toolFailure.js`）。本版把这两个文件补入 `files`，修复公开包加载；并新增发布门禁 `scripts/release-gate.mjs`（`npm run release:gate`）：对真实 `npm pack` 产物解包，校验必要文件、`files` 声明项、全部相对模块引用与本地资源引用，版本不符或任何缺失即非零退出阻断发布。升级需完全退出并重启 DSH，再完全退出并重开 WPS（WPS 加载项缓存标记同批更新为 `20261229-dsh.8`）。
 
 `et.format_range_batch` 新增可选 `verifyFormats`（默认 false）：开启后逐项回读比对格式，每个 item 结果会带 `formatVerified`、`formatMismatch`（`[{field, expected, actual}]`）、`formatUnverifiedFields`（本工具无法可靠回读的字段，如 underline / indent* / rowHeight / columnWidth / border / borderColor / autofit），以及定位工作表/区域整体失败时的 `formatVerifyError`（单个字段读回失败则以 `actual: null` 的 mismatch 条目呈现）；验证失败不等于应用失败，item 的 `ok` 仍按应用结果判定。
 
