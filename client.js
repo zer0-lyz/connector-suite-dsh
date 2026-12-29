@@ -39,7 +39,7 @@ window.__ModuleLoader__.load({
       render() {
         if (!this.state.err) return this.props.children;
         return h('div', { style: S.root },
-          h('div', { style: S.title }, '连接器'),
+          h('div', { style: S.title }, 'Connector Suite'),
           h('div', { style: S.errorBox },
             h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '面板渲染出错，已捕获，以下是原始信息'),
             h('pre', { style: S.pre }, String((this.state.err && this.state.err.stack) || this.state.err))));
@@ -52,6 +52,10 @@ window.__ModuleLoader__.load({
     // --dsw-alias-fill-l1/l2/l3 都不存在，会静默落到硬编码色，深色模式下面板就花了。
     const OK = 'var(--dsw-alias-state-success-primary,#2e7d32)';
     const BAD = 'var(--dsw-alias-state-error-primary,#c0392b)';
+    const BRAND = 'var(--dsw-alias-brand-primary,#2f6fed)';
+    const MUTED = 'var(--dsw-alias-label-secondary,#777)';
+    const BORDER = 'var(--dsw-alias-border-l1,#e5e7eb)';
+    const LAYER = 'var(--dsw-alias-bg-layer-1,#f5f6f8)';
     const S = {
       // 侧栏可以拖得很窄：根节点不设最小宽度，内容在行内换行，而不是把面板撑宽。
       root: { padding: '10px 12px 16px', fontSize: 13, lineHeight: 1.5, color: 'var(--dsw-alias-label-primary,#222)', overflow: 'auto', height: '100%', boxSizing: 'border-box', minWidth: 0, overflowWrap: 'anywhere' },
@@ -103,10 +107,86 @@ window.__ModuleLoader__.load({
       inheritedRow: { marginTop: 4, padding: '3px 6px', borderRadius: 4, fontSize: 12, background: 'var(--dsw-alias-bg-layer-1,#f3f3f3)', color: 'var(--dsw-alias-label-secondary,#777)' },
     };
 
+    // Compact visual hierarchy, using only native DSH theme tokens.
+    Object.assign(S, {
+      root: { ...S.root, padding: '9px 10px 14px' },
+      head: { ...S.head, gap: 7, marginBottom: 9 },
+      headerIcon: { width: 28, height: 28, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'transparent', borderRadius: 6, flexShrink: 0 },
+      headerText: { flex: 1, minWidth: 0, display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', columnGap: 6, rowGap: 1 },
+      title: { ...S.title, display: 'inline-block', fontSize: 14, fontWeight: 650, lineHeight: 1.2, whiteSpace: 'nowrap' },
+      version: { ...S.version, lineHeight: 1.35, whiteSpace: 'nowrap' },
+      iconBtn: { ...S.iconBtn, width: 28, height: 28, borderRadius: 7 },
+      section: { ...S.section, marginTop: 9, paddingTop: 9, borderColor: BORDER },
+      sectionLabel: { fontSize: 12, fontWeight: 650, marginBottom: 5, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', color: 'inherit' },
+      count: { color: MUTED, fontSize: 11, fontWeight: 500, fontVariantNumeric: 'tabular-nums', borderRadius: 10, padding: '0 6px', background: LAYER },
+      disclosure: { ...S.disclosure, fontSize: 12, padding: '3px 0', color: 'inherit' },
+      disclosureSummary: { ...S.disclosureSummary, color: MUTED },
+      bridgeRow: { display: 'flex', flexWrap: 'wrap', gap: 6 },
+      bridgeItem: { display: 'flex', flex: '1 1 90px', minWidth: 0, alignItems: 'center', gap: 5, padding: '5px 7px', fontSize: 12, border: '1px solid ' + BORDER, borderRadius: 8, boxSizing: 'border-box' },
+      bridgeLabel: { flex: 1, minWidth: 0, fontWeight: 600 },
+      contextCard: { padding: '6px 8px', background: LAYER, borderRadius: 9, minWidth: 0 },
+      contextLabel: { color: MUTED, fontSize: 11, marginBottom: 2, overflowWrap: 'anywhere' },
+      contextTitle: { fontWeight: 600, fontSize: 13, lineHeight: 1.4, overflowWrap: 'anywhere' },
+      row: { display: 'flex', flexDirection: 'column', gap: 3, padding: 7, marginBottom: 5, border: '1px solid ' + BORDER, borderRadius: 9, minWidth: 0, boxSizing: 'border-box' },
+      docTop: { display: 'flex', alignItems: 'flex-start', gap: 7, minWidth: 0 },
+      docIcon: { width: 27, height: 29, background: LAYER, borderRadius: 7, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
+      docContent: { flex: 1, minWidth: 0 },
+      docName: { fontWeight: 600, fontSize: 12, lineHeight: 1.45, minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' },
+      docMeta: { display: 'flex', flex: '1 1 90px', flexWrap: 'wrap', alignItems: 'center', gap: 4, minWidth: 0 },
+      docBottom: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 5px', marginTop: 3, minWidth: 0 },
+      docActions: { display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 4, marginLeft: 'auto', minWidth: 0, flex: '0 0 auto', maxWidth: '100%' },
+      badge: { ...S.badge, color: OK, background: LAYER, fontWeight: 600, maxWidth: '100%' },
+      tag: { ...S.tag, maxWidth: '100%', overflowWrap: 'anywhere' },
+      badgeWarn: { ...S.badgeWarn, maxWidth: '100%', overflowWrap: 'anywhere' },
+      btn: { ...S.btn, fontFamily: 'inherit', padding: '3px 7px', minHeight: 24 },
+      btnPrimary: { ...S.btnPrimary, fontFamily: 'inherit', fontWeight: 600, padding: '3px 8px', minHeight: 24 },
+      btnGhost: { ...S.btnGhost, fontFamily: 'inherit', padding: '3px 6px', minHeight: 24 },
+      empty: { padding: 9, border: '1px dashed ' + BORDER, borderRadius: 8, fontSize: 12, color: MUTED, lineHeight: 1.6 },
+      errorBox: { ...S.errorBox, background: LAYER, borderRadius: 5, padding: '6px 8px' },
+      warnBox: { ...S.warnBox, background: LAYER, borderRadius: 5, padding: '6px 8px' },
+      toast: { ...S.toast, maxWidth: 'min(240px, 90%)', overflowWrap: 'anywhere' },
+    });
+
     const HOST_LABEL = { et: 'WPS 表格', wpp: 'WPS 文字', excel: 'Excel', word: 'Word' };
     function hostLabel(host) {
       const key = String(host || '').split('.')[0].toLowerCase();
       return HOST_LABEL[key] || String(host || '未知');
+    }
+
+    // Display a friendly basename for offline bindings with absolute paths;
+    // the original key/path remains intact for title and all actions.
+    function documentLabel(doc, fallback) {
+      const name = String(doc.documentName || doc.documentKey || fallback || '');
+      return name.split(/[\\/]/).filter(Boolean).pop() || fallback || '（未知文档）';
+    }
+    function SectionHeading({ text, count, note }) {
+      return h('div', { style: S.sectionLabel },
+        h('span', null, text),
+        count !== undefined && h('span', { style: S.count, 'aria-label': count + ' 项' }, count),
+        note && h('span', { style: { ...S.hint, marginLeft: 'auto', fontWeight: 400 } }, note));
+    }
+    function DocIcon({ host }) {
+      const sheet = /^(et|excel)(?:\.|$)/i.test(String(host || ''));
+      return h('span', { style: { ...S.docIcon, color: sheet ? OK : BRAND }, 'aria-hidden': true },
+        h('svg', { width: 20, height: 22, viewBox: '0 0 24 26', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' },
+          h('path', { d: 'M5.5 2.5H14l5 5V23a1.5 1.5 0 0 1-1.5 1.5h-12A1.5 1.5 0 0 1 4 23V4A1.5 1.5 0 0 1 5.5 2.5z M14 2.5V8h5' }),
+          sheet ? h('path', { d: 'M8 12h7v8H8z M8 16h7 M11.5 12v8' }) : h('path', { d: 'M8 13h7 M8 16.5h7 M8 20h5' })));
+    }
+    function DocumentCard({ doc, fallback, statusTag, action, inherited }) {
+      const label = documentLabel(doc, fallback);
+      return h('div', {
+        style: inherited ? { ...S.row, paddingLeft: 14, borderLeft: '2px solid ' + BRAND } : S.row,
+        class: inherited ? INHERITED_CLASS : undefined,
+        className: inherited ? INHERITED_CLASS : undefined,
+        'data-cs-document-card': 'true',
+      },
+        h('div', { style: S.docTop },
+          h(DocIcon, { host: doc.host }),
+          h('div', { style: S.docContent },
+            h('div', { style: S.docName, title: doc.documentKey || doc.documentName || label }, label),
+            h('div', { style: S.docBottom },
+              h('div', { style: S.docMeta }, h('span', { style: S.tag }, doc.hostLabel || hostLabel(doc.host)), statusTag),
+              action && h('div', { style: S.docActions }, action)))));
     }
 
     // ---------- 子智能体继承显示 ----------
@@ -186,12 +266,12 @@ window.__ModuleLoader__.load({
     // ---------- 图标 ----------
     function PanelIcon(props) {
       const size = (props && props.size) || 18;
-      const active = props && props.active;
-      const stroke = active ? 'var(--dsw-alias-brand-primary,#2f6fed)' : 'currentColor';
-      return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke, strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' },
-        h('rect', { x: 3, y: 4, width: 18, height: 16, rx: 2 }),
-        h('path', { d: 'M3 10h18' }),
-        h('path', { d: 'M9 4v16' }));
+      // Office 原版品牌语汇：朱红双层方框；底色跟随 DSH 原生主题。
+      // DSH 采用微圆角与更稳的细线比例，让 16–24px 尺寸保持清晰。
+      return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
+        h('rect', { x: 1, y: 1, width: 22, height: 22, rx: 4.5, fill: LAYER }),
+        h('rect', { x: 4.35, y: 4.35, width: 15.3, height: 15.3, rx: 1, stroke: '#E63516', strokeWidth: 2.1 }),
+        h('rect', { x: 9, y: 9, width: 6, height: 6, rx: 0.5, stroke: '#E63516', strokeWidth: 2.0 }));
     }
 
     // ---------- 一键配置 ----------
@@ -613,15 +693,28 @@ window.__ModuleLoader__.load({
         // 证书在但没被信任：核验指纹的入口不能被折起来，否则用户看不到还差这一步。
         || Boolean(setup?.certificate?.needsTrust && !setup.certificate.ok);
       const setupExpanded = setupOpen === null ? setupNeedsAction : setupOpen;
+      const connectedCount = bridges.filter((b) => b.reachable).length;
+      const onlineBindings = bindings.filter((b) => b.online).length;
+      const availableCount = openDocuments.filter((d) => d.claimedOwnership === 'unbound').length;
 
-      return h('div', { style: S.root },
-        toast && h('div', { style: { ...S.toast, background: toast.kind === 'danger' ? BAD : OK } }, toast.msg),
+      const setupCard = () => h(SetupCard, {
+          setup, busy, running: setupBusy, preview, runResult, error: setupError,
+          onPreview: previewSetup, onRun: runSetupNow,
+          trustConfirm, trustResult,
+          onTrustAsk: () => setTrustConfirm(true),
+          onTrustCancel: () => setTrustConfirm(false),
+          onTrustRun: trustRootCertNow,
+          open: setupExpanded, onToggle: () => setSetupOpen(!setupExpanded),
+        });
+
+      return h('div', { style: S.root, 'aria-busy': busy ? 'true' : 'false' },
+        toast && h('div', { role: toast.kind === 'danger' ? 'alert' : 'status', style: { ...S.toast, background: toast.kind === 'danger' ? BAD : toast.kind === 'ok' ? OK : BRAND } }, toast.msg),
 
         h('div', { style: S.head },
-          h('span', { style: S.title }, '连接器'),
-          // 版本号来自后端 /pane/status（同一个 package.json 的 version），不是前端写死的。
-          status && status.version && h('span', { style: S.version }, 'v' + status.version),
-          h('span', { style: { flex: 1 } }),
+          h('span', { style: S.headerIcon }, h(PanelIcon, { active: true, size: 26 })),
+          h('div', { style: S.headerText },
+            h('span', { style: S.title }, 'Connector Suite'),
+            status && status.version && h('span', { style: S.version }, 'v' + status.version)),
           h('button', {
             style: S.iconBtn, onClick: () => refresh(), disabled: busy,
             title: busy ? '刷新中…' : '刷新',
@@ -631,7 +724,7 @@ window.__ModuleLoader__.load({
             stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round',
           }, h('path', { d: 'M20 11a8 8 0 1 0-2.3 6' }), h('path', { d: 'M20 4v7h-7' })))),
 
-        error && h('div', { style: S.errorBox },
+        error && h('div', { style: S.errorBox, role: 'alert' },
           h('div', { style: { fontWeight: 600, marginBottom: 2 } }, '出错了'),
           h('div', { style: { fontSize: 12 } }, error)),
 
@@ -640,34 +733,22 @@ window.__ModuleLoader__.load({
           h('div', { style: S.hint }, '绑定是「某个对话 ↔ 某个文档」的关系。请先打开或新建一个对话，再回来绑定文档。')),
 
         h('div', { style: S.section },
-          h('div', { style: S.sectionLabel }, '后台程序'),
+          h(SectionHeading, { text: '连接状态', note: bridges.length ? connectedCount + '/' + bridges.length + ' 正常' : undefined }),
           bridges.length === 0 && h('div', { style: S.hint }, busy ? '正在检查…' : '尚未取得状态'),
           h('div', { style: S.bridgeRow },
             bridges.map((b) => h('span', { key: b.id, style: S.bridgeItem, title: b.reachable ? b.url : (b.error || '没连上') },
               h('span', { style: { ...S.dot, background: b.reachable ? OK : BAD } }),
-              b.label,
-              h('span', { style: S.hint }, b.reachable ? '正常' : '没连上')))),
+              h('span', { style: S.bridgeLabel }, b.label),
+              h('span', { style: { ...S.hint, color: b.reachable ? OK : BAD } }, b.reachable ? '正常' : '未连接')))),
           status && status.fixedPortError && h('div', { style: { ...S.hint, marginTop: 4 } }, '固定端口异常：' + status.fixedPortError)),
 
-        h(SetupCard, {
-          setup, busy, running: setupBusy, preview, runResult, error: setupError,
-          onPreview: previewSetup, onRun: runSetupNow,
-          trustConfirm, trustResult,
-          onTrustAsk: () => setTrustConfirm(true),
-          onTrustCancel: () => setTrustConfirm(false),
-          onTrustRun: trustRootCertNow,
-          open: setupExpanded, onToggle: () => setSetupOpen(!setupExpanded),
-        }),
+        setupNeedsAction && setupCard(),
 
         threadId && h('div', { style: S.section },
           h('div', { style: S.sectionLabel }, '当前对话'),
-          identity ? h('div', null,
-            h('div', { style: { ...S.statRow, padding: 0 } },
-              h('span', { style: S.statName }, '项目'),
-              h('span', { style: { ...S.statNote, color: 'inherit' } }, identity.projectName || identity.projectId || '未知')),
-            h('div', { style: { ...S.statRow, padding: 0 } },
-              h('span', { style: S.statName }, '对话'),
-              h('span', { style: { ...S.statNote, color: 'inherit' } }, identity.threadTitle || identity.threadId || '未知')),
+          identity ? h('div', { style: S.contextCard },
+            h('div', { style: S.contextLabel }, identity.projectName || identity.projectId || '未知项目'),
+            h('div', { style: S.contextTitle }, identity.threadTitle || identity.threadId || '未知对话'),
             // 子智能体面板：身份字段来自 /pane/documents 响应里 resolveThreadIdentity 的全量透传。
             // inherited 不存在或为 false 时这里渲染 null，行和空白都不留。
             identity.inherited ? h('div', {
@@ -676,10 +757,27 @@ window.__ModuleLoader__.load({
               : null)
             : h('div', { style: S.hint }, '尚未取得项目与对话信息。')),
 
+        // Current bindings first: distinguish offline records from usable documents.
+        threadId && h('div', { style: S.section },
+          h(SectionHeading, { text: '当前对话绑定总览', count: bindings.length, note: bindings.length ? onlineBindings + ' 个已打开' : undefined }),
+          bindings.length === 0 && h('div', { style: S.empty }, '当前对话还没有绑定任何文档。从下方打开的文档中选择绑定。'),
+          bindings.map((b) => h(DocumentCard, {
+            key: b.host + ':' + b.documentKey,
+            doc: b,
+            statusTag: h('span', { style: b.online ? S.badge : S.tag }, b.online ? '已打开' : '未打开'),
+            action: b.sessionId
+              ? h('button', { style: S.btnGhost, onClick: () => unbind(b.sessionId), disabled: busy || !threadId, title: '解除这个文档与当前对话的绑定' }, '解绑')
+              : h('button', { style: S.btnGhost, onClick: () => unbind(null, { documentKey: b.documentKey }), disabled: busy || !threadId, title: '文档没有打开，点击后删除当前对话对这个文档的绑定记录' }, '解绑'),
+          }))),
+
+        // 绑了两个以上才需要「全部解绑」；只有一个时逐行解绑就够了。
+        bindings.filter((b) => b.sessionId).length > 1
+          ? h('div', { style: { marginTop: 6 } }, h('button', { style: S.btn, onClick: () => unbind(), disabled: busy }, '全部解绑'))
+          : null,
         h('div', { style: S.section },
-          h('div', { style: S.sectionLabel }, '打开着的文档'),
-          openDocuments.length === 0 && h('div', { style: S.hint },
-            threadId ? '此刻没有打开着的未绑定文档。已绑定到当前对话的文档在下方「当前对话绑定总览」里。' : '打开对话后才会列出文档。'),
+          h(SectionHeading, { text: '打开着的文档', count: threadId ? openDocuments.length : undefined, note: availableCount ? availableCount + ' 个可绑定' : undefined }),
+          openDocuments.length === 0 && h('div', { style: S.empty },
+            threadId ? '暂无其他打开的文档。打开 WPS 或 Office 文档后可在这里绑定。' : '打开对话后才会列出文档。'),
           openDocuments.map((d) => {
             const statusTag = d.claimedOwnership === 'other-thread'
               ? h('span', { style: S.badgeWarn, title: d.ownerThreadLabel ? '绑定在对话：' + d.ownerThreadLabel : '' },
@@ -699,7 +797,7 @@ window.__ModuleLoader__.load({
                 onClick: () => bind(d.sessionId, { takeOver: true }),
               }, '重新绑定');
             } else if (d.claimedOwnership === 'other-thread') {
-              action = h('span', { style: { display: 'flex', gap: 6, marginLeft: 'auto' } },
+              action = h('span', { style: { ...S.docActions, marginLeft: 'auto' } },
                 h('button', {
                   style: S.btnGhost, disabled: busy || !threadId, title: '解除那个对话对这个文档的绑定，文档变为未绑定',
                   onClick: () => unbind(d.sessionId, { releaseOccupied: true }),
@@ -712,38 +810,13 @@ window.__ModuleLoader__.load({
             // 绑定归属是子智能体条目（标题后缀或 subagent 标记）时：不丢、缩进一点并打上继承标记，
             // 让人看得出这条绑定是继承来的身份在显示。
             const inheritedOwner = d.subagent === true || isSubagentTitle(d.ownerThreadLabel);
-            return h('div', {
-              key: d.sessionId,
-              style: inheritedOwner ? { ...S.row, paddingLeft: 14 } : S.row,
-              class: inheritedOwner ? INHERITED_CLASS : undefined,
-              className: inheritedOwner ? INHERITED_CLASS : undefined,
-            },
-              h('span', { style: S.tag }, d.hostLabel || hostLabel(d.host)),
-              h('span', { style: S.docName, title: d.documentKey || d.documentName || '' }, d.documentName || '（未命名）'),
-              statusTag,
-              action);
+            return h(DocumentCard, { key: d.sessionId, doc: d, fallback: '（未命名）', statusTag, action, inherited: inheritedOwner });
           })),
 
         h('div', { style: { ...S.hint, marginTop: 6 } },
           '绑定后，在这个对话里直接说「读一下 A1 到 B10」就能操作文档。'),
 
-        // 当前对话的绑定总览：当前对话绑定过的全部文档，含已经关闭的。
-        threadId && h('div', { style: S.section },
-          h('div', { style: S.sectionLabel }, '当前对话绑定总览'),
-          bindings.length === 0 && h('div', { style: S.hint }, '当前对话还没有绑定任何文档。'),
-          bindings.map((b) => h('div', { key: b.host + ':' + b.documentKey, style: S.row },
-            h('span', { style: S.tag }, b.hostLabel || hostLabel(b.host)),
-            h('span', { style: S.docName, title: b.documentKey || '' }, b.documentName || b.documentKey || '（未知文档）'),
-            h('span', { style: b.online ? S.badge : S.tag }, b.online ? '已打开' : '未打开'),
-            // 打开着的文档按会话解绑；已经关闭的文档没有会话，按文档身份删掉当前对话的绑定记录。
-            b.sessionId
-              ? h('button', { style: S.btnGhost, onClick: () => unbind(b.sessionId), disabled: busy || !threadId, title: '解除这个文档与当前对话的绑定' }, '解绑')
-              : h('button', { style: S.btnGhost, onClick: () => unbind(null, { documentKey: b.documentKey }), disabled: busy || !threadId, title: '文档没有打开，点击后删除当前对话对这个文档的绑定记录' }, '解绑')))),
-
-        // 绑了两个以上才需要「全部解绑」；只有一个时逐行解绑就够了。
-        bindings.filter((b) => b.sessionId).length > 1
-          ? h('div', { style: { marginTop: 6 } }, h('button', { style: S.btn, onClick: () => unbind(), disabled: busy }, '全部解绑'))
-          : null);
+        !setupNeedsAction && setupCard());
     }
 
     // apply() 把取当前对话身份的能力塞进来，面板组件自己拿不到 ctx。
@@ -762,11 +835,11 @@ window.__ModuleLoader__.load({
         reg.mounted = 'ok';
       } catch (err) { reg.mounted = 'ERR ' + String(err && err.message || err); }
 
-      let t = () => '连接器';
+      let t = () => 'Connector Suite';
       try {
-        ctx.effect(() => ctx.locale.register(NS, { zh: { panel: '连接器' }, en: { panel: 'Connector' } }));
+        ctx.effect(() => ctx.locale.register(NS, { zh: { panel: 'Connector Suite' }, en: { panel: 'Connector Suite' } }));
         t = ctx.locale.bind(NS);
-      } catch (err) { t = () => '连接器'; }
+      } catch (err) { t = () => 'Connector Suite'; }
 
       const PanelSafe = (props) => h(ErrorBoundary, null, h(ConnectorPanel, props));
 

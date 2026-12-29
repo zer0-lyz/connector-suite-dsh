@@ -1,9 +1,8 @@
 # Connector Suite · DSH 插件形态
 
-> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.4.5**，自 v0.3.3 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
+> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.4.6**，自 v0.3.3 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
 
-> 下载安装包：[v0.4.5](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.5) · [v0.4.4](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.4) · [v0.4.3](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.3) · [v0.4.2](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.2) · [v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.1) · [v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
-
+> 下载安装包：[v0.4.6](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.6) · [v0.4.5](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.5) · [v0.4.4](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.4) · [v0.4.3](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.3) · [v0.4.2](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.2) · [v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.1) · [v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
 
 ## 许可 / License
 
@@ -195,6 +194,8 @@ curl -H "x-connector-token: <上一步返回的 token>" \
 **v0.4.3 修复（et 族）。** `et.write_range` / `et.write_blocks` 写入默认值修复：以 `=` 开头的字符串值默认按字面文本写入，字符串值默认不做宿主类型推断（`"2025-12-31"`、`"1-5"` 保持文本）；显式传 `forceText: false` 或 `treatLeadingEqualsAsFormula: true` 可恢复旧的宿主推断 / 公式行为。回读校验改为宽容判定：回读与写入值仅在宿主归一化（全角 ↔ 半角标点、去首尾 / 折叠空白）或文本→数字 / 日期强转上不同时，只作为 warning 上报，block 仍为 `ok`，不再中断 `et.write_blocks` 批次；`et.write_blocks` 顶层新增 `treatLeadingEqualsAsFormula`。
 
 `et.write_range` 与 `et.write_blocks` 的写入路径行为（**本段为 v0.4.3 起的新默认，取代 v0.4.2 的旧行为**）：字符串值现在**默认按文本写入**，不做宿主类型推断——`"2025-12-31"`、`"1-5"`、`"2026E"` 保持文本，不会静默转成日期序列值 / 数字；数值保持数值；显式传 `forceText: false` 恢复旧的宿主推断行为；调用方提供的 `numberFormats` 优先于默认文本格式。以 `=` 开头的字符串值现在**默认按字面文本写入**，除非显式传 `treatLeadingEqualsAsFormula: true`；`formulas` / `formulaRanges` 不受影响，仍写真实公式。写入后回读校验**为宽容判定**：回读与写入值仅在宿主归一化上不同（全角 ↔ 半角标点，如 `（ ） ， 。 ： ； ＋ － ＝`、去首尾 / 折叠空白），或对预期文本值发生文本→数字 / 日期强转时，只作为 warning（`verificationOnly` 风格）上报，block 仍为 `ok`，也不会中断 `et.write_blocks` 的后续 block；真实失败（工作表受保护、写入完全未生效）仍是致命错误（`SHEET_PROTECTED` / `WRITE_NOT_APPLIED`）。`et.write_blocks` 的 `forceText` / `sheetName` 可在顶层与每个 block 各自带：block 自身值优先于顶层，顶层值会下发给未自带值的 block。
+
+**v0.4.6 界面优化。** DSH 侧栏显示名称统一为 Connector Suite，版本号与标题同行，朱红双层方框图标随 DSH 原生亮暗主题切换底色。连接状态用紧凑卡片显示，当前对话及已绑定文档优先展示、文档类型和状态与绑定/解绑按钮尽量同一行，离线文档显示文件名而保留完整身份。原有绑定、改绑、解绑、子智能体身份继承、一键配置及证书核验逻辑不变；WPS 加载项版本和缓存标记 20261229-dsh.10 同步更新。真实宿主读写操作仍需实机验收。
 
 **v0.4.5 修复（发布门禁与跨平台测试）。** 发布门禁对真实 tarball 做离线、禁生命周期脚本的全新 npm 安装，并在独立 Node 进程经包名导入入口，拒绝 ESM 缺扩展名、缺失传递依赖及条件 exports 目标。新增 --tarball 可直接校验待上传的同一份文件；Windows 用 Node 执行 npm-cli.js，避免 .cmd 执行问题。文档锁等待定时器在等待请求期间保持事件循环，保证等到超时或授权才完成，Windows 证书静态测试兼容 CRLF。未改变真实宿主读写协议或许可条款；真实 Office/WPS 宿主使用仍需验证。
 
