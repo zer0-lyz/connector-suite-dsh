@@ -1,4 +1,5 @@
-import { realpath } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
 
 // 短期缓存与并发去重：面板每 8 秒轮询 /pane/documents + /pane/bindings，
 // 两个接口各自会调用 resolveThreadIdentity 和 readDeepseekCatalog；没有短期缓存时
@@ -112,17 +113,36 @@ async function canonicalPath(path) {
  * 宿主的活动成员名单按「会话 cwd 的真实路径 == 工作区登记路径」过滤。工作区目录后来变成
  * 符号链接时，登记路径不再是真实路径，这个工作区名下的会话会被活动名单整体滤掉。
  * 只在活动名单里没有任何归属时用宿主同一套真实路径口径补判一次：要求恰好一个工作区的
- * 真实路径等于这个会话 cwd 的真实路径；多于一个或一个都没有都算失败。
+ * 真实路径等于这个会话 cwd 的真实路径；多个匹配仍拒绝。没有归属时，仅对宿主列出的非归档根对话建立独立未分组绑定域。
  */
 async function resolveOwnerByCanonicalCwd(registry, workspaces, item) {
   const cwd = typeof item?.cwd === 'string' ? item.cwd : '';
   const canonicalCwd = cwd ? await canonicalPath(cwd) : null;
-  if (!canonicalCwd) return null;
+  if (!canonicalCwd) return { owner: null, ungroupedCwd: null };
   const checked = await Promise.all(
-    workspaces.map(async (workspace) => ((await canonicalPath(workspaceDirectory(registry, workspace))) === canonicalCwd ? workspace : null)),
+    workspaces.map(async (workspace) => ({ workspace, path: await canonicalPath(workspaceDirectory(registry, workspace)) })),
   );
-  const matches = checked.filter(Boolean);
-  return matches.length === 1 ? matches[0] : null;
+  const matches = checked.filter(entry => entry.path === canonicalCwd);
+  if (matches.length === 1) return { owner: matches[0].workspace, ungroupedCwd: null };
+  // A conflicting or unreadable workspace directory is not proof of non-membership.
+  if (matches.length > 1 || checked.some(entry => !entry.path) || !isAbsolute(cwd)) {
+    return { owner: null, ungroupedCwd: null };
+  }
+  try {
+    if (!(await stat(canonicalCwd)).isDirectory()) return { owner: null, ungroupedCwd: null };
+  } catch { return { owner: null, ungroupedCwd: null }; }
+  return { owner: null, ungroupedCwd: canonicalCwd };
+}
+
+// DSH's ungrouped root conversations have no Workspace record. Give each
+// host-listed root its own private binding scope; never assign the default
+// workspace or authorize another thread merely because the cwd matches.
+function ungroupedIdentity(registry, workspaces, wanted, item, cwd) {
+  if (!cwd || !item || String(item.sessionId) !== wanted || item.origin === 'subagent' || item.parentSessionId) return null;
+  if ((registry.archivedSessionIds || []).map(String).includes(wanted)) return null;
+  const projectId = 'dsh-ungrouped:' + wanted;
+  if (workspaces.some(workspace => String(workspace.id) === projectId)) return null;
+  return { ...identityOf(registry, wanted, { id: projectId, title: '未分组', path: cwd }, item), ungrouped: true };
 }
 
 function identityOf(registry, wanted, workspace, item) {
@@ -344,8 +364,10 @@ export async function resolveThreadIdentity(ctx, threadId, signal, session = und
     }
   }
   if (owners.length === 1) return identityOf(registry, wanted, owners[0], item);
-  const fallbackOwner = await resolveOwnerByCanonicalCwd(registry, workspaces, item);
-  if (fallbackOwner) return identityOf(registry, wanted, fallbackOwner, item);
+  const fallback = await resolveOwnerByCanonicalCwd(registry, workspaces, item);
+  if (fallback.owner) return identityOf(registry, wanted, fallback.owner, item);
+  const ungrouped = ungroupedIdentity(registry, workspaces, wanted, item, fallback.ungroupedCwd);
+  if (ungrouped) return ungrouped;
   throw {
     code: 'THREAD_NOT_FOUND',
     status: 409,

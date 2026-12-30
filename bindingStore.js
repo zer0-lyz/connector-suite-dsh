@@ -70,7 +70,12 @@ function threadOnlyBindingRequested(requested) {
     && Object.keys(requested).every((key) => key === 'threadId' || key === 'conversationId');
 }
 
+function isUngroupedScope(projectId) {
+  return String(projectId || '').startsWith('dsh-ungrouped:');
+}
+
 function bindingProjectFallbackMatches(session, requested) {
+  if (isUngroupedScope(session?.binding?.projectId) || isUngroupedScope(requested?.projectId)) return false;
   return Boolean(
     (requested.projectPath && String(requested.projectPath) === String(session.binding?.projectPath || ''))
     || (requested.projectId && String(requested.projectId) === String(session.binding?.projectId || '')),
@@ -82,6 +87,7 @@ function bindingProjectFallbackMatches(session, requested) {
  * ① 请求带项目路径/编号且与绑定一致；② 明确指定了会话号、且只按对话号筛选。
  */
 export function crossThreadSessionAccessAllowed(session, requested, explicitSessionId) {
+  if (isUngroupedScope(session?.binding?.projectId) || isUngroupedScope(requested?.projectId)) return false;
   if (!projectFallbackEnabled()) return false;
   if (bindingProjectFallbackMatches(session, requested)) return true;
   const actualThreadId = String(session?.binding?.threadId || session?.binding?.conversationId || '');
@@ -100,6 +106,11 @@ export function bindingMatches(store, session, requested) {
   if (!hasBindingSelector(requested)) return false;
   const actualThreadId = String(session.binding.threadId || session.binding.conversationId || '');
   const requestedThreadId = String(requested.threadId || requested.conversationId || '');
+  if (isUngroupedScope(session.binding.projectId)) {
+    const exactThread = Boolean(actualThreadId && requestedThreadId === actualThreadId);
+    const exactBinding = Boolean(requested.bindingId && String(requested.bindingId) === String(session.binding.bindingId || ''));
+    if ((!exactThread && !exactBinding) || (requestedThreadId && !exactThread)) return false;
+  }
   if (!hasProjectBinding(session.binding)) {
     return Boolean(
       (requested.bindingId && String(requested.bindingId) === String(session.binding.bindingId || ''))
