@@ -149,11 +149,17 @@ window.__ModuleLoader__.load({
 
     // Codex-inspired hierarchy: quiet monochrome chrome, semantic status only.
     const INK = 'var(--dsw-alias-label-primary,#24272d)';
-    const PANEL_BG = 'var(--dsw-alias-bg-layer-1,#f5f6f8)';
+    // DSH bg-layer-1 can equal the panel canvas (white in light mode).
+    // Derive a quiet surface tint from the native text color instead.
+    const PANEL_BG = 'color-mix(in srgb, ' + INK + ' 5%, transparent)';
     const PRIMARY_TEXT = 'var(--dsw-alias-bg-layer-1,#f5f6f8)';
     Object.assign(S, {
-      root: { ...S.root, padding: '8px 10px 14px', fontSize: 12, lineHeight: 1.45 },
-      head: { ...S.head, gap: 6, marginBottom: 7 },
+      root: { ...S.root, padding: '8px 10px 8px', fontSize: 12, lineHeight: 1.45, display: 'flex', flexDirection: 'column', overflow: 'hidden' },
+      paneBody: { flex: '1 1 0', minHeight: 0, minWidth: 0, overflowY: 'auto', overflowX: 'hidden', paddingBottom: 8 },
+      connectionBlock: { flexShrink: 0, minWidth: 0, marginTop: 4, marginBottom: 4 },
+      connectionNav: { display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', padding: '3px 5px', background: 'transparent', border: 'none', borderRadius: 5, color: MUTED, font: 'inherit', fontWeight: 500, cursor: 'pointer' },
+      configTitle: { fontWeight: 600, fontSize: 13, marginBottom: 4 },
+      head: { ...S.head, gap: 6, marginBottom: 7, flexShrink: 0 },
       headerIcon: { ...S.headerIcon, width: 24, height: 25, color: INK },
       headerText: { ...S.headerText, columnGap: 6 },
       title: { ...S.title, fontSize: 14, fontWeight: 600, letterSpacing: '-.02em' },
@@ -161,11 +167,11 @@ window.__ModuleLoader__.load({
       iconBtn: { ...S.iconBtn, border: 'none', background: 'transparent', width: 26, height: 26, color: MUTED },
       section: { ...S.section, borderTop: 'none', marginTop: 12, paddingTop: 0 },
       sectionLabel: { ...S.sectionLabel, fontWeight: 600, fontSize: 12, marginBottom: 4, columnGap: 5 },
-      count: { ...S.count, borderRadius: 4, fontSize: 10.5, padding: '1px 5px' },
+      count: { ...S.count, borderRadius: 4, fontSize: 10.5, padding: '1px 5px', background: PANEL_BG },
       hint: { ...S.hint, fontSize: 11.5, lineHeight: 1.45 },
       // A single compact status strip, equal width cells, wraps safely.
       bridgeRow: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(100px,1fr))', gap: 2, background: PANEL_BG, border:'none', borderRadius: 8, overflow:'hidden' },
-      bridgeItem: { ...S.bridgeItem, minWidth:0, border:'none',borderRadius:0,background:PANEL_BG,padding:'7px 8px',gap:5 },
+      bridgeItem: { ...S.bridgeItem, minWidth:0, border:'none',borderRadius:0,background:'transparent',padding:'7px 8px',gap:5 },
       bridgeLabel: { ...S.bridgeLabel, fontWeight:500, fontSize:12 },
       // Project / thread are visually one row, wrapping only when useful.
       contextCard: { display:'flex',alignItems:'baseline',flexWrap:'wrap',gap:'3px 8px',padding:'6px 8px',background:PANEL_BG,borderRadius:6,minWidth:0 },
@@ -182,6 +188,9 @@ window.__ModuleLoader__.load({
       tag: { ...S.tag, fontSize:10.5,lineHeight:'18px',borderRadius:4,padding:'0 5px',background:PANEL_BG,color:MUTED },
       badge: { ...S.badge, fontSize:10.5,borderRadius:4,padding:'0 5px',fontWeight:500,background:PANEL_BG,color:OK },
       badgeSoft: { ...S.badgeSoft, color:MUTED,background:PANEL_BG },
+      badgeWarn: { ...S.badgeWarn, background:PANEL_BG },
+      errorBox: { ...S.errorBox, background:PANEL_BG },
+      warnBox: { ...S.warnBox, background:PANEL_BG },
       btnPrimary: { ...S.btnPrimary,background:INK,color:PRIMARY_TEXT,border:'1px solid '+INK,borderRadius:6,fontSize:11.5,padding:'3px 9px',minHeight:24,fontWeight:550 },
       btn: { ...S.btn,fontSize:11.5,background:'transparent',border:'1px solid '+BORDER,borderRadius:6,padding:'3px 7px' },
       btnGhost: { ...S.btnGhost,fontSize:11.5,border:'1px solid transparent',background:'transparent',padding:'3px 6px',color:MUTED },
@@ -374,7 +383,7 @@ window.__ModuleLoader__.load({
 
     function SetupCard(props) {
       const {
-        setup, busy, onPreview, onRun, preview, running, runResult, error, open, onToggle,
+        setup, busy, onPreview, onRun, preview, running, runResult, error,
         trustConfirm, trustResult, onTrustAsk, onTrustCancel, onTrustRun,
       } = props;
       const items = setup ? SETUP_ITEMS.map((def) => ({
@@ -383,33 +392,10 @@ window.__ModuleLoader__.load({
         ok: Boolean(setup[def.key] && setup[def.key].ok),
         text: setupItemText(def.key, setup[def.key]),
       })) : [];
-      const badCount = items.filter((it) => !it.ok).length;
-      const manualCount = ((runResult && runResult.manual) || []).length;
-      // 折起来时标题行必须自己能说明问题，否则用户看不到「还有事要做」就把它当成已就绪。
-      const summaryText = !setup
-        ? (busy ? '检查中…' : '尚未取得状态')
-        : manualCount > 0
-          ? `还有 ${manualCount} 步手工`
-          : setup.ready ? '已配置' : `${badCount} 项待处理`;
-
-      return h('div', { style: S.section },
-        h('button', {
-          style: S.disclosure, onClick: onToggle,
-          'aria-expanded': open ? 'true' : 'false',
-          title: open ? '收起本机配置详情' : '展开本机配置详情',
-        },
-          h('svg', {
-            width: 10, height: 10, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
-            strokeWidth: 2.5, strokeLinecap: 'round', strokeLinejoin: 'round', style: { flexShrink: 0 },
-          }, h('path', { d: open ? 'M6 9l6 6 6-6' : 'M9 6l6 6-6 6' })),
-          h('span', null, '本机配置'),
-          h('span', { style: S.disclosureSummary },
-            items.map((it) => h('span', {
-              key: it.key, style: { ...S.dot, background: it.ok ? OK : BAD }, title: it.label + '：' + it.text,
-            })),
-            h('span', { style: { fontSize: 11, whiteSpace: 'nowrap' } }, summaryText))),
-
-        open && h('div', { style: S.foldBody },
+      return h('section', { style: { ...S.section, marginTop: 5 }, 'aria-label': '本机配置详情' },
+        h('div', { style: S.configTitle }, '本机配置'),
+        h('div', { style: { ...S.hint, marginBottom: 12 } }, '管理本机证书与 Office、WPS 加载项。与当前对话及文档绑定独立。'),
+        h('div', { style: S.foldBody },
           !setup && h('div', { style: S.hint }, busy ? '正在检查…' : '尚未取得状态'),
 
           items.map((it) => h('div', { key: it.key, style: S.statRow },
@@ -750,20 +736,25 @@ window.__ModuleLoader__.load({
         || Boolean(setup && !setup.ready && !runResult)
         // 证书在但没被信任：核验指纹的入口不能被折起来，否则用户看不到还差这一步。
         || Boolean(setup?.certificate?.needsTrust && !setup.certificate.ok);
-      const setupExpanded = setupOpen === null ? setupNeedsAction : setupOpen;
+      // An active conversation stays on the document page even if a background check changes.
+      const setupExpanded = setupOpen === null ? setupNeedsAction && !threadId : setupOpen;
       const connectedCount = bridges.filter((b) => b.reachable).length;
       const onlineBindings = bindings.filter((b) => b.online).length;
       const availableCount = openDocuments.filter((d) => d.claimedOwnership === 'unbound').length;
 
       const setupCard = () => h(SetupCard, {
           setup, busy, running: setupBusy, preview, runResult, error: setupError,
-          onPreview: previewSetup, onRun: runSetupNow,
+          onPreview: () => { setSetupOpen(true); return previewSetup(); }, onRun: () => { setSetupOpen(true); return runSetupNow(); },
           trustConfirm, trustResult,
-          onTrustAsk: () => setTrustConfirm(true),
+          onTrustAsk: () => { setSetupOpen(true); setTrustConfirm(true); },
           onTrustCancel: () => setTrustConfirm(false),
           onTrustRun: trustRootCertNow,
-          open: setupExpanded, onToggle: () => setSetupOpen(!setupExpanded),
         });
+
+      // Connection management stays at the top, separate from the document list.
+      const setupSummary = setupError ? '检查失败' : !setup ? (busy ? '检查中…' : '尚未检查')
+        : (runResult?.manual || []).length ? '需手工处理' : setup.ready ? '已配置' : '待配置';
+      const setupColor = setupError || (setup && !setup.ready) ? BAD : setup?.ready ? OK : MUTED;
 
       return h('div', { style: S.root, 'aria-busy': busy ? 'true' : 'false' },
         toast && h('div', { role: toast.kind === 'danger' ? 'alert' : 'status', style: { ...S.toast, background: toast.kind === 'danger' ? BAD : toast.kind === 'ok' ? OK : BRAND } }, toast.msg),
@@ -782,16 +773,21 @@ window.__ModuleLoader__.load({
             stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round',
           }, h('path', { d: 'M20 11a8 8 0 1 0-2.3 6' }), h('path', { d: 'M20 4v7h-7' })))),
 
-        error && h('div', { style: S.errorBox, role: 'alert' },
-          h('div', { style: { fontWeight: 600, marginBottom: 2 } }, '出错了'),
-          h('div', { style: { fontSize: 12 } }, error)),
-
-        !threadId && h('div', { style: S.warnBox },
-          h('div', { style: { fontWeight: 600, marginBottom: 2 } }, '当前没有打开的对话'),
-          h('div', { style: S.hint }, '绑定是「某个对话 ↔ 某个文档」的关系。请先打开或新建一个对话，再回来绑定文档。')),
-
-        h('div', { style: S.section },
-          h(SectionHeading, { text: '连接状态', note: bridges.length ? connectedCount + '/' + bridges.length + ' 正常' : undefined }),
+        h('div', { style: S.connectionBlock, 'aria-label': '连接管理' },
+          h('div', { style: { ...S.sectionLabel, marginBottom: 3, gap: 4 } },
+            h('span', null, '连接状态'),
+            bridges.length > 0 && h('span', { style: { ...S.hint, fontWeight: 400, marginLeft: 'auto' } }, connectedCount + '/' + bridges.length + ' 正常'),
+            h('button', { style: { ...S.connectionNav, marginLeft: bridges.length ? 1 : 'auto' },
+              onClick: () => { setTrustConfirm(false); setSetupOpen(!setupExpanded); },
+              title: setupExpanded ? '返回文档' : '打开本机配置',
+              'aria-expanded': setupExpanded ? 'true' : 'false',
+              'aria-label': setupExpanded ? '返回文档' : '本机配置：' + setupSummary },
+            h('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, style: { flexShrink: 0 } },
+              setupExpanded ? h('path', { d: 'M19 12H5m7-7-7 7 7 7' })
+                : h('path', { d: 'M12 8.4a3.6 3.6 0 1 0 0 7.2 3.6 3.6 0 0 0 0-7.2Zm-2.2-5.2h4.4l.6 2.4 2 .9 2.3-1 2.2 3.8-1.7 1.7v2l1.7 1.7-2.2 3.8-2.3-1-2 .9-.6 2.4H9.8l-.6-2.4-2-.9-2.3 1-2.2-3.8 1.7-1.7v-2L2.7 9.3l2.2-3.8 2.3 1 2-.9.6-2.4Z' })),
+              h('span', null, setupExpanded ? '返回文档' : '本机配置'),
+              !setupExpanded && h('span', { style: { ...S.dot, background: setupColor } }),
+              !setupExpanded && setupSummary !== '已配置' && h('span', { style: { fontSize: 10, color: setupColor } }, setupSummary))),
           bridges.length === 0 && h('div', { style: S.hint }, busy ? '正在检查…' : '尚未取得状态'),
           h('div', { style: S.bridgeRow },
             bridges.map((b) => h('span', { key: b.id, style: S.bridgeItem, title: b.reachable ? b.url : (b.error || '没连上') },
@@ -800,7 +796,17 @@ window.__ModuleLoader__.load({
               h('span', { style: { ...S.hint, color: b.reachable ? OK : BAD } }, b.reachable ? '正常' : '未连接')))),
           status && status.fixedPortError && h('div', { style: { ...S.hint, marginTop: 4 } }, '固定端口异常：' + status.fixedPortError)),
 
-        setupNeedsAction && setupCard(),
+        h('div', { style: S.paneBody, key: setupExpanded ? 'settings' : 'documents', 'aria-label': setupExpanded ? '配置页面' : '文档页面' },
+        setupExpanded ? setupCard() : h(React.Fragment || 'div', null,
+        error && h('div', { style: S.errorBox, role: 'alert' },
+          h('div', { style: { fontWeight: 600, marginBottom: 2 } }, '出错了'),
+          h('div', { style: { fontSize: 12 } }, error)),
+
+        !threadId && h('div', { style: S.warnBox },
+          h('div', { style: { fontWeight: 600, marginBottom: 2 } }, '当前没有打开的对话'),
+          h('div', { style: S.hint }, '绑定是「某个对话 ↔ 某个文档」的关系。请先打开或新建一个对话，再回来绑定文档。')),
+
+
 
         threadId && h('div', { style: S.section },
           h('div', { style: S.sectionLabel }, '当前对话'),
@@ -872,9 +878,7 @@ window.__ModuleLoader__.load({
           })),
 
         h('div', { style: { ...S.hint, marginTop: 6 } },
-          '绑定后，可在当前对话中直接读取或编辑文档。'),
-
-        !setupNeedsAction && setupCard());
+          '绑定后，可在当前对话中直接读取或编辑文档。'))));
     }
 
     // apply() 把取当前对话身份的能力塞进来，面板组件自己拿不到 ctx。
