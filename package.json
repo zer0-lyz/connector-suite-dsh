@@ -1,9 +1,9 @@
 {
-  "name": "@local/connector-suite-dsh",
-  "version": "0.4.12",
+  "name": "@local/connector-suite-mcp",
+  "version": "0.4.13-rc.standalone.4",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
-  "description": "在 DeepSeek Harness 里读写你打开的 Office 和 WPS 表格与文档。装上插件即可使用，不需要独立后台程序。",
+  "description": "Independent local Office/WPS MCP authority and optional DSH adapter; shared verified native execution engine.",
   "scripts": {
     "test": "node --test",
     "release:gate": "node scripts/release-gate.mjs"
@@ -27,6 +27,12 @@
     "bindTools.js",
     "documentTools.js",
     "tablePlan.js",
+    "imageMaterial.js",
+    "externalAccess.js",
+    "externalTransport.js",
+    "externalBridge.js",
+    "external-client.js",
+    "EXTERNAL_ACCESS.md",
     "sessionStore.js",
     "bindingStore.js",
     "toolRunner.js",
@@ -48,7 +54,16 @@
     "README.md",
     "LICENSE",
     "LICENSE-MIT-LEGACY",
-    "skills/**"
+    "skills/**",
+    "standalone-service.js",
+    "standalone.js",
+    "STANDALONE.md",
+    "capabilityRegistry.js",
+    "capability-policy.js",
+    "dshAuthority.js",
+    "dshClientAdapter.js",
+    "releaseVersion.js",
+    "serviceVersion.js"
   ],
   "dsh": {
     "manifestVersion": 1,
@@ -83,5 +98,9 @@
   ],
   "engines": {
     "node": ">=20"
+  },
+  "bin": {
+    "connector-suite-service": "./standalone.js",
+    "connector-suite-mcp": "./external-client.js"
   }
 }

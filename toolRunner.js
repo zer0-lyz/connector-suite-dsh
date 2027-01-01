@@ -1,4 +1,5 @@
 import { INCREMENTAL_CLIENT_BUILD, INCREMENTAL_TOOLS } from "./capabilities.js";
+import { redactImageMaterial } from "./imageMaterial.js";
 // 工具执行：选定会话 → 命令入队 → 等加载项回传。
 // 选会话的规则与错误码和旧 bridge 完全一致，这样旧插件和加载项的行为不会变。
 import {
@@ -218,7 +219,7 @@ export async function dispatchToSession(store, toolName, input = {}, { requireBi
         code: 'SESSION_WAITING_FOR_DOCUMENT',
         message: `Session ${session.sessionId} is bound but not currently executable. Switch back to ${session.documentName || 'the bound WPS document'}, then retry.`,
         details: {
-          sessionId: session.sessionId, toolName, requestedArgs: input,
+          sessionId: session.sessionId, toolName, requestedArgs: redactImageMaterial(input),
           lastSeenAt: session.lastSeenAt, documentName: session.documentName,
           documentKey: session.documentKey, displayStatus: '等待切回绑定文档',
         },
@@ -228,7 +229,7 @@ export async function dispatchToSession(store, toolName, input = {}, { requireBi
       code: 'SESSION_OFFLINE',
       message: `Session ${session.sessionId} is offline. Reopen the WPS Connector pane for this document.`,
       details: {
-        sessionId: session.sessionId, toolName, requestedArgs: input,
+        sessionId: session.sessionId, toolName, requestedArgs: redactImageMaterial(input),
         lastSeenAt: session.lastSeenAt, documentName: session.documentName,
         documentKey: session.documentKey,
       },
@@ -250,7 +251,7 @@ const AGENT_ROUTING_KEYS = new Set([
   'documentName', 'documentIdentity', 'binding', 'host', 'agentProvider',
 ]);
 
-export async function dispatchToAgentSession(store, toolName, input = {}, identity) {
+export async function dispatchToAgentSession(store, toolName, input = {}, identity, {authorizeSession}={}) {
   const trustedThreadId = identity?.threadId;
   if (typeof trustedThreadId !== 'string' || !trustedThreadId.trim()) {
     throw { code: 'AGENT_THREAD_BINDING_REQUIRED', message: '无法确认当前 DeepSeek 对话身份。' };
@@ -277,6 +278,7 @@ export async function dispatchToAgentSession(store, toolName, input = {}, identi
     };
   }
   const session = matches[0];
+  if(authorizeSession)authorizeSession(session);
   if (input.executionMode === "incremental" && !INCREMENTAL_TOOLS.includes(toolName)) {
     throw { code:"INCREMENTAL_TOOL_UNSUPPORTED", message:"该工具未支持增量模式，不能静默回退。" };
   }
@@ -298,9 +300,11 @@ export async function dispatchToAgentSession(store, toolName, input = {}, identi
   const demand = writesDocument ? classifyWriteDemand(toolName, safeInput) : null;
   if (writesDocument) await acquireDocumentLock(store, session, actor, demand);
   try {
+    if(authorizeSession)authorizeSession(session);
     const command = enqueueCommand(store, session, toolName, { ...safeInput, sessionId: session.sessionId, threadId: trustedThreadId }, {
       authScope: `agent:${trustedThreadId}`,
     });
+    if(authorizeSession&&command.status==="queued")command.adapterAuthorizationCheck=selected=>{authorizeSession(selected);return true;};
     if (writesDocument) {
       command.actor = actor;
       // 区域级写需求挂在命令上，出队层据此判断同文档的不重叠区域可以并行派发。

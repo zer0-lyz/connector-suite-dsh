@@ -35,13 +35,13 @@
     <button id="refresh" type="button" aria-label="刷新连接状态">刷新</button>
   </div>
   <dl><dt>当前文档</dt><dd id="document">等待文档注册</dd><dt>插件版本</dt><dd id="pluginVersion">未确认</dd></dl>
-  <p class="hint">在 DSH 中绑定当前文档后即可使用。</p>
+  <p class="hint" id="serviceHint">在 DSH 中绑定当前文档后即可使用。</p>
   <p id="statusDetail" role="status" aria-live="polite"></p>
   <p id="incrementalProgress" role="status" aria-live="polite"></p>
   <div hidden aria-hidden="true"><span id="status">正在连接</span><span id="host"></span><span id="session">未注册</span><span id="clientBuild">未确认</span></div>
-  <script src="./connectorSuiteUi.js?v=20270101-incremental.6"></script>
-  <script src="../shared/incrementalExecution.js?v=20270101-incremental.6"></script>
-  <script src="./main.js?v=20270101-incremental.6"></script>
+  <script src="./connectorSuiteUi.js?v=20270101-incremental.26"></script>
+  <script src="../shared/incrementalExecution.js?v=20270101-incremental.26"></script>
+  <script src="./main.js?v=20270101-incremental.26"></script>
   <script>
     (function () {
       function showConnection(kind, label, detail = "") {
@@ -77,6 +77,7 @@
           const data = await response.json();
           const value = data && data.current && data.current.version;
           version.textContent = response.ok && value ? 'v' + value : '未确认';
+          const hint=document.getElementById('serviceHint');if(hint)hint.textContent=data?.channel==='standalone-local'?'在本机连接器中授权当前文档后即可使用。':'在 DSH 中绑定当前文档后即可使用。';
         } catch (error) {
           version.textContent = '未确认';
         }
@@ -107,7 +108,7 @@
           const candidates=json.sessions||[];
           const item = id ? candidates.find(s => s.sessionId === id) : params.get('doc') && candidates.length===1 ? candidates[0] : null;
           if(document.body?.dataset&&['et','wpp'].includes(item?.host))document.body.dataset.host=item.host;
-          status.textContent = 'DSH 服务已连接';
+          status.textContent = '本机服务已连接';
           if(!item)showConnection('pending','等待文档注册');
           else if(item.status==='offline'||item.executable===false)showConnection('failed','文档未连接',item.displayStatus||'请重新打开当前文档');
           else if(item.commandPump?.active===false)showConnection('pending','等待命令通道','请保持当前加载项运行');
@@ -118,7 +119,7 @@
           session.textContent = item?.sessionId || '未注册';
           if(build)build.textContent=(id||params.get('doc'))&&item?.clientBuild?item.clientBuild:'未确认';
         } catch (error) {
-          status.textContent = 'DSH 服务不可用：' + (error.message || String(error));
+          status.textContent = '本机服务不可用：' + (error.message || String(error));
           showConnection('failed','连接异常',status.textContent);
           doc.textContent = '无法读取'; session.textContent = '无法读取';
           if(build)build.textContent='未确认';

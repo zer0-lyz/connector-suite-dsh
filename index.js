@@ -1,5 +1,6 @@
 import { join } from 'node:path';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { resolvePaths } from './setup.js';
 import {
@@ -12,6 +13,7 @@ import { registerBindTools } from './bindTools.js';
 import { registerDocumentTools } from './documentTools.js';
 import { handlePaneFetch, PANE_ROUTES } from './paneRoutes.js';
 import { registerBundledSkills } from './skillRegistration.js';
+import { registerDshClientAdapter } from './dshClientAdapter.js';
 
 export const name = 'connector-suite-dsh';
 // Declare every Host service accessed by this plugin; Cordis rejects undeclared access.
@@ -363,6 +365,13 @@ export function sourceFence(request) {
 
 
 export function apply(ctx, config = {}) {
+  if(config.authorityMode==="standalone-client"){registerDshClientAdapter(ctx,config,{admit:resolveHostAdmission(ctx)});return;}
+  // This optional DSH adapter cannot coexist with the standalone authority
+  // or restart over an unclean independent process.
+  if (process.platform !== 'win32' && existsSync(join(homedir(),'.local','share','connector-suite-dsh','external','standalone-running.json'))) {
+    ctx.logger?.warn?.('connector-suite: standalone authority marker exists; DSH adapter disabled. Reconcile and stop standalone first.');
+    return;
+  }
   const fixedPort = Number(config.fixedPort ?? 40260);
 
   ctx.effect(() => registerBundledSkills(ctx), 'connector-suite: bundled skills');
@@ -387,6 +396,23 @@ export function apply(ctx, config = {}) {
       status: 403, headers: { 'content-type': 'application/json; charset=utf-8' },
     });
   };
+
+  // Optional separate local external authority. Default OFF; no existing
+  // DSH/Office/WPS HTTP routes, protocols, identity or binding are changed.
+  if(config.externalBridgeEnabled===true){
+    ctx.effect(()=>{
+      let disposed=false,bridge;
+      ensureLoaded().then(async()=>{
+        if(disposed)return;
+        const { startExternalBridge }=await import('./externalBridge.js');
+        if(disposed)return;
+        bridge=await startExternalBridge(getStore(),{logger:message=>ctx.logger?.warn?.(message)});
+        if(disposed)await bridge.close();
+        else ctx.logger?.info?.('connector-suite: external local authority ready (explicit grants required)');
+      }).catch(error=>ctx.logger?.warn?.('connector-suite: external bridge unavailable: '+(error?.code||error?.message||'unknown')));
+      return ()=>{disposed=true;return bridge?.close();};
+    },'connector-suite: optional external bridge');
+  }
 
   // 1. 在 DSH 自己的端口上登记接口
   ctx.effect(() => {

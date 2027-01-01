@@ -13,15 +13,21 @@ const STRUCTURE_TOOLS = new Set([
   'add_worksheet',
   'delete_worksheet',
   'rename_worksheet',
+  'rename_worksheet_verified',
+  'set_worksheet_visibility',
   'insert_range',
+  'insert_columns_verified',
   'delete_range',
   'merge_cells',
+  'merge_cells_verified',
+  'unmerge_cells_verified',
   'unmerge_cells',
   'group_rows',
   'ungroup_rows',
   'insert_picture',
   'insert_shape',
   'create_chart',
+  'create_chart_verified',
 ]);
 
 /** 表格最大列/行（XFD1048576 整表形式也应能经普通路径解析）。 */

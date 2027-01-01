@@ -8,7 +8,7 @@ function resolveWpsConnectorBridgeUrl() {
   return origin;
 }
 const WPS_CONNECTOR_CLIENT_VERSION = "0.4.12";
-const WPS_CONNECTOR_CLIENT_BUILD = "20270101-incremental.6";
+const WPS_CONNECTOR_CLIENT_BUILD = "20270101-incremental.26";
 const WPS_CONNECTOR_SELECTION_PREVIEW_CELL_LIMIT = 256;
 const WPS_CONNECTOR_ET_DISPLAY_TEXT_CELL_LIMIT = 256;
 const WPS_CONNECTOR_ET_SOURCE_MAX_CELLS = 100000;
@@ -637,12 +637,57 @@ function wpsConnectorEtTryMatrix(value, shape) {
   if (matrix.length !== shape.rowCount || matrix.some((row) => !Array.isArray(row) || row.length !== shape.columnCount)) return null;
   return matrix.map((row) => row.slice());
 }
+// ET fontName is the spreadsheet's generic native Font.Name. Script-specific
+// NameAscii/NameFarEast are diagnostic only: they are not proof that XLSX's
+// generic font changed. On a real WPS build both the getter and the setter
+// silently failed. Fail closed before any write when baseline is unavailable.
+function wpsConnectorEtConcreteFontName(v){return typeof v==="string"&&v.trim()!==""&&v.trim()!=="9999999";}
+function wpsConnectorEtReadNativeFontNames(range,sheet){
+  const started=Date.now(),shape=wpsConnectorRangeShape(range,[[null]]);
+  const total=shape.rowCount*shape.columnCount;
+  const outcome=(names,checked,reason)=>({names,checked,total,reason,elapsedMs:Date.now()-started});
+  if(!Number.isInteger(total)||total<1||total>1000)return outcome(null,0,"font_target_too_large");
+  let raw;
+  try{raw=wpsConnectorEtMemberPath(range,"Font.Name");}catch{}
+  const matrix=wpsConnectorEtTryMatrix(raw,shape);
+  if(matrix&&matrix.every(row=>row.every(wpsConnectorEtConcreteFontName)))return outcome(matrix,total,null);
+  // Mixed ranges may not expose one aggregate name. Read the exact cells, with
+  // a bounded budget. A native single property call itself cannot be cancelled.
+  const names=[];let checked=0;
+  for(let r=0;r<shape.rowCount;r++){
+    const row=[];names.push(row);
+    for(let c=0;c<shape.columnCount;c++){
+      if(Date.now()-started>=2500)return outcome(null,checked,"font_read_budget_reached");
+      let value;try{
+        const cell=wpsConnectorEtCellAt(range,r+1,c+1,sheet,{startRow:shape.row,startColumn:shape.column});
+        if(cell)value=wpsConnectorEtMemberPath(cell,"Font.Name");
+      }catch{}
+      if(!wpsConnectorEtConcreteFontName(value))return outcome(null,checked,"native_font_name_unavailable");
+      row.push(value);checked++;
+    }
+  }
+  return outcome(names,checked,null);
+}
+function wpsConnectorEtRequireNativeFontName(range,sheet,address,expected,phase="preflight"){
+  const evidence=wpsConnectorEtReadNativeFontNames(range,sheet);
+  if(!evidence.names)wpsConnectorFail(phase==="preflight"?"PLAN_FONT_NAME_UNSUPPORTED":"WRITE_VERIFICATION_UNAVAILABLE",
+    phase==="preflight"?"Cannot prove generic Font.Name through this WPS host. Omit fontName or use a separately reviewed native workflow. No write in preflight.":"Native generic Font.Name is unreadable after write; do not retry blindly.",
+    {address,field:"fontName",property:"Font.Name",expected,checked:evidence.checked,total:evidence.total,reason:evidence.reason,elapsedMs:evidence.elapsedMs,possiblyApplied:phase!=="preflight"});
+  return evidence;
+}
+function wpsConnectorEtVerifyNativeFontName(range,sheet,address,expected){
+  const evidence=wpsConnectorEtRequireNativeFontName(range,sheet,address,expected,"readback");
+  const matches=evidence.names.every(row=>row.every(name=>name.trim().toLowerCase()===String(expected).trim().toLowerCase()));
+  if(!matches)wpsConnectorFail("WRITE_NOT_APPLIED","Native generic Font.Name did not match after assignment. No automatic font retry.",{address,field:"fontName",property:"Font.Name",expected,actual:evidence.names.slice(0,5).map(r=>r.slice(0,5)),checked:evidence.checked,total:evidence.total,possiblyApplied:true});
+  return {ok:true,property:"Font.Name",checkedCells:evidence.checked,requested:expected};
+}
 function wpsConnectorEtReadPropertyMatrix(range, shape, properties, options = {}, worksheet = null) {
   for (const property of properties) {
     let raw;
     try { raw = wpsConnectorEtMemberPath(range, property); } catch { raw = undefined; }
     const matrix = wpsConnectorEtTryMatrix(raw, shape);
-    if (matrix) return matrix;
+    // A scalar undefined is [[undefined]] for 1×1. It is not readback.
+    if (matrix && matrix.every(row=>row.every(v=>v!==undefined&&v!==null&&v!==""&&Number(v)!==9999999))) return matrix;
     if (options.fillScalar && shape.rowCount * shape.columnCount > 1 && raw !== undefined && raw !== null && !Array.isArray(raw)) {
       return Array.from({ length: shape.rowCount }, () => Array.from({ length: shape.columnCount }, () => raw));
     }
@@ -654,7 +699,7 @@ function wpsConnectorEtReadPropertyMatrix(range, shape, properties, options = {}
     for (const property of properties) {
       try {
         const value = cell ? wpsConnectorEtMemberPath(cell, property) : undefined;
-        if (value !== undefined && value !== null && value !== "") { matrix[row][column] = value; break; }
+        if (value !== undefined && value !== null && value !== "" && Number(value)!==9999999) { matrix[row][column] = value; break; }
       } catch {}
     }
   }
@@ -1089,6 +1134,30 @@ async function wpsConnectorRequest(path, options = {}) {
 // P2-4：冻结窗格。冻结是窗口级属性，只作用于当前活动表：显式传了 sheetName 且
 // 不等于活动表名时直接报错，绝不静默切表。应用顺序为先解冻、设 SplitRow/SplitColumn、
 // 再打开 FreezePanes，最后回读核验。
+function wpsConnectorEtFreezePanesVerified(input={}){
+  const plan=globalThis.ConnectorIncremental.verifiedFreezePlan(input),app=wpsConnectorApp(),window=wpsConnectorMember(app,"ActiveWindow");
+  const name=()=>wpsConnectorMember(wpsConnectorMember(app,"ActiveSheet"),"Name");
+  const fail=(code,message,possiblyApplied=false)=>wpsConnectorFail(code,message,{sheetName:plan.sheetName,possiblyApplied});
+  if(!window||name()!==plan.sheetName)fail("FREEZE_ACTIVE_SHEET_REQUIRED","Native freeze applies only to exact active worksheet; no activation/no change.");
+  const state=()=>{const f=wpsConnectorMember(window,"FreezePanes"),rows=wpsConnectorMember(window,"SplitRow"),columns=wpsConnectorMember(window,"SplitColumn");if(![true,false,-1,0,1].includes(f)||!Number.isInteger(rows)||!Number.isInteger(columns)||rows<0||columns<0)fail("FREEZE_UNAVAILABLE","Native freeze and split dimensions unavailable.");return {frozen:[true,-1,1].includes(f),rows,columns};};
+  const before=state(),expected={frozen:plan.rows!==0||plan.columns!==0,rows:plan.rows,columns:plan.columns},changed=JSON.stringify(before)!==JSON.stringify(expected);
+  try{if(changed){window.FreezePanes=false;window.SplitRow=plan.rows;window.SplitColumn=plan.columns;if(expected.frozen)window.FreezePanes=true;}
+    const after=state();if(name()!==plan.sheetName||JSON.stringify(after)!==JSON.stringify(expected))throw Error("Native frozen pane readback differs.");
+    return {host:"et",sheetName:plan.sheetName,before,after,changed,verification:{ok:true,status:"passed",scope:"activeWorksheetView"}};
+  }catch(e){fail("FREEZE_WRITE_UNVERIFIED","Native view state unverified; inspect before retry.",changed);}
+}
+function wpsConnectorEtSetTabColorVerified(input={}){
+  const plan=globalThis.ConnectorIncremental.verifiedTabColorPlan(input),sheets=wpsConnectorWorksheets();
+  const fail=(code,message,possiblyApplied=false)=>wpsConnectorFail(code,message,{sheetName:plan.sheetName,possiblyApplied});
+  const inventory=()=>{const n=wpsConnectorMember(sheets,"Count");if(!Number.isInteger(n)||n<1||n>200)throw Error("Worksheet inventory unavailable.");const items=[];for(let i=1;i<=n;i++){const sheet=sheets.Item(i),name=wpsConnectorMember(sheet,"Name"),tab=wpsConnectorMember(sheet,"Tab"),idx=wpsConnectorMember(tab,"ColorIndex"),color=wpsConnectorMember(tab,"Color");if(typeof name!=="string"||!name||!tab||!Number.isInteger(idx)||idx!==-4142&&(!Number.isInteger(color)||color<0||color>0xffffff))throw Error("Native tab color state unavailable.");items.push({name,tab,color:idx===-4142?null:wpsConnectorEtTabColorHex(color)});}return items;};
+  let before;try{before=inventory();}catch{fail("TAB_COLOR_UNAVAILABLE","Exact native worksheet tab color inventory unavailable.");}
+  const target=before.find(x=>x.name===plan.sheetName);if(!target)fail("TAB_COLOR_UNAVAILABLE","Exact named worksheet missing.");
+  const changed=target.color!==plan.color;
+  try{if(changed){if(plan.color===null)target.tab.ColorIndex=-4142;else target.tab.Color=wpsConnectorColorValue(plan.color);}
+    const after=inventory();if(after.length!==before.length||after.some((x,i)=>x.name!==before[i].name||x.color!==(x.name===plan.sheetName?plan.color:before[i].color)))throw Error("Tab inventory mismatch.");
+    return {host:"et",sheetName:plan.sheetName,color:plan.color,previousColor:target.color,changed,verification:{ok:true,status:"passed",otherTabsVerified:true}};
+  }catch(e){fail("TAB_COLOR_UNVERIFIED","Native color readback differs; inspect before retry.",changed);}
+}
 function wpsConnectorEtFreezePanes(input = {}) {
   const app = wpsConnectorApp();
   let window = null;
@@ -1194,8 +1263,11 @@ function wpsConnectorScope() {
   // runtimeKey and remains eligible even if both Name and FullName are empty.
   const documentKey = documentIdentity.runtimeKey ? wpsConnectorDocumentKey(host, documentIdentity) : "";
   const sessionId = documentKey ? `wps-${host}-${wpsConnectorHash(documentKey)}` : "";
-  const capabilities = host === "et" ? ["et.read_selection", "et.select_range", "et.inspect_sheet_overlays", "et.delete_sheet_overlays", "et.list_worksheets", "et.add_worksheet", "et.rename_worksheet", "et.delete_worksheet", "et.read_range", "et.read_used_range", "et.write_range", "et.format_range", "et.format_range_batch", "et.merge_cells", "et.unmerge_cells", "et.read_merged_cells", "et.read_format_sample", "et.verify_range", "et.clear_range", "et.insert_range", "et.delete_range", "et.find_cells", "et.write_blocks", "et.save_workbook", "et.create_chart", "et.insert_picture", "et.insert_shape", "et.freeze_panes", "et.set_tab_color"] : host === "wpp" ? ["wpp.read_selection", "wpp.read_document_identity", "wpp.read_document_text", "wpp.select_range", "wpp.select_paragraph", "wpp.select_current_paragraph", "wpp.get_selection_range", "wpp.list_paragraphs", "wpp.get_paragraph_range", "wpp.find_block", "wpp.find_text", "wpp.replace_text", "wpp.replace_text_batch", "wpp.replace_between_anchors", "wpp.replace_paragraph", "wpp.replace_current_paragraph", "wpp.replace_block", "wpp.insert_after_paragraph", "wpp.insert_before_paragraph", "wpp.insert_table_after_paragraph", "wpp.insert_table_before_paragraph", "wpp.read_format", "wpp.read_text_format", "wpp.apply_text_format", "wpp.read_paragraph_format", "wpp.apply_paragraph_format_by_indexes", "wpp.copy_paragraph_format", "wpp.copy_selected_paragraph_format_to_indexes", "wpp.compare_paragraph_format", "wpp.list_tables", "wpp.select_table", "wpp.replace_table_values", "wpp.ensure_table_sync_anchor", "wpp.resolve_table_sync_anchor", "wpp.read_table", "wpp.read_table_cell", "wpp.write_table_cell", "wpp.insert_table_rows", "wpp.delete_table_rows", "wpp.insert_table_columns", "wpp.delete_table_columns", "wpp.merge_table_cells", "wpp.format_table", "wpp.format_table_range", "wpp.format_table_rows", "wpp.format_table_columns", "wpp.read_table_format_sample", "wpp.read_table_format_range", "wpp.read_table_structure", "wpp.read_table_cell_styles", "wpp.read_table_format", "wpp.capture_table_format", "wpp.apply_table_format", "wpp.copy_table_style", "wpp.duplicate_table_appearance", "wpp.insert_table_with_layout", "wpp.reset_table_layout", "wpp.read_cell_format", "wpp.apply_cell_format", "wpp.read_row_heights", "wpp.set_row_heights", "wpp.read_column_widths", "wpp.set_column_widths", "wpp.read_merged_cells", "wpp.apply_merged_cells", "wpp.unmerge_table_cells", "wpp.insert_image", "wpp.read_images", "wpp.format_image", "wpp.delete_image", "wpp.add_comment", "wpp.add_comment_by_text", "wpp.add_comments_batch", "wpp.read_comments", "wpp.delete_comment", "wpp.set_track_changes", "wpp.read_revisions", "wpp.accept_revision", "wpp.reject_revision", "wpp.accept_all_revisions", "wpp.reject_all_revisions", "wpp.list_styles", "wpp.apply_style", "wpp.insert_page_break", "wpp.insert_paragraph_break", "wpp.delete_extra_blank_paragraphs", "wpp.save_document", "wpp.insert_text", "wpp.insert_news_article", "wpp.format_selection", "wpp.set_paragraph", "wpp.insert_table", "wps.open_pane"] : [];
-  if (host === "et") capabilities.push("et.group_rows", "et.ungroup_rows", "et.read_row_outline");
+  // Actual registered native handler map is the capability source; no
+  // third list to drift when the unified registry adds a tool.
+  const capabilities = ["et","wpp"].includes(host)
+    ? Object.keys(WPS_CONNECTOR_TOOL_HANDLERS).filter(name=>name.startsWith(host+".")||(host==="wpp"&&name==="wps.open_pane"))
+    : [];
   return { app, host, documentIdentity, documentKey, sessionId, capabilities };
 }
 async function wpsConnectorRegister(options = {}) {
@@ -1552,7 +1624,12 @@ function wpsConnectorEtSelection() {
   };
 }
 function wpsConnectorEtSelectRange(input = {}) {
+  const strict=input.verifySelection===true;
+  if(strict&&(typeof input.sheetName!=="string"||!input.sheetName.trim()))wpsConnectorFail("NAVIGATION_TARGET_REQUIRED","Explicit sheetName required.");
   const { sheet, range, address } = wpsConnectorRange(input);
+  const normalize=v=>String(v||"").split("!").at(-1).replace(/\$/g,"").toUpperCase().replace(/^([A-Z]+[0-9]+):\1$/,"$1");
+  const guard=()=>{if(input.__wpsConnectorTarget?.documentKey){const scope=wpsConnectorScope();return scope.host==="et"&&scope.documentKey===input.__wpsConnectorTarget.documentKey;}return true;};
+  if(strict&&(!guard()||wpsConnectorMember(sheet,"Name")!==input.sheetName))wpsConnectorFail("NAVIGATION_TARGET_MISMATCH","Exact document/worksheet identity not proven.");
   try { if (typeof sheet.Activate === "function") sheet.Activate(); } catch {}
   try {
     if (typeof range.Select === "function") range.Select();
@@ -1561,6 +1638,11 @@ function wpsConnectorEtSelectRange(input = {}) {
   } catch (error) {
     if (error?.code) throw error;
     wpsConnectorFail("ET_SELECT_RANGE_FAILED", "WPS Spreadsheet failed to select the requested range.", { hostMessage: error.message, sheetName: input.sheetName || "", address });
+  }
+  if(strict){
+    const app=wpsConnectorApp(),active=String(wpsConnectorMember(app.ActiveSheet,"Name")||""),selected=wpsConnectorEtAddress(app.Selection);
+    if(!guard()||active!==input.sheetName||normalize(selected)!==normalize(address))wpsConnectorFail("NAVIGATION_UNVERIFIED","Active worksheet or native selection did not match; no content changed.",{activeSheet:active,selectedAddress:selected});
+    return {host:"et",selected:true,sheetName:active,address:selected,verification:{ok:true,status:"passed",activeSheet:active,selectedAddress:selected}};
   }
   return { host: "et", selected: true, sheetName: String(wpsConnectorMember(sheet, "Name") || input.sheetName || ""), address };
 }
@@ -1859,6 +1941,61 @@ function wpsConnectorEtVerifyOverlayObject(sheet, expected = {}) {
   if (!object && expected.kind) object = inspected.shapes.filter((item) => item.kind === expected.kind).slice(-1)[0] || null;
   return { found: Boolean(object), object: object || null, shapeCount: inspected.counts.shapes };
 }
+function wpsConnectorEtChartInventory(sheet){
+  const shapes=wpsConnectorMember(sheet,"Shapes"),count=wpsConnectorMember(shapes,"Count");
+  if(!Number.isInteger(count)||count<0||count>200||!shapes||typeof shapes.Item!=="function")wpsConnectorFail("CHART_INVENTORY_UNAVAILABLE","Native shape inventory unavailable.");
+  const items=[];
+  for(let i=1;i<=count;i++){
+    const shape=shapes.Item(i),name=wpsConnectorMember(shape,"Name"),type=wpsConnectorMember(shape,"Type");
+    if(typeof name!=="string"||!name||!Number.isInteger(type)||items.some(x=>x.name===name))wpsConnectorFail("CHART_INVENTORY_UNAVAILABLE","Incomplete shape identity.");
+    const chart=wpsConnectorEtChartFromShape(shape);
+    if(type===3&&!chart)wpsConnectorFail("CHART_INVENTORY_UNAVAILABLE","Chart object unavailable.");
+    if(!chart){items.push({name,type});continue;}
+    const collection=wpsConnectorMember(chart,"SeriesCollection"),n=wpsConnectorMember(collection,"Count"),chartType=wpsConnectorMember(chart,"ChartType"),hasTitle=wpsConnectorMember(chart,"HasTitle");
+    if(!Number.isInteger(n)||n<0||n>100||!Number.isInteger(chartType)||![true,false,-1,0,1].includes(hasTitle))wpsConnectorFail("CHART_INVENTORY_UNAVAILABLE","Incomplete native chart properties.");
+    const formulas=[];
+    for(let j=1;j<=n;j++){const f=wpsConnectorMember(collection.Item(j),"Formula");if(typeof f!=="string")wpsConnectorFail("CHART_INVENTORY_UNAVAILABLE","Native linked series formula unavailable.");formulas.push(f);}
+    const title=hasTitle?wpsConnectorMember(wpsConnectorMember(chart,"ChartTitle"),"Text"):"";
+    if(typeof title!=="string")wpsConnectorFail("CHART_INVENTORY_UNAVAILABLE","Native chart title unavailable.");
+    items.push({name,type,chartType,title,formulas});
+  }return items;
+}
+function wpsConnectorEtListChartsVerified(input={}){
+  if(typeof input.sheetName!=="string"||!input.sheetName.trim())wpsConnectorFail("CHART_ARGUMENT","Explicit sheetName required.");
+  const sheet=wpsConnectorSheet(input);if(wpsConnectorMember(sheet,"Name")!==input.sheetName)wpsConnectorFail("CHART_ARGUMENT","Exact sheet identity required.");
+  const inventory=wpsConnectorEtChartInventory(sheet);
+  return {host:"et",sheetName:input.sheetName,charts:inventory.filter(x=>Array.isArray(x.formulas)),coverage:"complete",verification:{ok:true,status:"passed"}};
+}
+function wpsConnectorEtCreateChartVerified(input={}){
+  const core=globalThis.ConnectorIncremental;
+  const fail=(code,message,possiblyApplied=false)=>wpsConnectorFail(code,message,{sheetName:input.sheetName,name:input.name,possiblyApplied});
+  if(!core)fail("CHART_UNAVAILABLE","Verified chart runtime unavailable.");
+  const plan=core.verifiedChartPlan(input),sheet=wpsConnectorSheet(plan);
+  const guard=()=>!input.__wpsConnectorTarget?.documentKey||wpsConnectorScope().documentKey===input.__wpsConnectorTarget.documentKey;
+  if(!guard()||wpsConnectorMember(sheet,"Name")!==plan.sheetName)fail("CHART_ARGUMENT","Exact sheet identity required.");
+  const before=wpsConnectorEtChartInventory(sheet);
+  if(before.some(x=>x.name.toLowerCase()===plan.name.toLowerCase()))fail("CHART_NAME_EXISTS","Chart/shape name already exists; nothing inserted.");
+  const source=sheet.Range(plan.sourceRange),anchor=sheet.Range(plan.anchor),shapes=sheet.Shapes;
+  const snapshot=()=>{const v=wpsConnectorMember(source,"Value2"),f=wpsConnectorMember(source,"Formula");if(v===undefined||f===undefined||!Array.isArray(v)||v.length!==plan.rows||v.some(row=>!Array.isArray(row)||row.length!==plan.cols))fail("CHART_SOURCE_UNAVAILABLE","Exact source matrix unavailable.");return {values:v,signature:core.signature(v,f,{})};};
+  const initial=snapshot(),names=initial.values[0].slice(1);
+  if(names.some(x=>typeof x!=="string"||!x.trim())||initial.values.slice(1).some(row=>row[0]===null||row[0]===undefined||row[0]===""||row.slice(1).some(x=>typeof x!=="number"||!Number.isFinite(x))))fail("CHART_SOURCE_ARGUMENT","Source must have headers, nonempty categories and numeric data.");
+  const left=wpsConnectorMember(anchor,"Left"),top=wpsConnectorMember(anchor,"Top"),type=wpsConnectorEtChartTypeConstant(plan.chartType);
+  if(!Number.isFinite(left)||!Number.isFinite(top)||typeof shapes.AddChart2!=="function"||!guard())fail("CHART_UNAVAILABLE","Native single chart insertion unavailable; nothing inserted.");
+  try{
+    // One native insertion call only; never use legacy multi-attempt fallback.
+    const shape=shapes.AddChart2(-1,type,left,top,plan.width,plan.height,false);
+    const chart=wpsConnectorEtChartFromShape(shape);
+    if(!shape||!chart||typeof chart.SetSourceData!=="function")throw Error("Native chart source API unavailable after insertion");
+    shape.Name=plan.name;chart.ChartType=type;chart.SetSourceData(source,2);
+    const series=wpsConnectorMember(chart,"SeriesCollection"),n=wpsConnectorMember(series,"Count");
+    if(n!==plan.series.length)throw Error("Native series count differs from explicit plan");
+    for(let i=0;i<n;i++)series.Item(i+1).Formula=plan.series[i].formula;
+    chart.HasTitle=true;chart.ChartTitle.Text=plan.title;
+    const after=wpsConnectorEtChartInventory(sheet),created=after.find(x=>x.name===plan.name);
+    if(!guard()||after.length!==before.length+1||JSON.stringify(after.filter(x=>x.name!==plan.name))!==JSON.stringify(before)||!created||created.chartType!==type||created.title!==plan.title||created.formulas.length!==plan.series.length||!created.formulas.every((f,i)=>core.chartSeriesFormulaMatches(f,plan,i))||snapshot().signature!==initial.signature)throw Error("Native chart/source verification differs");
+    return {host:"et",sheetName:plan.sheetName,name:plan.name,chartType:plan.chartType,title:plan.title,sourceRange:plan.sourceRange,linkedSeries:created.formulas,verification:{ok:true,status:"passed",sourceDataPreserved:true,otherChartsAndShapesPreserved:true,linkedSeriesVerified:plan.series.length}};
+  }catch(e){fail("CHART_WRITE_UNVERIFIED","Chart may have been inserted, but native verification failed: "+e.message+"; inspect, do not replay.",true);}
+}
 function wpsConnectorEtCreateChart(input = {}) {
   const anchor = wpsConnectorEtAnchor(input);
   const chartType = String(input.chartType || "").trim().toLowerCase();
@@ -1893,6 +2030,59 @@ function wpsConnectorEtCreateChart(input = {}) {
     height,
     verification,
   };
+}
+function wpsConnectorEtPictureInventory(sheet){
+  const shapes=sheet.Shapes,n=wpsConnectorMember(shapes,"Count"),result=[];
+  if(!shapes||!Number.isInteger(n)||n<0||n>100)throw Error("Native shape inventory must be complete and <=100 shapes.");
+  for(let i=1;i<=n;i++){
+    const shape=shapes.Item(i),name=wpsConnectorMember(shape,"Name"),type=wpsConnectorMember(shape,"Type"),left=wpsConnectorMember(shape,"Left"),top=wpsConnectorMember(shape,"Top"),width=wpsConnectorMember(shape,"Width"),height=wpsConnectorMember(shape,"Height");
+    if(typeof name!=="string"||!name||!Number.isInteger(type)||![left,top,width,height].every(Number.isFinite))throw Error("Native shape identity or geometry unreadable.");
+    result.push({name,type,left,top,width,height,shape});
+  }
+  if(new Set(result.map(x=>x.name.toLowerCase())).size!==n)throw Error("Native shape names are not unique.");
+  return result.sort((a,b)=>a.name.localeCompare(b.name));
+}
+function wpsConnectorEtPictureSheetContent(sheet){
+  const used=wpsConnectorMember(sheet,"UsedRange"),row=wpsConnectorMember(used,"Row"),column=wpsConnectorMember(used,"Column"),nr=wpsConnectorMember(wpsConnectorMember(used,"Rows"),"Count"),nc=wpsConnectorMember(wpsConnectorMember(used,"Columns"),"Count");
+  if(![row,column,nr,nc].every(x=>Number.isInteger(x)&&x>=1)||nr*nc>10000)throw Error("Native used-range proof exceeds 10000 cells or is unreadable.");
+  const v=wpsConnectorMember(used,"Value2"),f=wpsConnectorMember(used,"Formula"),shape={rowCount:nr,columnCount:nc};
+  if(v===undefined||f===undefined)throw Error("Native cell values/formulas unavailable.");
+  const values=wpsConnectorEtTryMatrix(v,shape),formulas=wpsConnectorEtTryMatrix(f,shape),valid=x=>x===null||typeof x==="string"||typeof x==="boolean"||Number.isFinite(x);
+  if(!values||!formulas||![values,formulas].every(m=>m.every(r=>r.every(valid))))throw Error("Native cell matrix incomplete.");
+  return JSON.stringify({row,column,nr,nc,values,formulas});
+}
+function wpsConnectorEtReadPicturesVerified(input={}){
+  if(typeof input.sheetName!=="string"||!input.sheetName.trim())wpsConnectorFail("SHEET_IMAGE_ARGUMENT","Exact sheetName required.");
+  const sheet=wpsConnectorSheet(input);if(wpsConnectorMember(sheet,"Name")!==input.sheetName)wpsConnectorFail("SHEET_IMAGE_ARGUMENT","Exact worksheet identity required.");
+  const images=wpsConnectorEtPictureInventory(sheet).filter(x=>x.type===13).map(({shape,...item})=>item);
+  return {host:"et",sheetName:input.sheetName,images,coverage:"completeEmbeddedPictures",verification:{ok:true,status:"passed"}};
+}
+function wpsConnectorEtPictureVerified(input={},insert){
+  const core=globalThis.ConnectorIncremental,plan=core.verifiedSheetImagePlan(input,insert),sheet=wpsConnectorSheet(plan),close=core.sheetImageClose;
+  const fail=(code,message,possiblyApplied=false)=>wpsConnectorFail(code,message,{sheetName:plan.sheetName,name:plan.name,possiblyApplied,replay:false});
+  const guard=()=>!input.__wpsConnectorTarget?.documentKey||wpsConnectorScope().documentKey===input.__wpsConnectorTarget.documentKey;
+  const plain=x=>x.map(({shape,...item})=>item),lock=shape=>{const v=wpsConnectorMember(shape,"LockAspectRatio");if(v===true||v===-1)return true;if(v===false||v===0)return false;throw Error("Native aspect lock unreadable.");};
+  if(!guard()||input.operationScope?.mode==="selection"||wpsConnectorMember(sheet,"Name")!==plan.sheetName)fail("SHEET_IMAGE_ARGUMENT","Exact worksheet and bound document required.");
+  let before,content,existing,left,top,priorLock;
+  try{before=wpsConnectorEtPictureInventory(sheet);content=wpsConnectorEtPictureSheetContent(sheet);existing=before.find(x=>x.name.toLowerCase()===plan.name.toLowerCase());
+    if(insert){if(existing)throw Error("Shape name already exists.");const anchor=sheet.Range(plan.address);left=wpsConnectorMember(anchor,"Left");top=wpsConnectorMember(anchor,"Top");
+      if(!Number.isFinite(left)||!Number.isFinite(top)||typeof sheet.Shapes.AddPicture!=="function"||typeof input.materialPath!=="string"||!/[\/\\]connector-suite-img-[^/\\]+[\/\\][0-9a-f-]+\.(png|jpg)$/i.test(input.materialPath)||!input.materialMeta||!/^([0-9a-f]{64})$/.test(input.materialMeta.sha256))throw Error("Native insertion, private staged image or exact anchor unavailable.");
+    }else{if(!existing||existing.name!==plan.name||existing.type!==13||!close(existing.width,plan.expectedWidth)||!close(existing.height,plan.expectedHeight))throw Error("Exact embedded picture or expected dimensions differ.");left=existing.left;top=existing.top;priorLock=lock(existing.shape);}
+  }catch(e){fail("SHEET_IMAGE_PREFLIGHT_REFUSED",e.message+" Nothing written.");}
+  if(!guard())fail("SHEET_IMAGE_PREFLIGHT_REFUSED","Bound document changed; nothing written.");
+  try{
+    let shape;
+    if(insert){
+      const returned=sheet.Shapes.AddPicture(input.materialPath,false,true,left,top,plan.width,plan.height); // one native call only, embedded, no fallback
+      const added=wpsConnectorEtPictureInventory(sheet),oldNames=new Set(before.map(x=>x.name)),newEntries=added.filter(x=>!oldNames.has(x.name));
+      if(added.length!==before.length+1||newEntries.length!==1||newEntries[0].type!==13||!close(newEntries[0].left,left)||!close(newEntries[0].top,top)||JSON.stringify(plain(added.filter(x=>oldNames.has(x.name))))!==JSON.stringify(plain(before)))throw Error("Native inventory failed to identify one new embedded anchored picture.");
+      shape=newEntries[0].shape;priorLock=lock(shape);if(returned&&wpsConnectorMember(returned,"Name")!==newEntries[0].name)throw Error("Returned picture identity differs from inventory.");shape.Name=plan.name;
+    }else shape=existing.shape;
+    shape.LockAspectRatio=0;shape.Width=plan.width;shape.Height=plan.height;shape.LockAspectRatio=priorLock?-1:0;
+    const after=wpsConnectorEtPictureInventory(sheet),item=after.find(x=>x.name===plan.name),others=before.filter(x=>x.name!==plan.name);
+    if(!guard()||after.length!==before.length+(insert?1:0)||!item||item.type!==13||!close(item.left,left)||!close(item.top,top)||!close(item.width,plan.width)||!close(item.height,plan.height)||lock(item.shape)!==priorLock||JSON.stringify(plain(after.filter(x=>x.name!==plan.name)))!==JSON.stringify(plain(others))||wpsConnectorEtPictureSheetContent(sheet)!==content)throw Error("Picture geometry/type, unrelated shapes or worksheet data differ.");
+    return {host:"et",sheetName:plan.sheetName,image:plain([item])[0],inserted:insert,formatted:!insert,...(insert?{materialDigest:input.materialMeta.sha256}:{}),verification:{ok:true,status:"passed",embedded:true,embeddedTypeVerified:true,geometryVerified:true,otherShapesPreserved:true,targetSheetValuesAndFormulasPreserved:true,sourceBytesReRead:false}};
+  }catch(e){fail("SHEET_IMAGE_WRITE_UNVERIFIED","Native picture may have changed: "+e.message+" Inspect before retry; no replay.",true);}
 }
 function wpsConnectorEtPictureSource(input = {}) {
   const source = String(input.imagePath || input.imageUrl || "").trim();
@@ -2022,6 +2212,32 @@ function wpsConnectorEtAddShape(sheet, info, left, top, width, height) {
     }
   }
   wpsConnectorFail("SHAPE_INSERT_FAILED", "WPS Spreadsheet did not insert the shape.", { shapeType: info.type, attempts: errors });
+}
+function wpsConnectorEtInsertShapeVerified(input={}){
+  const core=globalThis.ConnectorIncremental,plan=core.verifiedSheetImagePlan(input,true),close=core.sheetImageClose,sheet=wpsConnectorSheet(plan);
+  const fail=(code,message,possiblyApplied=false)=>wpsConnectorFail(code,message,{sheetName:plan.sheetName,name:plan.name,possiblyApplied,replay:false});
+  const guard=()=>!input.__wpsConnectorTarget?.documentKey||wpsConnectorScope().documentKey===input.__wpsConnectorTarget.documentKey;
+  const colors={};for(const k of ["fillColor","lineColor"]){if(input[k]!==undefined){if(typeof input[k]!=="string"||!/^#[0-9a-f]{6}$/i.test(input[k]))fail("SHEET_SHAPE_ARGUMENT","Explicit #RRGGBB colors only.");colors[k]=wpsConnectorColorValue(input[k]);}}
+  const shapeType=input.shapeType==="rectangle"?1:input.shapeType==="oval"?9:null;
+  if(!shapeType||!guard()||input.operationScope?.mode==="selection"||wpsConnectorMember(sheet,"Name")!==plan.sheetName)fail("SHEET_SHAPE_ARGUMENT","Explicit rectangle or oval and exact worksheet only.");
+  const plain=x=>x.map(({shape,...item})=>item),readColor=(shape,prop)=>{const style=wpsConnectorMember(shape,prop),visible=wpsConnectorMember(style,"Visible"),color=wpsConnectorMember(wpsConnectorMember(style,"ForeColor"),"RGB");if(!style||!Number.isInteger(color)||color<0||color>16777215||(visible!==true&&visible!==-1&&visible!==false&&visible!==0))throw Error("Native "+prop+" RGB/visibility unreadable.");return {color,visible:visible===true||visible===-1};};
+  let before,content,left,top;
+  try{before=wpsConnectorEtPictureInventory(sheet);content=wpsConnectorEtPictureSheetContent(sheet);if(before.some(x=>x.name.toLowerCase()===plan.name.toLowerCase()))throw Error("Shape name already exists.");const anchor=sheet.Range(plan.address);left=wpsConnectorMember(anchor,"Left");top=wpsConnectorMember(anchor,"Top");if(!Number.isFinite(left)||!Number.isFinite(top)||typeof sheet.Shapes.AddShape!=="function")throw Error("Native geometric shape insertion or exact anchor unavailable.");}catch(e){fail("SHEET_SHAPE_PREFLIGHT_REFUSED",e.message+" Nothing written.");}
+  if(!guard())fail("SHEET_SHAPE_PREFLIGHT_REFUSED","Bound document changed; nothing written.");
+  try{
+    const returned=sheet.Shapes.AddShape(shapeType,left,top,plan.width,plan.height); // exactly one native creation
+    const added=wpsConnectorEtPictureInventory(sheet),oldNames=new Set(before.map(x=>x.name)),newEntries=added.filter(x=>!oldNames.has(x.name));
+    if(added.length!==before.length+1||newEntries.length!==1||newEntries[0].type!==1||wpsConnectorMember(newEntries[0].shape,"AutoShapeType")!==shapeType||!close(newEntries[0].left,left)||!close(newEntries[0].top,top)||!close(newEntries[0].width,plan.width)||!close(newEntries[0].height,plan.height)||JSON.stringify(plain(added.filter(x=>oldNames.has(x.name))))!==JSON.stringify(plain(before)))throw Error("Native inventory does not establish one exact nonlinked geometric shape.");
+    const shape=newEntries[0].shape;if(returned&&wpsConnectorMember(returned,"Name")!==newEntries[0].name)throw Error("Returned shape identity differs from inventory.");
+    for(const k of Object.keys(colors))readColor(shape,k==="fillColor"?"Fill":"Line");
+    shape.Name=plan.name;
+    if(colors.fillColor!==undefined){if(typeof shape.Fill.Solid!=="function")throw Error("Native solid fill unavailable.");shape.Fill.Solid();shape.Fill.Visible=-1;shape.Fill.ForeColor.RGB=colors.fillColor;}
+    if(colors.lineColor!==undefined){shape.Line.Visible=-1;shape.Line.ForeColor.RGB=colors.lineColor;}
+    const after=wpsConnectorEtPictureInventory(sheet),item=after.find(x=>x.name===plan.name),styles={};
+    if(!guard()||after.length!==before.length+1||!item||item.type!==1||wpsConnectorMember(item.shape,"AutoShapeType")!==shapeType||!close(item.left,left)||!close(item.top,top)||!close(item.width,plan.width)||!close(item.height,plan.height)||JSON.stringify(plain(after.filter(x=>x.name!==plan.name)))!==JSON.stringify(plain(before))||wpsConnectorEtPictureSheetContent(sheet)!==content)throw Error("Native shape geometry/type, unrelated shapes or worksheet data differ.");
+    for(const k of Object.keys(colors)){const result=readColor(item.shape,k==="fillColor"?"Fill":"Line");if(!result.visible||result.color!==colors[k]||k==="fillColor"&&wpsConnectorMember(item.shape.Fill,"Type")!==1)throw Error("Native solid fill/line RGB or visibility differs.");styles[k]=input[k].toUpperCase();}
+    return {host:"et",sheetName:plan.sheetName,shape:{...plain([item])[0],shapeType:input.shapeType,...styles},inserted:true,verification:{ok:true,status:"passed",nativeAutoShapeTypeVerified:true,geometryVerified:true,otherShapesPreserved:true,targetSheetValuesAndFormulasPreserved:true,verifiedColors:styles}};
+  }catch(e){fail("SHEET_SHAPE_WRITE_UNVERIFIED","Native geometric shape may have been inserted: "+e.message+" Inspect before retry; no replay.",true);}
 }
 function wpsConnectorEtInsertShape(input = {}) {
   const shapeInfo = wpsConnectorEtShapeTypeInfo(input.shapeType);
@@ -2173,7 +2389,8 @@ function wpsConnectorEtListWorksheets() {
   const items = [];
   for (let i = 1; i <= count; i += 1) {
     const sheet = sheets.Item(i);
-    items.push({ index: i, name: String(wpsConnectorMember(sheet, "Name") || ""), active: sheet === app.ActiveSheet });
+    const visibility=wpsConnectorEtVisibilityValue(wpsConnectorMember(sheet,"Visible"));
+    items.push({ index: i, name: String(wpsConnectorMember(sheet, "Name") || ""), active: sheet === app.ActiveSheet, ...(visibility?{visibility}:{}) });
   }
   return { host: "et", count, worksheets: items };
 }
@@ -2186,13 +2403,182 @@ function wpsConnectorEtAddWorksheet(input = {}) {
   if (input.activate !== false && typeof sheet.Activate === "function") sheet.Activate();
   return { host: "et", sheetName: String(wpsConnectorMember(sheet, "Name") || name || ""), added: true };
 }
+// Official WPS ET WorksheetView.DisplayGridlines is scoped to its Sheet.
+// Prefer exact SheetViews.Item(...).Sheet.Name; do not guess view index or
+// activate another worksheet. Window fallback is only for the verified active sheet.
+// WPS official XlSheetVisibility: visible=-1, hidden=0, veryHidden=2.
+function wpsConnectorEtVisibilityValue(v){
+  if(v===-1||v===true)return "Visible";
+  if(v===0||v===false)return "Hidden";
+  if(v===2)return "VeryHidden";
+  return null;
+}
+function wpsConnectorEtSetWorksheetVisibility(input={}){
+  const fail=(code,message,possiblyApplied=false)=>wpsConnectorFail(code,message,{sheetName:input.sheetName,possiblyApplied});
+  if(typeof input.sheetName!=="string"||!input.sheetName.trim()||input.sheetName!==input.sheetName.trim()||typeof input.visible!=="boolean")fail("VISIBILITY_ARGUMENT","Exact sheetName and boolean visible are required.");
+  const system=n=>/^__(WPS|DSH)_.*__$/i.test(n);
+  if(system(input.sheetName))fail("VISIBILITY_REFUSED","System worksheet cannot be changed.");
+  const guard=()=>{if(!input.__wpsConnectorTarget?.documentKey)return true;const scope=wpsConnectorScope();return scope.host==="et"&&scope.documentKey===input.__wpsConnectorTarget.documentKey;};
+  const inventory=()=>{
+    const sheets=wpsConnectorWorksheets(),count=wpsConnectorMember(sheets,"Count");
+    if(!Number.isInteger(count)||count<1||count>200)throw Error("Worksheet inventory unavailable");
+    const result=[];
+    for(let i=1;i<=count;i++){
+      const sheet=sheets.Item(i),name=wpsConnectorMember(sheet,"Name"),visibility=wpsConnectorEtVisibilityValue(wpsConnectorMember(sheet,"Visible"));
+      if(typeof name!=="string"||!name||!visibility||result.some(x=>x.name===name))throw Error("Worksheet visibility inventory incomplete");
+      result.push({name,visibility,sheet});
+    }return result;
+  };
+  if(!guard())fail("VISIBILITY_TARGET_MISMATCH","Document identity changed.");
+  let before;try{before=inventory()}catch{fail("VISIBILITY_UNAVAILABLE","Native visibility inventory incomplete; nothing changed.");}
+  const target=before.find(x=>x.name===input.sheetName),desired=input.visible?"Visible":"Hidden";
+  if(!target||target.visibility==="VeryHidden")fail("VISIBILITY_REFUSED","Only an ordinary named worksheet can be changed; VeryHidden is protected.");
+  if(!input.visible&&target.visibility==="Visible"&&!before.some(x=>x.name!==target.name&&!system(x.name)&&x.visibility==="Visible"))fail("VISIBILITY_REFUSED","Cannot hide the last visible ordinary worksheet.");
+  const changed=target.visibility!==desired;
+  if(!guard())fail("VISIBILITY_TARGET_MISMATCH","Document identity changed before assignment.");
+  if(changed)try{target.sheet.Visible=input.visible?-1:0;}catch{fail("VISIBILITY_WRITE_UNVERIFIED","Native visibility assignment failed; inspect before any retry.",true);}
+  let after;try{after=inventory()}catch{fail("VISIBILITY_WRITE_UNVERIFIED","Native readback unavailable; inspect before any retry.",changed);}
+  if(!guard()||after.length!==before.length||after.some((x,i)=>x.name!==before[i].name||x.visibility!==(x.name===target.name?desired:before[i].visibility)))fail("VISIBILITY_WRITE_UNVERIFIED","Worksheet inventory differs; inspect before any retry.",changed);
+  return {host:"et",sheetName:target.name,visibility:desired,previousVisibility:target.visibility,changed,scope:"Worksheet.Visible",verification:{ok:true,status:"passed",otherWorksheetsVerified:true,worksheetCount:after.length}};
+}
+function wpsConnectorEtSetGridlines(input={}){
+  const fail=(code,message,details={})=>wpsConnectorFail(code,message,{sheetName:input.sheetName,...details});
+  if(typeof input.sheetName!=="string"||!input.sheetName.trim()||input.sheetName!==input.sheetName.trim()||typeof input.showGridlines!=="boolean")fail("INVALID_ARGUMENT","Explicit sheetName and boolean showGridlines required.",{possiblyApplied:false});
+  const app=wpsConnectorApp();
+  const guardDocument=()=>{if(input.__wpsConnectorTarget?.documentKey){const scope=wpsConnectorScope();return scope.host==="et"&&scope.documentKey===input.__wpsConnectorTarget.documentKey;}return true;};
+  if(!guardDocument())fail("GRIDLINES_TARGET_MISMATCH","Document identity changed.",{possiblyApplied:false});
+  const target=wpsConnectorSheet({sheetName:input.sheetName});
+  if(wpsConnectorMember(target,"Name")!==input.sheetName)fail("GRIDLINES_TARGET_MISMATCH","Exact worksheet identity required.",{possiblyApplied:false});
+  const bool=v=>v===true||v===-1||v===1?true:v===false||v===0?false:null;
+  const window=wpsConnectorMember(app,"ActiveWindow");
+  if(!window)fail("GRIDLINES_UNAVAILABLE","No native worksheet window.",{possiblyApplied:false});
+  const nameOf=view=>String(wpsConnectorMember(wpsConnectorMember(view,"Sheet"),"Name")||"");
+  const viewState=view=>bool(wpsConnectorMember(view,"DisplayGridlines"));
+  let view=null,route=null,before=null,others=null;
+  try{
+    const views=wpsConnectorMember(window,"SheetViews"),infos=wpsConnectorWorksheetInfos(wpsConnectorWorksheets());
+    if(views&&typeof views.Item==="function"&&infos.length>0&&infos.length<=100){
+      const entries=[];for(const info of infos){
+        const v=views.Item(info.index),name=nameOf(v),state=viewState(v);
+        if(name!==info.name||state===null)throw Error("Incomplete native worksheet view inventory");
+        entries.push({name,view:v,state});
+      }
+      const match=entries.find(x=>x.name===input.sheetName);
+      if(match){view=match.view;before=match.state;route="WorksheetView.DisplayGridlines";others=entries.filter(x=>x!==match);}
+    }
+  }catch{}
+  const activeName=()=>String(wpsConnectorMember(wpsConnectorMember(app,"ActiveSheet"),"Name")||"");
+  if(!view){
+    if(activeName()!==input.sheetName)fail("GRIDLINES_ACTIVE_SHEET_REQUIRED","Exact native sheet view unavailable. Select the named worksheet before retrying; no view changed.",{possiblyApplied:false});
+    try{const activeView=wpsConnectorMember(window,"ActiveSheetView");if(activeView&&nameOf(activeView)===input.sheetName){const state=viewState(activeView);if(state!==null){view=activeView;before=state;route="ActiveSheetView.DisplayGridlines";}}}catch{}
+    if(!view){try{const state=viewState(window);if(state!==null){view=window;before=state;route="ActiveWindow.DisplayGridlines";}}catch{}}
+  }
+  if(!view||before===null)fail("GRIDLINES_UNAVAILABLE","Native gridline state unavailable; no view changed.",{possiblyApplied:false});
+  const checkIdentity=()=>{
+    if(!guardDocument())return false;
+    if(route==="WorksheetView.DisplayGridlines")return nameOf(view)===input.sheetName;
+    return activeName()===input.sheetName&&(route!=="ActiveSheetView.DisplayGridlines"||nameOf(view)===input.sheetName);
+  };
+  if(!checkIdentity())fail("GRIDLINES_TARGET_MISMATCH","Target worksheet view changed before assignment.",{possiblyApplied:false});
+  const changed=before!==input.showGridlines;
+  if(changed){
+    try{view.DisplayGridlines=input.showGridlines;}catch(e){fail("GRIDLINES_WRITE_UNVERIFIED","Native gridline write failed; inspect view, never replay blindly.",{possiblyApplied:true});}
+  }
+  let after=null,otherViewsVerified=false;
+  try{
+    if(checkIdentity())after=viewState(view);
+    if(others)otherViewsVerified=others.every(x=>nameOf(x.view)===x.name&&viewState(x.view)===x.state);
+  }catch{}
+  if(after!==input.showGridlines||others&&!otherViewsVerified)fail("GRIDLINES_WRITE_UNVERIFIED","Native gridline state or other worksheet view differs; inspect, do not replay.",{possiblyApplied:changed,before,after,route});
+  return {host:"et",sheetName:input.sheetName,showGridlines:after,previousShowGridlines:before,changed,scope:route,verification:{ok:true,status:"passed",otherViewsVerified,otherViewsNotRead:!others}};
+}
 function wpsConnectorEtRenameWorksheet(input = {}) {
   const sheet = wpsConnectorSheet({ sheetName: input.oldName });
   sheet.Name = input.newName;
   if (input.activate && typeof sheet.Activate === "function") sheet.Activate();
   return { host: "et", oldName: input.oldName, newName: input.newName, renamed: true };
 }
+// Restricted default-sheet deletion, same host boundary as the ordinary tool.
+// An absent/unknown native property is never interpreted as an empty object.
+function wpsConnectorEtDeleteBlankDefaultSheet(input){
+  const refuse=(reason,details={})=>wpsConnectorFail("BLANK_SHEET_DELETE_REFUSED","Cannot prove explicitly authorized default Sheet1 is empty and unreferenced; nothing deleted.",{reason,sheetName:input.sheetName,possiblyApplied:false,...details});
+  if(input.sheetName!=="Sheet1"||input.confirmBlank!==true||input.force!==undefined)refuse("explicit_default_sheet_confirmation_required");
+  const began=Date.now(),guardBudget=()=>{if(Date.now()-began>5000)refuse("native_blank_proof_budget_reached");};
+  const guardDocument=()=>{if(input.__wpsConnectorTarget?.documentKey){const scope=wpsConnectorScope();if(scope.host!=="et"||scope.documentKey!==input.__wpsConnectorTarget.documentKey)refuse("document_changed");}};guardDocument();
+  const integer=(v,label,min=0)=>{if((typeof v!=="number"&&!(typeof v==="string"&&/^\d+$/.test(v)))||!Number.isSafeInteger(Number(v))||Number(v)<min)refuse("unreadable_native_property",{property:label});return Number(v);};
+  const get=(o,k)=>{try{return wpsConnectorMember(o,k);}catch{refuse("unreadable_native_property",{property:k});}};
+  const countCollection=(owner,label)=>{const value=get(owner,label);if(!value||typeof value!=="object"&&typeof value!=="function")refuse("unreadable_native_collection",{property:label});return {collection:value,count:integer(get(value,"Count"),label+".Count")};};
+  const app=wpsConnectorApp(),book=app.ActiveWorkbook,sheets=wpsConnectorWorksheets();
+  if(!book||!sheets)refuse("workbook_unavailable");
+  const sheetCount=integer(get(sheets,"Count"),"Worksheets.Count",1),infos=wpsConnectorWorksheetInfos(sheets);
+  if(infos.length!==sheetCount||infos.some(x=>!x.name)||new Set(infos.map(x=>x.name)).size!==sheetCount)refuse("worksheet_list_incomplete");
+  const before=infos.map(x=>x.name),target=infos.find(x=>x.name===input.sheetName);
+  if(!target||target.system||wpsConnectorIsSystemWorksheetName(target.name)||sheetCount<=1||infos.filter(x=>!x.system).length<=1)refuse("protected_or_last_user_sheet");
+  const sheet=wpsConnectorSheet({sheetName:input.sheetName});
+  if(get(sheet,"Name")!==input.sheetName)refuse("target_name_mismatch");
+  const usedInfo=(source)=>{
+    guardBudget();const range=get(source,"UsedRange");
+    if(!range||typeof range!=="object"&&typeof range!=="function")refuse("used_range_unavailable");
+    const row=integer(get(range,"Row"),"UsedRange.Row",1),column=integer(get(range,"Column"),"UsedRange.Column",1);
+    const rows=integer(get(get(range,"Rows"),"Count"),"UsedRange.Rows.Count",1),columns=integer(get(get(range,"Columns"),"Count"),"UsedRange.Columns.Count",1);
+    if(rows*columns>5000)refuse("used_range_too_large_for_blank_proof",{rows,columns});
+    return {range,row,column,rows,columns};
+  };
+  const matrix=(range,key,rows,columns)=>{
+    const value=get(range,key);
+    // A legitimate scalar empty cell may be null or "". Undefined is unavailable.
+    if(value===undefined)refuse("unreadable_native_matrix",{property:key});
+    const out=wpsConnectorNormalizeValues(value);
+    if(out.length!==rows||out.some(r=>!Array.isArray(r)||r.length!==columns||r.some(v=>v===undefined||v!==null&&typeof v!=="string"&&typeof v!=="number"&&typeof v!=="boolean")))refuse("incomplete_native_matrix",{property:key});
+    return out;
+  };
+  const used=usedInfo(sheet);
+  if(used.row!==1||used.column!==1||used.rows!==1||used.columns!==1)refuse("used_range_not_pristine_A1",{row:used.row,column:used.column,rows:used.rows,columns:used.columns});
+  const empty=v=>v===null||v==="";
+  if(!empty(matrix(used.range,"Value2",1,1)[0][0])||!empty(matrix(used.range,"Formula",1,1)[0][0]))refuse("nonempty_cell_or_formula");
+  const merged=get(used.range,"MergeCells");if(merged!==false&&merged!==0)refuse("merge_state_not_proven_empty");
+  // Existing native Shapes includes charts/embedded controls; also reject
+  // independently exposed sheet collections which can carry meaningful state.
+  for(const property of ["Shapes","Comments","Hyperlinks","ListObjects","PivotTables","QueryTables","Names"]){
+    guardBudget();if(countCollection(sheet,property).count!==0)refuse("worksheet_object_present",{property});
+  }
+  // Formatting/validation alone can be meaningful even when cells are empty.
+  // Query native all-sheet collections; no-match errors must be explicit.
+  const allCells=get(sheet,"Cells");
+  if(!allCells||countCollection(allCells,"FormatConditions").count!==0)refuse("conditional_format_present_or_unreadable");
+  if(typeof allCells.SpecialCells!=="function")refuse("validation_proof_unavailable");
+  let validationMatched=false,validationProven=false;
+  try{const r=allCells.SpecialCells(-4174);if(r===null)validationProven=true;else if(r!==undefined&&r!=="")validationMatched=true;}
+  catch(error){if(/^(?:No cells (?:were )?found[.!]?|未找到单元格[。！!]?|找不到单元格[。！!]?|没有找到单元格[。！!]?)$/i.test(String(error?.message||"").trim()))validationProven=true;}
+  if(validationMatched||!validationProven)refuse("validation_present_or_unreadable");
+  // Blank sheets can be referenced by formulas or workbook names. Conservatively
+  // reject any substring of the target name in those native formulas.
+  let formulaCells=0;
+  for(const info of infos){
+    if(info.name===target.name)continue;
+    const other=sheets.Item(info.name),u=usedInfo(other);formulaCells+=u.rows*u.columns;
+    for(const property of ["Shapes","QueryTables"])if(countCollection(other,property).count!==0)refuse("other_sheet_object_reference_unproven",{otherSheet:info.name,property});
+    if(formulaCells>5000)refuse("workbook_formula_proof_budget_reached");
+    const mm=matrix(u.range,"Formula",u.rows,u.columns);
+    if(mm.some(r=>r.some(v=>typeof v==="string"&&(v.toLowerCase().includes(target.name.toLowerCase())||/^=/.test(v)&&(/(?:INDIRECT|EVALUATE)\s*\(/i.test(v)||/(?:'[^']+'|[\w.\u3400-\u9fff]+):(?:'[^']+'|[\w.\u3400-\u9fff]+)!|'[^']*:[^']*'!/.test(v))))))refuse("worksheet_referenced_or_dynamic_reference",{otherSheet:info.name});
+  }
+  const names=countCollection(book,"Names");if(names.count>100)refuse("workbook_name_proof_budget_reached");
+  for(let i=1;i<=names.count;i++){guardBudget();const item=names.collection.Item(i),ref=get(item,"RefersTo");if(typeof ref!=="string"||!ref.trim())refuse("workbook_name_unreadable");if(ref.toLowerCase().includes(target.name.toLowerCase())||/(?:INDIRECT|EVALUATE)\s*\(/i.test(ref)||/:[^!]*!/.test(ref))refuse("worksheet_referenced_by_name");}
+  guardBudget();
+  // Never use legacy force from input. Only this proof may bypass the default
+  // Sheet1 protection, and only within this same synchronous native command.
+  if(typeof sheet.Delete!=="function")refuse("native_delete_unavailable");
+  const alerts=get(app,"DisplayAlerts");
+  if(typeof alerts!=="boolean"&&alerts!==0&&alerts!==-1&&alerts!==1)refuse("display_alert_state_unreadable");
+  guardDocument();
+  try{app.DisplayAlerts=false;const quiet=get(app,"DisplayAlerts");if(quiet!==false&&quiet!==0)refuse("display_alert_state_not_applied");sheet.Delete();}finally{app.DisplayAlerts=alerts;}
+  const after=wpsConnectorWorksheetInfos(sheets).map(x=>x.name);
+  const expected=before.filter(n=>n!==target.name);
+  if(JSON.stringify(after)!==JSON.stringify(expected))wpsConnectorFail("BLANK_SHEET_DELETE_UNVERIFIED","Native deletion result could not be verified; do not replay.",{sheetName:target.name,possiblyApplied:true});
+  return {host:"et",sheetName:target.name,deleted:true,blankVerified:true,proof:{usedRange:"A1",valuesAndFormulasEmpty:true,unmerged:true,objectCollectionsChecked:7,conditionalFormatsEmpty:true,dataValidationEmpty:true,otherFormulaCellsChecked:formulaCells,workbookNamesChecked:names.count},remainingWorksheetCount:after.length,worksheets:after};
+}
 function wpsConnectorEtDeleteWorksheet(input = {}) {
+  if(input.confirmBlank===true)return wpsConnectorEtDeleteBlankDefaultSheet(input);
   const app = wpsConnectorApp();
   const sheets = wpsConnectorWorksheets();
   const sheet = wpsConnectorSheet({ sheetName: input.sheetName });
@@ -2749,10 +3135,10 @@ function wpsConnectorAlignment(value, field = "horizontalAlignment") {
   }
   return mapped;
 }
-function wpsConnectorEtFormatRange(input = {}) {
+function wpsConnectorEtFormatRange(input = {}, control=null) {
   const { sheet, range, address } = wpsConnectorRange(input);
   const applied = [];
-  if (input.fontName) { range.Font.Name = input.fontName; applied.push("fontName"); }
+  if (input.fontName) { if(control?.fontPreflightVerified!==true)wpsConnectorEtRequireNativeFontName(range,sheet,address,input.fontName); range.Font.Name = input.fontName; }
   if (input.fontSize) { range.Font.Size = input.fontSize; applied.push("fontSize"); }
   if (typeof input.bold === "boolean") { range.Font.Bold = input.bold ? -1 : 0; applied.push("bold"); }
   if (typeof input.italic === "boolean" && wpsConnectorSafeSet(range.Font, "Italic", input.italic ? -1 : 0)) applied.push("italic");
@@ -2775,7 +3161,8 @@ function wpsConnectorEtFormatRange(input = {}) {
     try { range.Columns.AutoFit(); applied.push("autofitColumns"); } catch {}
     try { range.Rows.AutoFit(); applied.push("autofitRows"); } catch {}
   }
-  return { host: "et", sheetName: String(wpsConnectorCall(sheet.Name) || input.sheetName || ""), address, formatted: true, applied };
+  let fontVerification; if(input.fontName){fontVerification=wpsConnectorEtVerifyNativeFontName(range,sheet,address,input.fontName);applied.push("fontName");}
+  return { host: "et", sheetName: String(wpsConnectorCall(sheet.Name) || input.sheetName || ""), address, formatted: true, applied, ...(fontVerification?{fontVerification}:{}) };
 }
 // et.format_range_batch 的扁平字段白名单：与 et.format_range 使用的字段一致。
 const WPS_CONNECTOR_ET_FORMAT_FIELDS = ["fontName", "fontSize", "bold", "italic", "underline", "fontColor", "fillColor", "numberFormat", "horizontalAlignment", "verticalAlignment", "wrapText", "indentLevel", "leftIndent", "firstLineIndent", "rightIndent", "rowHeight", "columnWidth", "border", "borderColor", "autofit"];
@@ -2827,7 +3214,8 @@ function wpsConnectorEtFormatRangeBatch(input = {}) {
       }
       wpsConnectorAlignment(format.horizontalAlignment, "horizontalAlignment");
       wpsConnectorAlignment(format.verticalAlignment, "verticalAlignment");
-      wpsConnectorSheet({ sheetName });
+      const sheet=wpsConnectorSheet({ sheetName });
+      if(format.fontName)wpsConnectorEtRequireNativeFontName(sheet.Range(address),sheet,address,format.fontName);
       preparedItems.push({ index, sheetName, address, format, result, verifyFormats: item.verifyFormats === true });
     } catch (error) {
       result.error = wpsConnectorErrorDetails(error, `item:${index}`);
@@ -2843,9 +3231,10 @@ function wpsConnectorEtFormatRangeBatch(input = {}) {
   }
   for (const prepared of preparedItems) {
     try {
-      const formatted = wpsConnectorEtFormatRange({ ...prepared.format, sheetName: prepared.sheetName, address: prepared.address });
+      const formatted = wpsConnectorEtFormatRange({ ...prepared.format, sheetName: prepared.sheetName, address: prepared.address },{fontPreflightVerified:!!prepared.format.fontName});
       prepared.result.ok = true;
       prepared.result.applied = formatted.applied;
+      if(formatted.fontVerification)prepared.result.fontVerification=formatted.fontVerification;
       if (!prepared.result.sheetName) prepared.result.sheetName = formatted.sheetName;
       // P1-3：应用成功后才做格式回读验证；验证失败不改变 ok（应用与应用验证是两件事）。
       if (prepared.verifyFormats) wpsConnectorEtFormatVerifyItem(prepared);
@@ -2905,7 +3294,7 @@ function wpsConnectorEtFormatVerifyItem(prepared) {
     for (const field of WPS_CONNECTOR_ET_FORMAT_VERIFIABLE_FIELDS) {
       if (!(field in prepared.format)) continue;
       if (!applied.has(field)) continue; // 被宿主/安全层跳过未应用的可验证字段，不谎报已验证
-      const outcome = wpsConnectorEtFormatVerifyOne(field, prepared.format[field], readback, range);
+      const outcome = field==="fontName"&&result.fontVerification?.ok===true?true:wpsConnectorEtFormatVerifyOne(field, prepared.format[field], readback, range);
       if (outcome === undefined) {
         result.formatUnverifiedFields.push(field);
         verifiedAll = false;
@@ -3102,6 +3491,38 @@ function wpsConnectorEtReadMergedCells(input = {}) {
     result.usedRange = { address, row: shape.row, column: shape.column, rowCount: shape.rowCount, columnCount: shape.columnCount };
   }
   return result;
+}
+function wpsConnectorEtMergeVerified(input={},merge){
+  const core=globalThis.ConnectorIncremental,plan=core.verifiedMergePlan(input),sheet=wpsConnectorSheet(input);
+  const fail=(code,message,possiblyApplied=false)=>wpsConnectorFail(code,message,{sheetName:plan.sheetName,address:plan.address,possiblyApplied});
+  if(String(wpsConnectorMember(sheet,"Name"))!==plan.sheetName||wpsConnectorIsSystemWorksheetName(plan.sheetName))fail("MERGE_TARGET_MISMATCH","Exact ordinary worksheet identity required.");
+  const checkedRange=(address,box)=>{const range=sheet.Range(address);if(!range||Number(wpsConnectorMember(range,"Row"))!==box.r1||Number(wpsConnectorMember(range,"Column"))!==box.c1||Number(wpsConnectorMember(wpsConnectorMember(range,"Rows"),"Count"))!==box.r2-box.r1+1||Number(wpsConnectorMember(wpsConnectorMember(range,"Columns"),"Count"))!==box.c2-box.c1+1)throw Error("Native exact range geometry unavailable.");return range;};
+  const snapshot=after=>{
+    const halo=checkedRange(plan.haloAddress,plan.halo),shape={row:plan.halo.r1,column:plan.halo.c1,rowCount:plan.halo.r2-plan.halo.r1+1,columnCount:plan.halo.c2-plan.halo.c1+1};
+    const values=wpsConnectorEtTryMatrix(wpsConnectorMember(halo,"Value2"),shape),formulas=wpsConnectorEtTryMatrix(wpsConnectorMember(halo,"Formula"),shape);
+    const areas=new Set(),observed=[];const started=Date.now();
+    for(let r=1;r<=shape.rowCount;r++)for(let c=1;c<=shape.columnCount;c++){
+      if(Date.now()-started>3000)throw Error("Native merge proof budget exceeded.");
+      const cell=wpsConnectorEtCellAt(halo,r,c,sheet,{startRow:shape.row,startColumn:shape.column}),area=cell&&wpsConnectorMember(cell,"MergeArea");
+      if(!area)throw Error("Native MergeArea unavailable for each requested/control cell.");
+      const rr=Number(wpsConnectorMember(area,"Row")),cc=Number(wpsConnectorMember(area,"Column")),nr=Number(wpsConnectorMember(wpsConnectorMember(area,"Rows"),"Count")),nc=Number(wpsConnectorMember(wpsConnectorMember(area,"Columns"),"Count"));
+      if(![rr,cc,nr,nc].every(n=>Number.isInteger(n)&&n>=1)||rr>shape.row+r-1||cc>shape.column+c-1||rr+nr-1<shape.row+r-1||cc+nc-1<shape.column+c-1)throw Error("Native MergeArea geometry does not contain probed cell.");
+      const key=nr*nc>1?wpsConnectorA1(rr,cc)+":"+wpsConnectorA1(rr+nr-1,cc+nc-1):null;
+      if(key)areas.add(key);
+      observed.push({r:shape.row+r-1,c:shape.column+c-1,key,rr,cc,nr,nc});
+    }
+    for(const source of observed.filter(x=>x.key))for(const cell of observed)if(cell.r>=source.rr&&cell.r<source.rr+source.nr&&cell.c>=source.cc&&cell.c<source.cc+source.nc&&cell.key!==source.key)throw Error("Conflicting native MergeArea geometry across constituent cells.");
+    return {geometry:core.verifiedMergeGeometry(plan,[...areas],merge,after),content:core.verifiedMergeContents(plan,values,formulas)};
+  };
+  let range,before;
+  try{range=checkedRange(plan.address,plan.target);if(typeof range[merge?"Merge":"UnMerge"]!=="function")throw Error("Native operation unavailable.");before=snapshot(false);}catch(e){fail(e.code||"MERGE_PREFLIGHT_UNAVAILABLE",String(e.message||e)+" No write.");}
+  if(before.geometry.exact===merge)return {host:"et",sheetName:plan.sheetName,address:plan.address,merged:merge,changed:false,blocksOk:true,verification:{ok:true,status:"passed",exactGeometry:true,contentsPreserved:true,neighborControlsPreserved:true}};
+  try{
+    if(merge)range.Merge(false);else range.UnMerge();
+    const after=snapshot(true);
+    if(JSON.stringify(before.content)!==JSON.stringify(after.content)||JSON.stringify(before.geometry.outside)!==JSON.stringify(after.geometry.outside))throw Error("Native content, formula, or neighboring merge geometry changed.");
+    return {host:"et",sheetName:plan.sheetName,address:plan.address,merged:merge,changed:true,blocksOk:true,verification:{ok:true,status:"passed",exactGeometry:true,contentsPreserved:true,neighborControlsPreserved:true}};
+  }catch(e){fail("MERGE_UNVERIFIED","Native outcome not verified; inspect before retry: "+String(e.message||e),true);}
 }
 function wpsConnectorEtMergeCells(input = {}) {
   const { sheet, range, address } = wpsConnectorRange(input);
@@ -3342,12 +3763,17 @@ function wpsConnectorEtReadFormatSample(input = {}) {
     const safeAddress = wpsConnectorValidateAddress(address, "cells[].address");
     const range = sheet.Range(safeAddress);
     const raw = wpsConnectorReadFormats(range, false);
+    // The generic value may not be available even when script-specific values are.
+    let genericName;try{genericName=wpsConnectorEtMemberPath(range,"Font.Name");}catch{}
+    if(wpsConnectorEtConcreteFontName(genericName))raw.fontName=genericName;else delete raw.fontName;
     const fallbackFields=[];
     const cell = wpsConnectorEtCellAt(range,1,1,sheet);
     if(cell){
       const paths={bold:"Font.Bold",fontColor:"Font.Color",fillColor:"Interior.Color",fontName:"Font.Name",fontSize:"Font.Size",horizontalAlignment:"HorizontalAlignment",verticalAlignment:"VerticalAlignment",wrapText:"WrapText"};
       for(const [key,path] of Object.entries(paths))if(raw[key]===undefined){
-        try {let v=wpsConnectorEtMemberPath(cell,path);if(key==="bold"||key==="wrapText")v=wpsConnectorFormatBoolean(v);if(v!==undefined&&v!==null&&v!==""){raw[key]=v;fallbackFields.push(key);}}catch{}
+        for(const candidate of [path]){
+          try {let v=wpsConnectorEtMemberPath(cell,candidate);if(key==="bold"||key==="wrapText")v=wpsConnectorFormatBoolean(v);if(v!==undefined&&v!==null&&v!==""&&Number(v)!==9999999){raw[key]=v;fallbackFields.push(key);break;}}catch{}
+        }
       }
     }
     const format = wpsConnectorPickFields(raw, fields);
@@ -3414,6 +3840,54 @@ function wpsConnectorEtClearRange(input = {}) {
   else if (typeof range.ClearContents === "function") range.ClearContents();
   else range.Value2 = "";
   return { host: "et", address, cleared: applyTo };
+}
+function wpsConnectorEtInsertColumnsVerified(input={}){return wpsConnectorEtVerifiedStructural(input,false);}
+function wpsConnectorEtRenameWorksheetVerified(input={}){return wpsConnectorEtVerifiedStructural(input,true);}
+function wpsConnectorEtVerifiedStructural(input,rename){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=rename?core.verifiedRenameWorksheetPlan(input):core.verifiedInsertColumnPlan(input),app=wpsConnectorApp(),book=app.ActiveWorkbook;
+  const fail=(reason,details={})=>wpsConnectorFail("STRUCTURE_PREFLIGHT_REFUSED","Cannot prove bounded native whole-workbook structural operation safety; nothing written.",{reason,possiblyApplied:false,...details});
+  const guard=()=>{if(input.__wpsConnectorTarget?.documentKey&&wpsConnectorScope().documentKey!==input.__wpsConnectorTarget.documentKey)fail("document_identity_changed");};
+  const count=(owner,name)=>{const collection=wpsConnectorMember(owner,name),n=wpsConnectorMember(collection,"Count");if(!collection||!Number.isInteger(n)||n<0)fail("native_collection_unreadable",{property:name});return n;};
+  const snapshot=(preflight)=>{
+    const sheets=wpsConnectorWorksheets(),n=wpsConnectorMember(sheets,"Count"),infos=wpsConnectorWorksheetInfos(sheets);
+    if(!Number.isInteger(n)||n<1||n>12||infos.length!==n||infos.some(x=>!x.name||x.system)||new Set(infos.map(x=>x.name)).size!==n)fail("worksheet_inventory_unavailable");
+    if(preflight&&(!book||count(book,"Names")!==0))fail("workbook_defined_names_present_or_unreadable");
+    let total=0;const entries=[];
+    for(const info of infos){
+      if(preflight&&Date.now()-began>20000)fail("native_preflight_budget_reached");
+      guard();const sheet=sheets.Item(info.name),used=wpsConnectorMember(sheet,"UsedRange");
+      const row=wpsConnectorMember(used,"Row"),column=wpsConnectorMember(used,"Column"),nr=wpsConnectorMember(wpsConnectorMember(used,"Rows"),"Count"),nc=wpsConnectorMember(wpsConnectorMember(used,"Columns"),"Count");
+      if(![row,column,nr,nc].every(x=>Number.isInteger(x)&&x>=1)||total+nr*nc>10000)fail("native_used_range_budget_or_shape",{sheetName:info.name});
+      total+=nr*nc;if(preflight){
+        if(!rename&&info.name===plan.sheetName&&column+nc-1+plan.count>16384)fail("used_range_right_edge_overflow");
+        const merge=wpsConnectorMember(used,"MergeCells");if(merge!==false&&merge!==0)fail("merged_cells_present_or_unreadable",{sheetName:info.name});
+        for(const prop of ["Shapes","Comments","Hyperlinks","ListObjects","PivotTables","QueryTables","Names"])if(count(sheet,prop)!==0)fail("complex_sheet_objects_present",{sheetName:info.name,property:prop});
+        const all=wpsConnectorMember(sheet,"Cells");if(!all||count(all,"FormatConditions")!==0||typeof all.SpecialCells!=="function")fail("conditional_or_validation_proof_unavailable",{sheetName:info.name});
+        let noValidation=false;
+        try{noValidation=all.SpecialCells(-4174)===null;}catch(e){noValidation=/^(?:No cells (?:were )?found[.!]?|未找到单元格[。！!]?|找不到单元格[。！!]?|没有找到单元格[。！!]?)$/i.test(String(e?.message||"").trim());}
+        if(!noValidation)fail("data_validation_present_or_unreadable",{sheetName:info.name});
+      }
+      const v=wpsConnectorMember(used,"Value2"),f=wpsConnectorMember(used,"Formula");
+      if(v===undefined||f===undefined)fail("native_value_formula_unavailable",{sheetName:info.name});
+      const shape={rowCount:nr,columnCount:nc},values=wpsConnectorEtTryMatrix(v,shape),formulas=wpsConnectorEtTryMatrix(f,shape);
+      if(!values||!formulas)fail("native_matrix_incomplete",{sheetName:info.name});
+      entries.push({name:info.name,row,column,values,formulas});
+    }return entries;
+  };
+  guard();const before=snapshot(true),expected=core.verifiedStructuralContent(before,plan);
+  if(Date.now()-began>20000)fail("native_preflight_budget_reached");
+  const sheet=wpsConnectorSheet(plan);if(wpsConnectorMember(sheet,"Name")!==plan.sheetName)fail("target_identity_changed");
+  let range=null;
+  if(!rename){range=sheet.Range(plan.range);
+  if(!range||typeof range.Insert!=="function")fail("native_entire_column_insert_unavailable");
+  const width=wpsConnectorMember(wpsConnectorMember(range,"Columns"),"Count"),height=wpsConnectorMember(wpsConnectorMember(range,"Rows"),"Count");
+  if(width!==plan.count||height!==1048576)fail("native_full_column_bounds_unproven",{width,height});}
+  guard();
+  try{
+    if(rename)sheet.Name=plan.renameTo;else range.Insert(-4161); // one native structural call; never manual formula updates.
+    const after=core.verifiedStructuralContent(snapshot(false)),verification=core.verifiedStructuralCompare(expected,after);
+    return {host:"et",sheetName:plan.sheetName,...(rename?{oldName:plan.sheetName,newName:plan.renameTo}:{column:plan.column,count:plan.count}),status:verification.ok?"completed":"stopped",blocksOk:verification.ok,verification:{...verification,contentsAndCrossSheetFormulaReferences:verification.ok,fullStyleAndExternalDependencyCoverage:false,scope:"boundedSimpleWorkbook"},timings:{totalMs:Date.now()-began},...(!verification.ok?{failure:{code:"STRUCTURE_INSERT_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};
+  }catch(error){return {host:"et",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"STRUCTURE_INSERT_UNVERIFIED",message:error.message,possiblyApplied:true,replay:false},timings:{totalMs:Date.now()-began}};}
 }
 function wpsConnectorEtInsertRange(input = {}) {
   const { range, address } = wpsConnectorRange(input);
@@ -3507,6 +3981,31 @@ function wpsConnectorEtApplyRowOutline(input = {}, action) {
     results.push({ ...bounds, method: invoked, visibilityApplied, verification, verified: true });
   }
   return { host: "et", sheetName: String(wpsConnectorMember(sheet, "Name") || input.sheetName || ""), action, ranges: results, affectedRowCount: results.reduce((sum, item) => sum + item.rowCount, 0), verified: results.every((item) => item.verified) };
+}
+// Narrow, native proof of a single outline level change; never collapse, replay, or guess mixed state.
+function wpsConnectorEtRowOutlineVerified(input={}) {
+  const {sheetName,startRow,endRow,expectedLevel,action}=input;
+  const reject=(message)=>wpsConnectorFail("OUTLINE_PREFLIGHT_REFUSED",message,{possiblyApplied:false});
+  if(typeof sheetName!=="string"||!sheetName.trim()||sheetName!==sheetName.trim()||!Number.isInteger(startRow)||!Number.isInteger(endRow)||startRow<1||endRow<startRow||endRow>1048576||endRow-startRow+1>100||!Number.isInteger(expectedLevel)||expectedLevel<1||expectedLevel>8||!['group','ungroup'].includes(action)||action==='group'&&expectedLevel===8||action==='ungroup'&&expectedLevel===1)reject("Explicit sheet, 1–100 rows, exact expected outline level and group/ungroup required.");
+  const sheet=wpsConnectorSheet({sheetName});if(wpsConnectorMember(sheet,"Name")!==sheetName)reject("Exact native worksheet required.");
+  const begin=Date.now(),guard=()=>{if(input.__wpsConnectorTarget?.documentKey&&wpsConnectorScope().documentKey!==input.__wpsConnectorTarget.documentKey)reject("Document changed.");};
+  const snapshot=()=>{
+    guard();const used=wpsConnectorMember(sheet,"UsedRange"),row=wpsConnectorMember(used,"Row"),column=wpsConnectorMember(used,"Column"),rowCount=wpsConnectorMember(wpsConnectorMember(used,"Rows"),"Count"),columnCount=wpsConnectorMember(wpsConnectorMember(used,"Columns"),"Count");
+    if(![row,column,rowCount,columnCount].every(n=>Number.isInteger(n)&&n>0)||rowCount*columnCount>10000)reject("Native used-range content proof unavailable or over 10,000 cells.");
+    const rawValues=wpsConnectorMember(used,"Value2"),rawFormulas=wpsConnectorMember(used,"Formula"),values=wpsConnectorEtTryMatrix(rawValues,{rowCount,columnCount}),formulas=wpsConnectorEtTryMatrix(rawFormulas,{rowCount,columnCount});
+    if(rawValues===undefined||rawFormulas===undefined||!values||!formulas)reject("Native used-range matrices unreadable.");
+    return {row,column,rowCount,columnCount,values,formulas};
+  };
+  const boundsFor=(a,b)=>({startRow:a,endRow:b,rowCount:b-a+1,address:`${a}:${b}`});
+  const provenRange=(a,b)=>{const r=wpsConnectorEtOutlineRange(sheet,boundsFor(a,b));if(wpsConnectorMember(r,"Row")!==a||wpsConnectorMember(wpsConnectorMember(r,"Rows"),"Count")!==b-a+1||wpsConnectorMember(wpsConnectorMember(r,"Columns"),"Count")!==16384)reject("Exact full-row native range cannot be proven.");return r;};
+  const scan=()=>{const states=[];for(let r=Math.max(1,startRow-1);r<=Math.min(1048576,endRow+1);r++){if(Date.now()-begin>20000)reject("Native proof budget reached.");guard();const t=provenRange(r,r),level=wpsConnectorMember(t,"OutlineLevel"),hidden=wpsConnectorMember(t,"Hidden");if(!Number.isInteger(level)||level<1||level>8||typeof hidden!=="boolean")reject("Native outline level or row visibility unreadable.");states.push({row:r,level,hidden});}return states;};
+  const before=snapshot(),states=scan(),range=provenRange(startRow,endRow),method=action==='group'?"Group":"Ungroup";
+  if(states.some(x=>x.row>=startRow&&x.row<=endRow&&(x.level!==expectedLevel||x.hidden)))reject("Rows must be visible and match one explicit expected level.");
+  // Existing nested group boundary must not be altered by a partial ungroup.
+  if(action==='ungroup'&&states.some(x=>(x.row<startRow||x.row>endRow)&&x.level>=expectedLevel))reject("Ungroup requires full isolated outline group boundaries.");
+  if(typeof range[method]!=="function")reject("Native single exact row operation unavailable.");guard();
+  let attempted=false;try{attempted=true;range[method]();const after=snapshot(),actual=scan(),expected=states.map(x=>x.row>=startRow&&x.row<=endRow?{...x,level:x.level+(action==='group'?1:-1)}:x),contentUnchanged=JSON.stringify(before)===JSON.stringify(after),outlineVerified=JSON.stringify(expected)===JSON.stringify(actual),ok=contentUnchanged&&outlineVerified;return {host:"et",sheetName,startRow,endRow,action,status:ok?"completed":"stopped",blocksOk:ok,verification:{ok,status:ok?"passed":"mismatch",contentUnchanged,outlineVerified,verifiedRows:actual,coverage:"used-range values/formulas and target + adjacent row level/visibility"},...(!ok?{failure:{code:"OUTLINE_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};}
+  catch(error){return {host:"et",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"OUTLINE_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false}};}
 }
 function wpsConnectorEtReadRowOutline(input = {}) {
   const sheet = wpsConnectorSheet(input);
@@ -3602,7 +4101,7 @@ function wpsConnectorEtBlocksOverwritePreflight(blocks, input = {}) {
   return offending;
 }
 function wpsConnectorEtWriteBlocks(input = {}) {
-  if (input.verifyAfterBatch === true) return wpsConnectorEtWriteBlocksVerified(input);
+  if (input.verifyAfterBatch === true || input.blocks?.some?.(b=>!!b?.format?.fontName)) return wpsConnectorEtWriteBlocksVerified(input);
   const blocks = wpsConnectorEtNormalizeBlocks(input);
   // 覆盖确认是整批前置条件：任一块会未授权覆盖就整批 0 写，不允许"前面几块已经写进去"。
   const offending = wpsConnectorEtBlocksOverwritePreflight(blocks, input);
@@ -3904,7 +4403,7 @@ function wpsConnectorEtVerifyBlockWrite(record, diffs) {
   }
   if (record.incremental && block.numberFormats !== undefined) {
     const shape = wpsConnectorRangeShape(range,block.numberFormats);
-    const actual = wpsConnectorEtReadPropertyMatrix(range,shape,["NumberFormatLocal","NumberFormat"],{emptyValue:null},sheet);
+    const actual = wpsConnectorEtReadPropertyMatrix(range,shape,["NumberFormat","NumberFormatLocal"],{emptyValue:null},sheet);
     for(let r=0;r<shape.rowCount;r++)for(let c=0;c<shape.columnCount;c++){
       const value=actual?.[r]?.[c], expected=block.numberFormats[r][c];
       if(expected===null)continue;expectedCount++;
@@ -3945,7 +4444,11 @@ function wpsConnectorEtVerifyBlockWrite(record, diffs) {
       const path=paths[field];
       // A uniform range property is sufficient only when the host returns a concrete non-mixed value.
       // Otherwise read each addressed cell to avoid false success for partial formatting.
-      const actual=wpsConnectorEtReadPropertyMatrix(range,shape,[path],{emptyValue:null},sheet);
+      const fontEvidence=field==="fontName"&&record.steps?.find(x=>x.step==="format")?.result?.fontVerification;
+      if(fontEvidence?.ok===true&&fontEvidence.checkedCells===shape.rowCount*shape.columnCount&&record.incremental){
+        expectedCount+=fontEvidence.checkedCells;checkedCount+=fontEvidence.checkedCells;continue;
+      }
+      const actual=field==="fontName"?wpsConnectorEtRequireNativeFontName(range,sheet,targetAddress,expected,"readback").names:wpsConnectorEtReadPropertyMatrix(range,shape,[path],{emptyValue:null},sheet);
       for(let r=0;r<shape.rowCount;r++)for(let c=0;c<shape.columnCount;c++){
         const value=actual?.[r]?.[c];expectedCount++;
         if(value===undefined||value===null||value===""||Number(value)===9999999)wpsConnectorFail("WRITE_VERIFICATION_UNAVAILABLE","Format readback missing.",{address:targetAddress,field,row:r+1,column:c+1});
@@ -3957,18 +4460,62 @@ function wpsConnectorEtVerifyBlockWrite(record, diffs) {
   }
   return { expectedCount, checkedCount, warnings, formatNormalizations };
 }
-function wpsConnectorIncrementalSnapshot(range, block = {}, sheet = null) {
+function wpsConnectorIncrementalSnapshot(range, block = {}, sheet = null, fontEvidence=null) {
   const values = wpsConnectorMember(range, "Value2");
   const formulas = wpsConnectorMember(range, "Formula");
   if (values === undefined || formulas === undefined) wpsConnectorFail("PLAN_SNAPSHOT_UNAVAILABLE", "Cannot prove current cell contents.");
   const shape=wpsConnectorRangeShape(range,values);
   const properties={bold:"Font.Bold",fillColor:"Interior.Color",fontColor:"Font.Color",fontName:"Font.Name",fontSize:"Font.Size",horizontalAlignment:"HorizontalAlignment",verticalAlignment:"VerticalAlignment",wrapText:"WrapText",rowHeight:"RowHeight",columnWidth:"ColumnWidth",border:"Borders.LineStyle",borderColor:"Borders.Color"};
-  const exactFormats=Object.fromEntries(Object.keys(block.format||{}).map(k=>[k,wpsConnectorEtReadPropertyMatrix(range,shape,[properties[k]],{emptyValue:null},sheet)]));
+  const exactFormats=Object.fromEntries(Object.keys(block.format||{}).map(k=>[k,k==="fontName"&&fontEvidence?fontEvidence.names:wpsConnectorEtReadPropertyMatrix(range,shape,[properties[k]],{emptyValue:null},sheet)]));
   return globalThis.ConnectorIncremental.signature(values, formulas, [
-    block.numberFormats?wpsConnectorEtReadPropertyMatrix(range,shape,["NumberFormatLocal","NumberFormat"],{emptyValue:null},sheet):wpsConnectorMember(range, "NumberFormat"),exactFormats,
-    wpsConnectorMember(range.Font, "Bold"), wpsConnectorMember(range.Font, "Color"),
-    wpsConnectorMember(range.Interior, "Color"),
+    block.numberFormats?wpsConnectorEtReadPropertyMatrix(range,shape,["NumberFormat","NumberFormatLocal"],{emptyValue:null},sheet):wpsConnectorMember(range,"NumberFormat"),exactFormats,
   ]);
+}
+// Pure axis geometry: only native RowHeight/ColumnWidth, no Value2/Formula,
+// font, number-format or cell enumeration. Each axis is read exactly once per
+// snapshot, including mixed widths. Range setter still writes one rectangle.
+function wpsConnectorEtIsAxisOnly(block) {
+  return block.format&&Object.keys(block.format).length>0&&Object.keys(block.format).every(k=>k==="columnWidth"||k==="rowHeight")&&block.values===undefined&&block.formulas===undefined&&block.numberFormats===undefined&&!block.formulaRanges?.length;
+}
+function wpsConnectorEtAxisState(sheet,range,address,format){
+  const m=/^([A-Z]+)([0-9]+)(?::([A-Z]+)([0-9]+))?$/i.exec(address);
+  if(!m)wpsConnectorFail("INVALID_ADDRESS","Pure dimension requires local A1 range.",{address});
+  const col=v=>[...v.toUpperCase()].reduce((n,c)=>n*26+c.charCodeAt(0)-64,0);
+  const r1=Number(m[2]),r2=Number(m[4]||m[2]),c1=col(m[1]),c2=col(m[3]||m[1]);
+  const state={},axes=[];
+  for(const [field,expected] of Object.entries(format)){
+    const columns=field==="columnWidth", prop=columns?"ColumnWidth":"RowHeight";
+    const start=columns?c1:r1,end=columns?c2:r2;
+    state[field]=[];
+    for(let index=start;index<=end;index++){
+      const axisAddress=wpsConnectorA1(columns?r1:index,columns?index:c1);
+      const target=start===end?range:sheet.Range(axisAddress);
+      const v=wpsConnectorMember(target,prop);
+      if(v===null||v===undefined||v===""||!Number.isFinite(Number(v))||Number(v)<=0||Number(v)===9999999)wpsConnectorFail("WRITE_VERIFICATION_UNAVAILABLE","Native dimension readback unavailable.",{address:axisAddress,field});
+      state[field].push(Number(v));axes.push({field,axis:index,expected,actual:Number(v)});
+    }
+  }
+  return {snapshot:JSON.stringify(state),axes};
+}
+async function wpsConnectorEtAxisCheckpoint(block,expectedSnapshot,stage=()=>{},guard=()=>{}){
+  const began=Date.now();
+  stage(expectedSnapshot===undefined?"axis_snapshot":"axis_set");await globalThis.ConnectorIncremental.yieldUI();await guard();
+  const {sheet,range,address}=wpsConnectorRange(block);
+  const merged=wpsConnectorMember(range,"MergeCells");
+  if(merged===true||merged===null||Number(merged)===-1)wpsConnectorFail("PLAN_MERGED_TARGET","Merged or mixed target requires an explicit structural workflow.");
+  const before=wpsConnectorEtAxisState(sheet,range,address,block.format);
+  if(expectedSnapshot===undefined)return {ok:true,snapshots:[before.snapshot]};
+  if(before.snapshot!==expectedSnapshot)wpsConnectorFail("PLAN_TARGET_CHANGED","Dimension changed since preflight; no write.",{address});
+  const readBeforeMs=Date.now()-began;
+  const applyStarted=Date.now();
+  for(const field of Object.keys(block.format))range[field==="columnWidth"?"ColumnWidth":"RowHeight"]=block.format[field];
+  const applyMs=Date.now()-applyStarted;
+  stage("axis_readback");await globalThis.ConnectorIncremental.yieldUI();await guard();const readStarted=Date.now();
+  const after=wpsConnectorEtAxisState(sheet,range,address,block.format);
+  const bad=after.axes.filter(a=>Math.abs(a.actual-a.expected)>=0.01);
+  const result={host:"et",blocksOk:bad.length===0,verification:{ok:bad.length===0,status:bad.length?"mismatch":"passed",expectedCount:after.axes.length,checkedCount:after.axes.length,verifiedAxisCount:after.axes.length-bad.length,axisReadback:after.axes,missingCount:0,mismatchCount:bad.length,diffs:bad},timings:{readBeforeMs,applyMs,readAfterMs:Date.now()-readStarted,totalMs:Date.now()-began},axisOnly:true};
+  if(bad.length)result.results=[{error:{code:"WRITE_NOT_APPLIED",message:"Dimension differs after native write; reconcile only this axis.",details:{address,diffs:bad}}}];
+  return result;
 }
 function wpsConnectorEtWriteBlocksVerified(input = {}, control = null) {
   const blocks = wpsConnectorEtNormalizeBlocks(input);
@@ -3985,20 +4532,24 @@ function wpsConnectorEtWriteBlocksVerified(input = {}, control = null) {
     try {
       if (!block.address) wpsConnectorFail("INVALID_ADDRESS", "blocks[].address is required.", { field: "blocks[].address", index });
       record.hasWrite = block.values !== undefined || Boolean(block.formulas || block.formulaRanges || block.numberFormats);
+      if (record.hasWrite) control?.progress?.("prepare_write");
       if (record.hasWrite) record.preparedWrite = wpsConnectorEtPrepareWrite({ ...block, sessionId: input.sessionId, overwriteConfirmed: block.overwriteConfirmed === true || input.overwriteConfirmed === true });
       if (block.format) {
-        wpsConnectorRange({ sheetName: block.sheetName, address: block.address });
+        control?.progress?.("prepare_format");
+        const target=wpsConnectorRange({ sheetName: block.sheetName, address: block.address });
+        if(block.format.fontName)record.fontEvidence=wpsConnectorEtRequireNativeFontName(target.range,target.sheet,target.address,block.format.fontName);
         wpsConnectorAlignment(block.format.horizontalAlignment, "horizontalAlignment");
         wpsConnectorAlignment(block.format.verticalAlignment, "verticalAlignment");
         record.hasFormat = true;
       }
       if (control) {
+        control.progress?.("native_snapshot");
         record.incremental=true;
         if(record.preparedWrite)record.preparedWrite.incremental=true;
         const { range, sheet } = wpsConnectorRange({ sheetName: block.sheetName, address: block.address });
         const merged = wpsConnectorMember(range, "MergeCells");
         if (merged === true || merged === null || Number(merged) === -1) wpsConnectorFail("PLAN_MERGED_TARGET", "Merged or mixed target requires an explicit structural workflow.");
-        record.snapshot = wpsConnectorIncrementalSnapshot(range,block,sheet);
+        record.snapshot = wpsConnectorIncrementalSnapshot(range,block,sheet,record.fontEvidence);
         if (control.expectedSnapshots && record.snapshot !== control.expectedSnapshots[index]) wpsConnectorFail("PLAN_TARGET_CHANGED", "Target changed since preflight; stopped before this chunk.");
       }
       record.ready = true;
@@ -4038,7 +4589,7 @@ function wpsConnectorEtWriteBlocksVerified(input = {}, control = null) {
         record.steps.push({ step: "write", ok: true, result: record.output });
       }
       if (record.hasFormat) {
-        record.steps.push({ step: "format", ok: true, result: wpsConnectorEtFormatRange({ ...record.block.format, sheetName: record.block.sheetName, address: record.block.address, sessionId: input.sessionId }) });
+        record.steps.push({ step: "format", ok: true, result: wpsConnectorEtFormatRange({ ...record.block.format, sheetName: record.block.sheetName, address: record.block.address, sessionId: input.sessionId },{fontPreflightVerified:!!record.fontEvidence}) });
       }
       record.ok = true;
     } catch (error) {
@@ -4052,7 +4603,7 @@ function wpsConnectorEtWriteBlocksVerified(input = {}, control = null) {
   const verificationWarnings = [], formatNormalizations = [];
   let expectedCount = 0;
   let checkedCount = 0;
-  let verificationError = null;
+  let verificationError = records.find(record=>!record.ok&&record.error?.details?.field==="fontName")?.error||null;
   try {
     for (const record of records) {
       if (!record.ok) continue;
@@ -4351,6 +4902,34 @@ function wpsConnectorWppOptionalRange(input = {}) {
 }
 function wpsConnectorWppGetSelectionRange() {
   return { host: "wpp", selection: wpsConnectorWppRangeDetails(wpsConnectorWppSelectionRange()) };
+}
+function wpsConnectorWppNavigateVerified(input={}){
+  const core=globalThis.ConnectorIncremental,before=wpsConnectorWppStrictDocumentSnapshot(),doc=before.model.document;
+  const fail=(message,possiblyApplied=false)=>wpsConnectorFail("NAVIGATION_UNVERIFIED",message,{possiblyApplied});
+  let range,expectedText=null,tableValues=null;
+  if(input.kind==="paragraph"){
+    if(!Number.isInteger(input.paragraphIndex)||input.paragraphIndex<1||typeof input.expectedText!=="string"||!input.expectedText.length)fail("Exact paragraph index/text required.");
+    range=wpsConnectorWppParagraphRange(input.paragraphIndex).range;expectedText=input.expectedText;
+    const text=wpsConnectorWppNormalizeRangeText(wpsConnectorMember(range,"Text")).replace(/\n+$/,"");
+    if(text!==expectedText)fail("Native paragraph text differs; no selection changed.");
+  }else if(input.kind==="table"){
+    if(!Number.isInteger(input.tableIndex)||input.tableIndex<1)fail("Exact native table index required.");
+    tableValues=core.verifiedTableMatrix(input.expectedValues,input.expectedValuesJson);
+    const table=doc.Tables.Item(input.tableIndex);
+    if(!table||JSON.stringify(wpsConnectorWppStrictTableValues(table).values)!==JSON.stringify(tableValues))fail("Exact table values differ; no selection changed.");
+    range=table.Range;
+  }else if(input.kind==="range"){
+    if(!Number.isInteger(input.nativeStart)||!Number.isInteger(input.nativeEnd)||input.nativeStart<before.model.contentStart||input.nativeEnd<=input.nativeStart||input.nativeEnd-input.nativeStart>12000||typeof input.expectedText!=="string")fail("Exact native range/expectedText required.");
+    range=doc.Range(input.nativeStart,input.nativeEnd);expectedText=input.expectedText;
+    if(Number(wpsConnectorMember(range,"Start"))!==input.nativeStart||Number(wpsConnectorMember(range,"End"))!==input.nativeEnd||wpsConnectorWppNormalizeRangeText(wpsConnectorMember(range,"Text"))!==expectedText)fail("Native range/text differs; no selection changed.");
+  }else fail("kind must be paragraph, table or range.");
+  const start=Number(wpsConnectorMember(range,"Start")),end=Number(wpsConnectorMember(range,"End"));
+  if(!Number.isInteger(start)||!Number.isInteger(end)||end<=start||typeof range.Select!=="function")fail("Native selection target unavailable.");
+  try{range.Select();const actual=wpsConnectorWppSelectionRange(),a=Number(wpsConnectorMember(actual,"Start")),b=Number(wpsConnectorMember(actual,"End")),after=wpsConnectorWppStrictDocumentSnapshot();
+    const ok=a===start&&b===end&&after.raw===before.raw&&JSON.stringify(after.bounds)===JSON.stringify(before.bounds);
+    if(!ok)fail("Native active selection does not match exact target, or document changed.",true);
+    return {host:"wpp",kind:input.kind,selected:true,nativeStart:a,nativeEnd:b,verification:{ok:true,status:"passed",documentTextAndTableBoundsPreserved:true}};
+  }catch(e){fail("Native selection not verified; no text write performed.",true);}
 }
 function wpsConnectorWppSelectParagraph(input = {}) {
   const index = wpsConnectorInteger(input.index, "index", 1);
@@ -4686,6 +5265,7 @@ function wpsConnectorWppApplyParagraphFormatToRange(range, format = {}) {
   apply("spaceBefore", "SpaceBefore", format.spaceBefore);
   apply("spaceAfter", "SpaceAfter", format.spaceAfter);
   apply("firstLineIndent", "FirstLineIndent", format.firstLineIndent);
+  apply("firstLineIndentChars", "CharacterUnitFirstLineIndent", format.firstLineIndentChars);
   apply("leftIndent", "LeftIndent", format.leftIndent);
   apply("rightIndent", "RightIndent", format.rightIndent);
   apply("keepWithNext", "KeepWithNext", format.keepWithNext, (v) => v ? -1 : 0);
@@ -4700,6 +5280,637 @@ function wpsConnectorWppSetParagraph(input = {}) {
   const result = wpsConnectorWppApplyParagraphFormatToRange(range, format);
   const readback = wpsConnectorWppReadParagraphFormat(input);
   return { host: "wpp", paragraphFormatted: result.accepted.length > 0, applied: result.accepted.length > 0, affectedRange: readback.affectedRange, effectiveFormat: readback.effectiveFormat, hostAcceptedFields: result.accepted, hostRejectedFields: result.rejected };
+}
+function wpsConnectorWppStrictDocumentSnapshot(){
+  const model=wpsConnectorWppTextModel(),doc=model.document,raw=model.raw;
+  const paragraphs=doc.Paragraphs,tables=doc.Tables;
+  const rawCount=wpsConnectorMember(paragraphs,"Count"),rawTableCount=wpsConnectorMember(tables,"Count"),count=Number(rawCount),tableCount=Number(rawTableCount);
+  if(typeof raw!=="string"||raw.length>200000||!paragraphs||!tables||rawCount===null||rawCount===undefined||rawCount===""||rawTableCount===null||rawTableCount===undefined||rawTableCount===""||!Number.isInteger(count)||count<1||count>2000||!Number.isInteger(tableCount)||tableCount<0||tableCount>50)wpsConnectorFail("PLAN_DOCUMENT_FORMAT_UNVERIFIABLE","Complete bounded native document snapshot unavailable; nothing written.");
+  const bounds=[];
+  for(let i=1;i<=tableCount;i++){
+    const range=tables.Item(i)?.Range,start=Number(wpsConnectorMember(range,"Start")),end=Number(wpsConnectorMember(range,"End"));
+    if(!range||!Number.isInteger(start)||!Number.isInteger(end)||end<=start)wpsConnectorFail("PLAN_DOCUMENT_FORMAT_UNVERIFIABLE","Existing table bounds unavailable.");
+    bounds.push([start,end]);
+  }
+  return {model,raw,count,bounds};
+}
+function wpsConnectorWppStrictParagraphTarget(snapshot,target){
+  const range=wpsConnectorWppParagraphRange(target.index).range;
+  const start=Number(wpsConnectorMember(range,"Start")),end=Number(wpsConnectorMember(range,"End"));
+  const raw=wpsConnectorMember(range,"Text");
+  const text=typeof raw==="string"?raw.replace(/\r\n|\r/g,"\n").replace(/\n+$/,""):null;
+  if(!Number.isInteger(start)||!Number.isInteger(end)||end<=start||text!==target.expectedText||snapshot.bounds.some(([a,b])=>start<b&&end>a)||/[\x07]/.test(raw||""))wpsConnectorFail("PLAN_PARAGRAPH_TARGET_CHANGED","Body paragraph index/text/container could not be proven; nothing written.",{index:target.index,possiblyApplied:false});
+  return range;
+}
+function wpsConnectorWppStrictParagraphFields(range,format){
+  const out={},font=wpsConnectorMember(range,"Font"),pf=wpsConnectorMember(range,"ParagraphFormat");
+  const alignment={0:"left",1:"center",2:"right",3:"justify"};
+  for(const key of Object.keys(format)){
+    let v;
+    if(key==="fontSize")v=wpsConnectorMember(font,"Size");
+    else if(key==="bold"||key==="italic"||key==="keepWithNext"||key==="pageBreakBefore"){const b=wpsConnectorMember(key==="keepWithNext"||key==="pageBreakBefore"?pf:font,key==="bold"?"Bold":key==="italic"?"Italic":key==="pageBreakBefore"?"PageBreakBefore":"KeepWithNext");v=b===true||b===-1||b===1?true:b===false||b===0?false:undefined;}
+    else if(key==="alignment"){const a=wpsConnectorMember(pf,"Alignment");v=a===undefined||a===null||a===""?undefined:alignment[Number(a)];}
+    else v=wpsConnectorMember(pf,key==="spaceBefore"?"SpaceBefore":key==="spaceAfter"?"SpaceAfter":key==="firstLineIndent"?"FirstLineIndent":key==="leftIndent"?"LeftIndent":key==="rightIndent"?"RightIndent":"CharacterUnitFirstLineIndent");
+    if(v===undefined||v===null||v===""||typeof format[key]==="number"&&(typeof v!=="number"||!Number.isFinite(v)||Math.abs(v)>10000))wpsConnectorFail("PLAN_PARAGRAPH_FORMAT_UNVERIFIABLE","Requested native paragraph formatting field unavailable.",{field:key});
+    out[key]=v;
+  }return out;
+}
+function wpsConnectorWppStrictTableValues(table){
+  const rawRows=wpsConnectorMember(wpsConnectorMember(table,"Rows"),"Count"),rawCols=wpsConnectorMember(wpsConnectorMember(table,"Columns"),"Count"),rows=Number(rawRows),cols=Number(rawCols);
+  if(!Number.isInteger(rows)||!Number.isInteger(cols)||rows<1||cols<1||rows*cols>200)wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Native rectangular table dimensions unavailable or exceed verification limit.");
+  const cells=[],values=[];
+  for(let r=1;r<=rows;r++){
+    const row=[];values.push(row);
+    for(let c=1;c<=cols;c++){
+      const range=table.Cell(r,c)?.Range,text=wpsConnectorMember(range,"Text");
+      if(!range||typeof text!=="string")wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Native table cell text unavailable.",{row:r,column:c});
+      row.push(text.replace(/\r?\x07$/,"").replace(/\r$/,""));cells.push({row:r,column:c,range});
+    }
+  }return {rows,cols,values,cells};
+}
+function wpsConnectorWppInsertTableVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,values=core.verifiedTableMatrix(input.values,input.valuesJson);
+  if(input.location!=="DocumentEnd"||input.operationScope?.mode==="selection")wpsConnectorFail("PLAN_TABLE_LOCATION_INVALID","Verified native insertion only at explicit DocumentEnd.");
+  const rev=wpsConnectorWppRevisionState();if(rev.trackChangesState||rev.revisionCount!==0)wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Verified insertion requires no tracked changes/revisions.");
+  const before=wpsConnectorWppStrictDocumentSnapshot(),doc=before.model.document,tables=doc.Tables;
+  const start=before.model.contentStart,end=Number(wpsConnectorMember(before.model.content,"End"));
+  if(!Number.isInteger(start)||!Number.isInteger(end)||end<=start||typeof tables.Add!=="function"||typeof doc.Range!=="function")wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Native document end boundary unavailable; nothing written.",{reason:"native_bounds_or_add",possiblyApplied:false});
+  let terminalMark=null;
+  try{const last=doc.Range(end-1,end);if(Number(wpsConnectorMember(last,"Start"))===end-1&&Number(wpsConnectorMember(last,"End"))===end){const t=wpsConnectorMember(last,"Text");if(typeof t==="string")terminalMark=t;}}catch{}
+  const rawOffsetProof=end-start===before.raw.length&&before.raw.endsWith("\r");
+  const nativeTerminalProof=terminalMark!==null&&terminalMark.replace(/\r\n/g,"\r")==="\r";
+  if(terminalMark!==null?!nativeTerminalProof:!rawOffsetProof)wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Native terminal paragraph mark cannot be proven; nothing written.",{reason:"terminal_paragraph_mark",nativeEnd:end,contentLength:before.raw.length,possiblyApplied:false});
+  let target=null,position=end;
+  // The document-end Range may be after the last paragraph mark or must be
+  // collapsed immediately before that mark. No mutation is attempted until a
+  // native collapsed range exists; verify placement and original body after.
+  for(const at of [end,end-1]){try{const r=doc.Range(at,at);if(r&&Number(wpsConnectorMember(r,"Start"))===at&&Number(wpsConnectorMember(r,"End"))===at){target=r;position=at;break;}}catch{}}
+  if(!target||before.bounds.some(([a,b])=>position>=a&&position<b))wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Cannot prove collapsed document-end outside existing tables; nothing written.");
+  let attempted=false;
+  try{
+    attempted=true;const table=tables.Add(target,values.length,values[0].length);
+    if(!table)wpsConnectorFail("TABLE_INSERT_UNVERIFIED","Native table creation returned no table.");
+    const size=wpsConnectorWppTableSize(table);if(size.rowCount!==values.length||size.columnCount!==values[0].length)wpsConnectorFail("TABLE_INSERT_UNVERIFIED","Native table dimensions not as requested.");
+    wpsConnectorWppWriteTableValues(table,values,values.length,values[0].length,{fastPath:"per-cell",skipOriginalRead:true,tableIsNew:true});
+    const after=wpsConnectorWppStrictDocumentSnapshot(),count=after.bounds.length;
+    const existingPreserved=count===before.bounds.length+1&&JSON.stringify(after.bounds.slice(0,-1))===JSON.stringify(before.bounds);
+    const nativeLast=doc.Tables.Item(count),actual=wpsConnectorWppStrictTableValues(nativeLast);
+    const [a,b]=after.bounds.at(-1)||[],offset=a-start,tail=b-start;
+    const nativeEnd=Number(wpsConnectorMember(after.model.content,"End"));
+    const rangeValid=Number.isInteger(offset)&&Number.isInteger(tail)&&offset>=0&&tail>offset&&tail<=after.raw.length&&nativeEnd-start===after.raw.length;
+    const outside=rangeValid?after.raw.slice(0,offset)+after.raw.slice(tail):null;
+    const oldOriginal=outside!==null&&(outside===before.raw||outside===before.raw+"\r"||outside+"\r"===before.raw);
+    const oldPosition=rangeValid&&a>=end-1&&a<=end+1&&/^\r*$/.test(after.raw.slice(tail));
+    // WPP table start/end are native text positions, not necessarily offsets
+    // into Content.Text (cell/row boundary markers can use another mapping).
+    // Re-read exact native prefix and suffix; validate returned coordinates as
+    // well as their text. No guessing ranges from normalized output.
+    let nativePrefix=null,nativeSuffix=null,nativeRangesChecked=false;
+    const nativeText=(from,to)=>{
+      const range=doc.Range(from,to);
+      if(!range||Number(wpsConnectorMember(range,"Start"))!==from||Number(wpsConnectorMember(range,"End"))!==to)return null;
+      const text=wpsConnectorMember(range,"Text");
+      return typeof text==="string"?text:null;
+    };
+    const canonical=v=>v.replace(/\r\n/g,"\r");
+    const prefixMatches=v=>{
+      if(typeof v!=="string")return false;
+      const old=canonical(before.raw),actual=canonical(v);
+      // The native table may consume or add one terminal paragraph mark;
+      // original paragraph contents and all internal separators remain exact.
+      return actual===old||actual===old+"\r"||actual+"\r"===old;
+    };
+    // Use full native bounds and verify last table follows all earlier tables.
+    const nativeBoundsValid=Number.isInteger(a)&&Number.isInteger(b)&&Number.isInteger(nativeEnd)&&after.model.contentStart===start&&a>=start&&b>a&&b<=nativeEnd&&before.bounds.every(([,last])=>last<=a);
+    if(nativeBoundsValid){
+      try{
+        nativePrefix=nativeText(start,a);
+        nativeSuffix=nativeText(b,nativeEnd);
+        nativeRangesChecked=nativePrefix!==null&&nativeSuffix!==null;
+      }catch{}
+    }
+    const nativeOriginal=nativeRangesChecked&&prefixMatches(nativePrefix);
+    const nativePosition=nativeOriginal&&/^\r*$/.test(canonical(nativeSuffix));
+    // The full native document must independently start with the exact
+    // original paragraph text (only one terminal mark adjustment allowed).
+    // This prevents a faulty Range.Text implementation from falsely passing.
+    const prefixInFull=typeof nativePrefix==="string"&&canonical(after.raw).startsWith(canonical(nativePrefix));
+    const nativeProof=nativePosition&&prefixInFull;
+    // Native range proof, if available, takes precedence; contradictory
+    // native evidence must not be ignored in favor of an offset heuristic.
+    const originalPreserved=nativeRangesChecked?nativeOriginal&&prefixInFull:oldOriginal;
+    const positionVerified=nativeRangesChecked?nativeProof:oldPosition;
+    const boundaryProof=nativeRangesChecked?"native_ranges":"exact_raw_offsets";
+    const boundaryDiagnostics={method:boundaryProof,oldContentLength:before.raw.length,newContentLength:after.raw.length,oldNativeEnd:end,newNativeEnd:nativeEnd,tableStart:a,tableEnd:b,nativeRangesChecked,prefixLength:nativePrefix?.length??null,suffixLength:nativeSuffix?.length??null,prefixMatches:!!nativeOriginal,fullTextPrefixMatches:!!prefixInFull};
+    const valuesVerified=actual.rows===values.length&&actual.cols===values[0].length&&JSON.stringify(actual.values)===JSON.stringify(values);
+    const ok=existingPreserved&&originalPreserved&&positionVerified&&valuesVerified;
+    return {host:"wpp",insertedTable:ok,tableIndex:count,indexBase:1,status:ok?"completed":"stopped",blocksOk:ok,verification:{ok,status:ok?"passed":"mismatch",previousTables:before.bounds.length,tableCount:count,rowCount:actual.rows,columnCount:actual.cols,verifiedCells:valuesVerified?actual.rows*actual.cols:0,valuesVerified,positionVerified,originalTextPreserved:originalPreserved,otherTablesPreserved:existingPreserved,boundaryProof,boundaryDiagnostics},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"TABLE_INSERT_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};
+  }catch(error){return {host:"wpp",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:error.code||"TABLE_INSERT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+}
+// Plain-body anchor table insertion, using native collapsed document range only.
+// Verify blank table position before filling cells, never select or try another boundary.
+function wpsConnectorWppInsertTableAtAnchorVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=core.verifiedAnchorTablePlan(input,"wpp"),model=wpsConnectorWppTextModel(),doc=model.document;
+  const track=wpsConnectorMember(doc,"TrackRevisions"),revisions=wpsConnectorMember(doc.Revisions,"Count"),tableCount=wpsConnectorMember(doc.Tables,"Count");
+  if(![false,0].includes(track)||revisions!==0||tableCount!==0)wpsConnectorFail("PLAN_ANCHOR_UNVERIFIABLE","Native plain body with no tables or revisions required; nothing written.");
+  const plain=wpsConnectorWppPlainParagraphSnapshot(model);
+  if(plain.count>2000||model.raw.length>200000||plain.paragraphs.some(p=>/[\x00-\x08\x0a-\x1f]/.test(p))||model.raw.length+plan.values.flat().join("").length+2*plan.values.length*plan.values[0].length>200000)wpsConnectorFail("PLAN_ANCHOR_UNVERIFIABLE","Plain body exceeds snapshot budget or contains structural marks.");
+  if(plain.paragraphs[plan.offset]!==plan.expectedText)wpsConnectorFail("PLAN_ANCHOR_CHANGED","Exact native anchor index/text changed; nothing written.");
+  const anchor=doc.Paragraphs.Item(plan.index)?.Range,anchorStart=plain.start+plain.paragraphs.slice(0,plan.offset).reduce((n,p)=>n+p.length+1,0),anchorEnd=anchorStart+plan.expectedText.length+1;
+  if(wpsConnectorMember(anchor,"Start")!==anchorStart||wpsConnectorMember(anchor,"End")!==anchorEnd||wpsConnectorMember(anchor,"Text")!==plan.expectedText+"\r")wpsConnectorFail("PLAN_ANCHOR_UNVERIFIABLE","Exact native anchor bounds/text unavailable.");
+  if(typeof doc.Range!=="function"||typeof doc.Tables.Add!=="function")wpsConnectorFail("PLAN_ANCHOR_UNVERIFIABLE","Native table insertion unavailable.");
+  const mark=doc.Range(anchorEnd-1,anchorEnd),position=plan.position==="before"?anchorStart:anchorEnd,target=doc.Range(position,position);
+  if(wpsConnectorMember(mark,"Start")!==anchorEnd-1||wpsConnectorMember(mark,"End")!==anchorEnd||wpsConnectorMember(mark,"Text")!=="\r"||wpsConnectorMember(target,"Start")!==position||wpsConnectorMember(target,"End")!==position)wpsConnectorFail("PLAN_ANCHOR_UNVERIFIABLE","Native paragraph separator and collapsed table anchor cannot be proven.");
+  const prefix=model.raw.slice(0,position-plain.start),suffix=model.raw.slice(position-plain.start);
+  const read=(a,b)=>{const r=doc.Range(a,b),v=wpsConnectorMember(r,"Text");return Number(wpsConnectorMember(r,"Start"))===a&&Number(wpsConnectorMember(r,"End"))===b&&typeof v==="string"?v:null;};
+  if(read(plain.start,position)!==prefix||read(position,plain.end)!==suffix)wpsConnectorFail("PLAN_ANCHOR_UNVERIFIABLE","Native original prefix/suffix differ from plain body; no write.");
+  const proof=(expected)=>{
+    const snapshot=wpsConnectorWppStrictDocumentSnapshot(),nativeEnd=Number(wpsConnectorMember(snapshot.model.content,"End")),[a,b]=snapshot.bounds[0]||[];
+    if(snapshot.bounds.length!==1||snapshot.model.contentStart!==plain.start||!Number.isInteger(a)||!Number.isInteger(b)||!Number.isInteger(nativeEnd)||a<plain.start||b<=a||b>nativeEnd)return {ok:false,valuesVerified:false,positionVerified:false,originalTextPreserved:false};
+    const item=doc.Tables.Item(1),actual=wpsConnectorWppStrictTableValues(item),p=read(plain.start,a),q=read(b,nativeEnd);
+    const valuesVerified=actual.rows===expected.length&&actual.cols===expected[0].length&&JSON.stringify(actual.values)===JSON.stringify(expected);
+    const originalTextPreserved=p===prefix&&(q===suffix||suffix===""&&q==="\r");
+    const positionVerified=a===position&&originalTextPreserved;
+    return {ok:valuesVerified&&positionVerified,valuesVerified,positionVerified,originalTextPreserved,rowCount:actual.rows,columnCount:actual.cols,tableCount:1,table:item};
+  };
+  let attempted=false;
+  try{
+    attempted=true;doc.Tables.Add(target,plan.values.length,plan.values[0].length);
+    const blank=plan.values.map(row=>row.map(()=>"")),first=proof(blank);
+    if(!first.ok){const {table,...v}=first;return {host:"wpp",status:"stopped",blocksOk:false,verification:{...v,ok:false,status:"mismatch",blankTableVerified:false},failure:{code:"TABLE_ANCHOR_INSERT_UNVERIFIED",possiblyApplied:true,replay:false},timings:{totalMs:Date.now()-began}};}
+    for(let r=0;r<plan.values.length;r++)for(let c=0;c<plan.values[0].length;c++){
+      const range=first.table.Cell(r+1,c+1)?.Range,old=wpsConnectorMember(range,"Text");
+      if(typeof old!=="string"||old.replace(/\r?\x07$/,"").replace(/\r$/,"")!=="")throw Error("Native new table cell no longer blank.");
+      range.Text=plan.values[r][c];const actual=wpsConnectorMember(first.table.Cell(r+1,c+1)?.Range,"Text");
+      if(typeof actual!=="string"||actual.replace(/\r?\x07$/,"").replace(/\r$/,"")!==plan.values[r][c])throw Error("Native new table cell did not verify; stopped before next cell.");
+    }
+    const finalProof=proof(plan.values),{table,...v}=finalProof,ok=v.ok;
+    return {host:"wpp",status:ok?"completed":"stopped",blocksOk:ok,tableIndex:1,indexBase:1,verification:{...v,ok,status:ok?"passed":"mismatch",anchorIndex:plan.index,position:plan.position,blankTableVerified:true,verifiedCells:v.valuesVerified?plan.values.length*plan.values[0].length:0,otherTablesPreserved:v.tableCount===1,boundaryProof:"native_ranges"},...(!ok?{failure:{code:"TABLE_ANCHOR_INSERT_UNVERIFIED",possiblyApplied:true,replay:false}}:{}),timings:{totalMs:Date.now()-began}};
+  }catch(error){return {host:"wpp",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"TABLE_ANCHOR_INSERT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+}
+function wpsConnectorWppStrictTableStyleFields(cell,format){
+  const actual={},font=wpsConnectorMember(cell.range,"Font"),pf=wpsConnectorMember(cell.range,"ParagraphFormat");
+  if(format.fontSize!==undefined){const v=wpsConnectorMember(font,"Size");if(typeof v!=="number"||!Number.isFinite(v)||v>1000)wpsConnectorFail("PLAN_TABLE_FORMAT_UNVERIFIABLE","Native cell font size unreadable.");actual.fontSize=v;}
+  if(format.headerBold!==undefined&&cell.row===1){const v=wpsConnectorMember(font,"Bold");if(![true,false,0,1,-1].includes(v))wpsConnectorFail("PLAN_TABLE_FORMAT_UNVERIFIABLE","Native cell bold unreadable.");actual.headerBold=v===true||v===1||v===-1;}
+  if(format.cellAlignment!==undefined){const v=wpsConnectorMember(pf,"Alignment"),a={0:"left",1:"center",2:"right",3:"justify"};if(v===""||v===null||v===undefined||!a[Number(v)])wpsConnectorFail("PLAN_TABLE_FORMAT_UNVERIFIABLE","Native cell alignment unreadable.");actual.cellAlignment=a[Number(v)];}
+  return actual;
+}
+function wpsConnectorWppReplaceTableValuesVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=core.verifiedTableReplacePlan(input,"wpp");
+  if(input.operationScope?.mode==="selection")wpsConnectorFail("PLAN_SCOPE_MISMATCH","Exact table scope required.");
+  const rev=wpsConnectorWppRevisionState();if(rev.trackChangesState||rev.revisionCount!==0)wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","No tracked changes/revisions.");
+  const before=wpsConnectorWppStrictDocumentSnapshot(),doc=before.model.document,table=doc.Tables.Item(plan.index);
+  if(!table||!before.bounds[plan.index-1])wpsConnectorFail("PLAN_TABLE_TARGET_INVALID","Exact table missing.");
+  const snapshots=()=>{const n=Number(wpsConnectorMember(doc.Tables,"Count"));if(!Number.isInteger(n)||n>50)wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Native table inventory unavailable.");return Array.from({length:n},(_,i)=>wpsConnectorWppStrictTableValues(doc.Tables.Item(i+1)).values);};
+  const allBefore=snapshots();
+  if(JSON.stringify(allBefore[plan.index-1])!==JSON.stringify(plan.before))wpsConnectorFail("PLAN_TABLE_TARGET_CHANGED","Exact table baselines differ; no write.");
+  const outside=(snapshot)=>{
+    const [a,b]=snapshot.bounds[plan.index-1]||[],start=snapshot.model.contentStart,end=Number(wpsConnectorMember(snapshot.model.content,"End"));
+    if(!Number.isInteger(a)||!Number.isInteger(b)||a<start||b<=a||b>end||typeof doc.Range!=="function")return null;
+    const text=(s,e)=>{const r=doc.Range(s,e),v=wpsConnectorMember(r,"Text");return Number(wpsConnectorMember(r,"Start"))===s&&Number(wpsConnectorMember(r,"End"))===e&&typeof v==="string"?v:null;};
+    let prefix=null,suffix=null;try{prefix=text(start,a);suffix=text(b,end);}catch{}
+    if(prefix!==null&&suffix!==null)return {prefix,suffix,method:"native_ranges"};
+    if(end-start!==snapshot.raw.length)return null;
+    return {prefix:snapshot.raw.slice(0,a-start),suffix:snapshot.raw.slice(b-start),method:"exact_raw_offsets"};
+  };
+  const original=outside(before);if(!original)wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Exact original body outside table unavailable; no write.");
+  let attempted=false,verified=0;
+  try{
+    for(const c of plan.changes){const cell=table.Cell(c.r+1,c.c+1),text=wpsConnectorMember(cell.Range,"Text");if(typeof text!=="string"||text.replace(/\r?\x07$/,"").replace(/\r$/,"")!==c.expected)throw Error("Native cell changed before write.");attempted=true;cell.Range.Text=c.value;const after=wpsConnectorMember(cell.Range,"Text");if(typeof after!=="string"||after.replace(/\r?\x07$/,"").replace(/\r$/,"")!==c.value)throw Error("Native table cell write did not verify.");verified++;}
+    const after=wpsConnectorWppStrictDocumentSnapshot(),allAfter=snapshots(),now=outside(after),expected=allBefore.map((v,i)=>i===plan.index-1?plan.after:v);
+    const [a,b]=before.bounds[plan.index-1],[aa,bb]=after.bounds[plan.index-1]||[],delta=bb-b;
+    const boundsOk=aa===a&&after.bounds.length===before.bounds.length&&before.bounds.every(([s,e],i)=>i===plan.index-1||JSON.stringify(after.bounds[i])===JSON.stringify(i<plan.index-1?[s,e]:[s+delta,e+delta]));
+    const bodyPreserved=!!now&&original.prefix===now.prefix&&original.suffix===now.suffix,valuesVerified=JSON.stringify(allAfter)===JSON.stringify(expected);
+    const ok=boundsOk&&bodyPreserved&&valuesVerified;
+    return {host:"wpp",tableIndex:plan.index,status:ok?"completed":"stopped",blocksOk:ok,verification:{ok,status:ok?"passed":"mismatch",changedCells:plan.changes.length,verifiedChangedCells:verified,allCellsAndOtherTablesVerified:valuesVerified,originalTextOutsideTablePreserved:bodyPreserved,tableLocationsVerified:boundsOk,fullRunStyleCoverage:false},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"TABLE_VALUE_WRITE_UNVERIFIED",possiblyApplied:attempted,replay:false}}:{})};
+  }catch(error){return {host:"wpp",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown",verifiedChangedCells:verified},failure:{code:"TABLE_VALUE_WRITE_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+}
+// Structural inserts use the native before-row/column Add methods only. No selection,
+ // deletes, rewrites, retries or guessed append. Verify each individual insertion.
+function wpsConnectorWppInsertTableAxesVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=core.verifiedTableInsertAxesPlan(input,"wpp");
+  if(input.operationScope?.mode==="selection")wpsConnectorFail("PLAN_SCOPE_MISMATCH","Exact table scope required.");
+  const rev=wpsConnectorWppRevisionState();if(rev.trackChangesState||rev.revisionCount!==0)wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","No tracked changes/revisions.");
+  const before=wpsConnectorWppStrictDocumentSnapshot(),doc=before.model.document,target=plan.index-1;
+  if(!before.bounds[target])wpsConnectorFail("PLAN_TABLE_TARGET_INVALID","Exact table missing.");
+  if(before.bounds.some(([a,b],i)=>i&&a<before.bounds[i-1][1]))wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Nested or overlapping native table ranges; no write.");
+  const inventory=()=>{const n=Number(wpsConnectorMember(doc.Tables,"Count"));if(!Number.isInteger(n)||n<1||n>50)wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Native table inventory unavailable.");
+    const values=Array.from({length:n},(_,i)=>wpsConnectorWppStrictTableValues(doc.Tables.Item(i+1)).values);
+    if(values.reduce((a,v)=>a+v.length*v[0].length,0)>5000)wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Table inventory exceeds proof budget.");return values;};
+  const originals=inventory(),table=doc.Tables.Item(plan.index);
+  if(JSON.stringify(originals[target])!==JSON.stringify(plan.before))wpsConnectorFail("PLAN_TABLE_TARGET_CHANGED","Exact table baseline differs; no write.");
+  if(!core.verifiedTableAxisXml(wpsConnectorWppTableOoxml(table)?.xml,plan.before))wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Single plain unmerged native table XML required; no write.");
+  const outside=snapshot=>{
+    const [a,b]=snapshot.bounds[target]||[],start=snapshot.model.contentStart,end=Number(wpsConnectorMember(snapshot.model.content,"End"));
+    if(!Number.isInteger(a)||!Number.isInteger(b)||!Number.isInteger(start)||!Number.isInteger(end)||a<start||b<=a||b>end||typeof doc.Range!=="function")return null;
+    const read=(x,y)=>{const r=doc.Range(x,y),v=wpsConnectorMember(r,"Text");return Number(wpsConnectorMember(r,"Start"))===x&&Number(wpsConnectorMember(r,"End"))===y&&typeof v==="string"?v:null;};
+    let prefix=null,suffix=null;try{prefix=read(start,a);suffix=read(b,end);}catch{}
+    if(prefix!==null&&suffix!==null)return {prefix,suffix,method:"native_ranges"};
+    if(end-start!==snapshot.raw.length)return null;
+    return {prefix:snapshot.raw.slice(0,a-start),suffix:snapshot.raw.slice(b-start),method:"exact_raw_offsets"};
+  };
+  const original=outside(before);if(!original)wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Exact outside-body boundaries unavailable; no write.");
+  const axes=t=>plan.axis==="row"?t.Rows:t.Columns;
+  const ref=axes(table);if(!ref||typeof ref.Item!=="function"||typeof ref.Add!=="function"||!ref.Item(plan.slot+1))wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Native before-position insert unavailable; no write.");
+  let attempted=false,verified=0,last=null;
+  try{
+    for(let k=1;k<=plan.count;k++){
+      const current=doc.Tables.Item(plan.index),collection=axes(current),anchor=collection.Item(plan.slot+1);
+      if(!anchor||typeof collection.Add!=="function")throw Error("Native insertion anchor unavailable.");
+      attempted=true;collection.Add(anchor);
+      const snapshot=wpsConnectorWppStrictDocumentSnapshot(),now=outside(snapshot),all=inventory(),expected=plan.withCount(k);
+      const [a,b]=before.bounds[target],[aa,bb]=snapshot.bounds[target]||[],delta=bb-b;
+      const boundsOk=aa===a&&Number.isInteger(delta)&&delta>0&&snapshot.bounds.length===before.bounds.length&&before.bounds.every(([x,y],i)=>i===target||JSON.stringify(snapshot.bounds[i])===JSON.stringify(i<target?[x,y]:[x+delta,y+delta]));
+      const valuesOk=JSON.stringify(all)===JSON.stringify(originals.map((v,i)=>i===target?expected:v));
+      const outsideOk=!!now&&original.method===now.method&&original.prefix===now.prefix&&original.suffix===now.suffix;
+      const plainXml=core.verifiedTableAxisXml(wpsConnectorWppTableOoxml(doc.Tables.Item(plan.index))?.xml,expected);
+      last={tableLocationsVerified:boundsOk,allCellsAndOtherTablesVerified:valuesOk,originalTextOutsideTablePreserved:outsideOk,rectangularXmlVerified:plainXml,boundaryProof:original.method};
+      if(!boundsOk||!valuesOk||!outsideOk||!plainXml)return {host:"wpp",tableIndex:plan.index,status:"stopped",blocksOk:false,verification:{ok:false,status:"mismatch",verifiedInsertions:verified,...last},failure:{code:"TABLE_AXIS_INSERT_UNVERIFIED",possiblyApplied:true,replay:false},timings:{totalMs:Date.now()-began}};
+      verified++;
+    }
+    return {host:"wpp",tableIndex:plan.index,status:"completed",blocksOk:true,verification:{ok:true,status:"passed",axis:plan.axis,insertIndex:plan.slot+1,insertedCount:verified,rowCount:plan.after.length,columnCount:plan.after[0].length,blankCellsVerified:plan.count*(plan.axis==="row"?plan.after[0].length:plan.after.length),...last,fullRunStyleCoverage:false},timings:{totalMs:Date.now()-began}};
+  }catch(error){return {host:"wpp",tableIndex:plan.index,status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown",verifiedInsertions:verified,...last},failure:{code:"TABLE_AXIS_INSERT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+}
+function wpsConnectorWppPhysicalWidthSnapshot(table,baseline){
+  const widths=[],rowAlignments=[],nativeCellBounds=[],setWidthSupport=[];
+  for(let r=1;r<=baseline.rows;r++){
+    const row=table.Rows.Item(r),cells=wpsConnectorMember(row,"Cells"),count=Number(wpsConnectorMember(cells,"Count")),alignment=wpsConnectorMember(row,"Alignment");
+    if(count!==baseline.cols||typeof cells?.Item!=="function")wpsConnectorFail("PLAN_TABLE_WIDTH_PHYSICAL_UNAVAILABLE","Native physical row cell count differs or is unreadable; no width mutation.",{row:r,count,expected:baseline.cols});
+    rowAlignments.push(alignment??null);const nativeRow=[],bounds=[];
+    for(let c=1;c<=baseline.cols;c++){
+      const cell=cells.Item(c),range=wpsConnectorMember(cell,"Range"),logical=baseline.cells.find(v=>v.row===r&&v.column===c)?.range;
+      const a=Number(wpsConnectorMember(range,"Start")),b=Number(wpsConnectorMember(range,"End")),la=Number(wpsConnectorMember(logical,"Start")),lb=Number(wpsConnectorMember(logical,"End")),w=wpsConnectorMember(cell,"Width");
+      const last=nativeCellBounds.at(-1)?.at(-1),previous=bounds.at(-1)||last;
+      if(!Number.isInteger(a)||!Number.isInteger(b)||a>=b||a!==la||b!==lb||previous&&a<previous[1]||typeof w!=="number"||!Number.isFinite(w)||w<=0||w>1000)wpsConnectorFail("PLAN_TABLE_WIDTH_PHYSICAL_UNAVAILABLE","Physical cell native range identity/width unavailable, overlapping or different from the exact logical matrix.",{row:r,column:c});
+      nativeRow.push(w);bounds.push([a,b]);setWidthSupport.push(typeof cell.SetWidth==="function");
+    }
+    widths.push(nativeRow);nativeCellBounds.push(bounds);
+  }
+  const allowAutoFit=wpsConnectorMember(table,"AllowAutoFit"),preferredWidth=wpsConnectorMember(table,"PreferredWidth"),preferredWidthType=wpsConnectorMember(table,"PreferredWidthType");
+  return {widths,rowAlignments,nativeCellBounds,canSetWidth:setWidthSupport.every(Boolean),allowAutoFit,preferredWidth,preferredWidthType};
+}
+function wpsConnectorWppWidthOnlyProof(table,baseline,requested){
+  return globalThis.ConnectorIncremental.verifiedWppWidthXml(wpsConnectorWppTableOoxml(table)?.xml,baseline.values,requested);
+}
+function wpsConnectorWppWidthPublicXml(proof){const {widthIndependent,tailIndependent,...details}=proof;return details;}
+function wpsConnectorWppInspectTableWidthsVerified(input={}){
+  const index=input.tableIndex;if(!Number.isInteger(index)||index<1||index>50)wpsConnectorFail("PLAN_TABLE_TARGET_INVALID","Explicit one-based tableIndex required.");
+  const before=wpsConnectorWppStrictDocumentSnapshot(),table=before.model.document.Tables.Item(index);
+  if(!table||!before.bounds[index-1])wpsConnectorFail("PLAN_TABLE_TARGET_INVALID","Exact native table missing.");
+  const baseline=wpsConnectorWppStrictTableValues(table),physical=wpsConnectorWppPhysicalWidthSnapshot(table,baseline),xml=wpsConnectorWppWidthOnlyProof(table,baseline);
+  const range=wpsConnectorMember(table,"Range"),probe=(owner,key)=>{try{const value=owner?.[key];return {available:value!==undefined&&value!==null,type:typeof value};}catch{return {available:false,type:"unreadable"};}},row=table.Rows.Item(1);
+  const nativeCapabilities={rowAlignment:probe(row,"Alignment"),rowsAlignment:probe(table.Rows,"Alignment"),rowSetLeftIndent:probe(row,"SetLeftIndent"),rowsSetLeftIndent:probe(table.Rows,"SetLeftIndent"),cellSetWidth:probe(table.Cell(1,1),"SetWidth"),rangeInsertXML:probe(range,"InsertXML"),rangeFormattedText:probe(range,"FormattedText"),rangeInsertFile:probe(range,"InsertFile"),rangeWordOpenXML:probe(range,"WordOpenXML")};
+  return {host:"wpp",tableIndex:index,rows:baseline.rows,columns:baseline.cols,...physical,nativeCapabilities,xml:wpsConnectorWppWidthPublicXml(xml),repairEligible:xml.physical===true&&physical.rowAlignments.every(v=>v===0)&&physical.canSetWidth&&[false,0].includes(physical.allowAutoFit)&&physical.preferredWidthType===3,verification:{ok:true,status:"passed",scope:"read_only_native_physical_widths"}};
+}
+function wpsConnectorWppSetTableAlignmentVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,index=input.tableIndex,requested={left:0,center:1,right:2}[input.alignment];
+  const expected=core.verifiedTableMatrix(input.expectedValues,input.expectedValuesJson),method=input.alignmentMethod??"aggregate";
+  if(!["aggregate","individualRows"].includes(method)||!Number.isInteger(index)||index<1||index>50||requested===undefined||input.confirmAlignmentChange!==true||input.operationScope?.mode==="selection"||!Array.isArray(input.expectedRowAlignments)||input.expectedRowAlignments.length!==expected.length||input.expectedRowAlignments.some(v=>![0,1,2].includes(v))||!Array.isArray(input.expectedNativeWidths)||input.expectedNativeWidths.length!==expected.length||input.expectedNativeWidths.some((row,i)=>!Array.isArray(row)||row.length!==expected[i].length||row.some(v=>typeof v!=="number"||!Number.isFinite(v)||v<=0||v>1000)))wpsConnectorFail("PLAN_TABLE_ALIGNMENT_ARGUMENT","Explicit table, exact full current matrix/physical widths/row alignments and alignment-change confirmation required.");
+  const rev=wpsConnectorWppRevisionState();if(rev.trackChangesState||rev.revisionCount!==0)wpsConnectorFail("PLAN_TABLE_ALIGNMENT_UNAVAILABLE","Alignment change requires no tracked changes/revisions.");
+  const before=wpsConnectorWppStrictDocumentSnapshot(),table=before.model.document.Tables.Item(index);
+  if(!table||!before.bounds[index-1])wpsConnectorFail("PLAN_TABLE_TARGET_INVALID","Exact table missing.");
+  const baseline=wpsConnectorWppStrictTableValues(table),old=wpsConnectorWppPhysicalWidthSnapshot(table,baseline),shape=wpsConnectorWppWidthOnlyProof(table,baseline),xml=core.verifiedWppAlignmentXml(wpsConnectorWppTableOoxml(table)?.xml);
+  const same=(a,b)=>typeof a==="number"&&Number.isFinite(a)&&typeof b==="number"&&Number.isFinite(b)&&Math.abs(a-b)<=0.1;
+  if(!shape.physical||!xml.available||JSON.stringify(baseline.values)!==JSON.stringify(expected)||JSON.stringify(old.rowAlignments)!==JSON.stringify(input.expectedRowAlignments)||!old.widths.every((row,r)=>row.every((w,c)=>same(w,input.expectedNativeWidths[r][c])))||method==="aggregate"&&![0,1,2].includes(wpsConnectorMember(table.Rows,"Alignment"))||method==="individualRows"&&(xml.ambiguous||!old.rowAlignments.every(v=>[0,1,2].includes(v))))wpsConnectorFail("PLAN_TABLE_ALIGNMENT_UNAVAILABLE","Exact current physical shape, width/alignment baseline or selected native alignment route unavailable; no write.");
+  if(method==="individualRows"){
+    // Explicitly different native operation, never automatic fallback from
+    // aggregate. Every individual row is a small verified checkpoint.
+    const oldInline=wpsConnectorWppStrictInlineImages(before.model.document).images,oldFloating=wpsConnectorMember(before.model.document.Shapes,"Count");
+    if(!Number.isInteger(oldFloating)||oldFloating<0)wpsConnectorFail("PLAN_TABLE_ALIGNMENT_UNAVAILABLE","Complete floating image inventory count unavailable; no write.");
+    const oldOtherTables=before.bounds.map((_,i)=>i===index-1?null:wpsConnectorWppTableOoxml(before.model.document.Tables.Item(i+1))?.xml??null);
+    if(oldOtherTables.some((v,i)=>i!==index-1&&typeof v!=="string"))wpsConnectorFail("PLAN_TABLE_ALIGNMENT_UNAVAILABLE","Other table XML unavailable for preservation proof; no write.");
+    const oldMainXml=core.verifiedWppMainDocumentAlignmentXml(wpsConnectorSafeGet(before.model.document,"WordOpenXML"),index,before.bounds.length);
+    const planned=old.rowAlignments.slice(),steps=[],allowedValues={0:["left","start"],1:["center"],2:["right","end"]};
+    let attempted=false,latest=null;
+    const verifyStep=()=>{
+      const after=wpsConnectorWppStrictDocumentSnapshot(),fresh=after.model.document.Tables.Item(index),values=wpsConnectorWppStrictTableValues(fresh),native=wpsConnectorWppPhysicalWidthSnapshot(fresh,values),post=core.verifiedWppAlignmentXml(wpsConnectorWppTableOoxml(fresh)?.xml);
+      const originalTextAndTablesPreserved=before.raw===after.raw&&before.count===after.count&&JSON.stringify(before.bounds)===JSON.stringify(after.bounds)&&JSON.stringify(values.values)===JSON.stringify(expected);
+      const physicalWidthsPreserved=native.widths.every((row,r)=>row.every((w,c)=>same(w,old.widths[r][c])))&&JSON.stringify(old.nativeCellBounds)===JSON.stringify(native.nativeCellBounds)&&same(native.preferredWidth,old.preferredWidth)&&native.preferredWidthType===old.preferredWidthType&&native.allowAutoFit===old.allowAutoFit;
+      const alignmentVerified=JSON.stringify(native.rowAlignments)===JSON.stringify(planned),xmlAlignmentCompatible=post.available&&!post.ambiguous&&post.effectiveRowAlignments.length===planned.length&&post.effectiveRowAlignments.every((v,i)=>v===null||allowedValues[planned[i]].includes(v));
+      const nonAlignmentXmlPreserved=post.available&&post.independent===xml.independent,otherTablesXmlPreserved=after.bounds.length===oldOtherTables.length&&oldOtherTables.every((v,i)=>i===index-1||v===wpsConnectorWppTableOoxml(after.model.document.Tables.Item(i+1))?.xml);
+      const imagesPreserved=JSON.stringify(oldInline)===JSON.stringify(wpsConnectorWppStrictInlineImages(after.model.document).images)&&wpsConnectorMember(after.model.document.Shapes,"Count")===oldFloating;
+      const nextMainXml=oldMainXml.available?core.verifiedWppMainDocumentAlignmentXml(wpsConnectorSafeGet(after.model.document,"WordOpenXML"),index,after.bounds.length):{available:false};
+      const mainDocumentXmlPreserved=oldMainXml.available?nextMainXml.available&&nextMainXml.independent===oldMainXml.independent:null;
+      const ok=originalTextAndTablesPreserved&&physicalWidthsPreserved&&alignmentVerified&&xmlAlignmentCompatible&&nonAlignmentXmlPreserved&&otherTablesXmlPreserved&&imagesPreserved&&mainDocumentXmlPreserved!==false;
+      return {ok,originalTextAndTablesPreserved,physicalWidthsPreserved,alignmentVerified,xmlAlignmentCompatible,nonAlignmentXmlPreserved,otherTablesXmlPreserved,imagesPreserved,mainDocumentXmlAvailable:oldMainXml.available,mainDocumentXmlPreserved,explicitXmlAlignment:post.alignment??null,native};
+    };
+    try{
+      for(let r=0;r<planned.length;r++){
+        if(planned[r]===requested)continue;
+        const current=table.Rows.Item(r+1);if(wpsConnectorMember(current,"Alignment")!==planned[r])throw Error("Native row alignment changed since previous proof.");
+        attempted=true;current.Alignment=requested;planned[r]=requested;latest=verifyStep();
+        steps.push({row:r+1,requested,actual:latest.native.rowAlignments[r],verified:latest.ok});
+        if(!latest.ok)return {host:"wpp",tableIndex:index,alignmentMethod:method,status:"stopped",blocksOk:false,changed:attempted,steps,verification:{...latest,status:"mismatch"},failure:{code:"TABLE_ALIGNMENT_UNVERIFIED",possiblyApplied:true,replay:false,message:"Individual native Row.Alignment was ignored or control proof changed; stop before remaining rows."},timings:{totalMs:Date.now()-began}};
+      }
+      latest=latest||verifyStep();const all=latest.ok&&latest.native.rowAlignments.every(v=>v===requested);
+      return {host:"wpp",tableIndex:index,alignmentMethod:method,status:all?"completed":"stopped",blocksOk:all,changed:attempted,steps,verification:{...latest,ok:all,status:all?"passed":"mismatch"},...(!all?{failure:{code:"TABLE_ALIGNMENT_UNVERIFIED",possiblyApplied:attempted,replay:false}}:{}),timings:{totalMs:Date.now()-began}};
+    }catch(e){return {host:"wpp",tableIndex:index,alignmentMethod:method,status:"stopped",blocksOk:false,changed:attempted,steps,verification:{ok:false,status:"unknown"},failure:{code:"TABLE_ALIGNMENT_UNVERIFIED",message:e.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+  }
+  let attempted=false;
+  try{
+    if(old.rowAlignments.some(v=>v!==requested)){attempted=true;table.Rows.Alignment=requested;}
+    const after=wpsConnectorWppStrictDocumentSnapshot(),fresh=after.model.document.Tables.Item(index),actual=wpsConnectorWppStrictTableValues(fresh),native=wpsConnectorWppPhysicalWidthSnapshot(fresh,actual),post=core.verifiedWppAlignmentXml(wpsConnectorWppTableOoxml(fresh)?.xml);
+    const bodyPreserved=before.raw===after.raw&&before.count===after.count&&JSON.stringify(before.bounds)===JSON.stringify(after.bounds)&&JSON.stringify(actual.values)===JSON.stringify(expected);
+    const widthsPreserved=native.widths.every((row,r)=>row.every((w,c)=>same(w,old.widths[r][c])))&&JSON.stringify(old.nativeCellBounds)===JSON.stringify(native.nativeCellBounds)&&same(native.preferredWidth,old.preferredWidth)&&native.preferredWidthType===old.preferredWidthType&&native.allowAutoFit===old.allowAutoFit;
+    const alignmentVerified=native.rowAlignments.every(v=>v===requested)&&wpsConnectorMember(fresh.Rows,"Alignment")===requested;
+    const allowedXml={left:["left","start"],center:["center"],right:["right","end"]}[input.alignment],xmlAlignmentCompatible=post.available&&post.alignment.every(v=>allowedXml.includes(v));
+    const nonAlignmentXmlPreserved=post.available&&post.independent===xml.independent;
+    const ok=bodyPreserved&&widthsPreserved&&alignmentVerified&&xmlAlignmentCompatible&&nonAlignmentXmlPreserved;
+    return {host:"wpp",tableIndex:index,status:ok?"completed":"stopped",blocksOk:ok,changed:attempted,verification:{ok,status:ok?"passed":"mismatch",originalTextAndTablesPreserved:bodyPreserved,physicalWidthsPreserved:widthsPreserved,alignmentVerified,nonAlignmentXmlPreserved,xmlAlignmentCompatible,explicitXmlAlignment:post.alignment??null,native},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"TABLE_ALIGNMENT_UNVERIFIED",possiblyApplied:attempted,replay:false}}:{})};
+  }catch(e){return {host:"wpp",tableIndex:index,status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"TABLE_ALIGNMENT_UNVERIFIED",message:e.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+}
+function wpsConnectorWppRepairTableWidthsVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=core.verifiedTableStylePlan({tableIndex:input.tableIndex,expectedValues:input.expectedValues,expectedValuesJson:input.expectedValuesJson,format:{columnWidths:input.columnWidths}},"wpp");
+  if(input.confirmWidthRepair!==true||input.operationScope?.mode==="selection"||!Array.isArray(input.expectedNativeWidths)||input.expectedNativeWidths.length!==plan.expectedValues.length||input.expectedNativeWidths.some((row,i)=>!Array.isArray(row)||row.length!==plan.expectedValues[i].length||row.some(v=>typeof v!=="number"||!Number.isFinite(v)||v<=0||v>1000)))wpsConnectorFail("PLAN_TABLE_WIDTH_REPAIR_ARGUMENT","Explicit width-only repair confirmation, complete old physical widths and exact matrix required.");
+  const rev=wpsConnectorWppRevisionState();if(rev.trackChangesState||rev.revisionCount!==0)wpsConnectorFail("PLAN_TABLE_LAYOUT_UNVERIFIABLE","Width-only repair requires no tracked changes/revisions.");
+  const before=wpsConnectorWppStrictDocumentSnapshot(),table=before.model.document.Tables.Item(plan.index),baseline=wpsConnectorWppStrictTableValues(table);
+  if(!before.bounds[plan.index-1]||JSON.stringify(baseline.values)!==JSON.stringify(plan.expectedValues))wpsConnectorFail("PLAN_TABLE_TARGET_CHANGED","Exact native table matrix changed; no write.");
+  const old=wpsConnectorWppPhysicalWidthSnapshot(table,baseline),xml=wpsConnectorWppWidthOnlyProof(table,baseline),same=(a,b)=>typeof a==="number"&&Number.isFinite(a)&&Math.abs(a-b)<=0.1,close=(a,b)=>typeof a==="number"&&Number.isFinite(a)&&Math.abs(a-b)<=1;
+  if(!xml.physical||!old.canSetWidth||!old.rowAlignments.every(v=>v===0)||![false,0].includes(old.allowAutoFit)||old.preferredWidthType!==3||!old.widths.every((row,r)=>row.every((w,c)=>same(w,input.expectedNativeWidths[r][c]))))wpsConnectorFail("PLAN_TABLE_WIDTH_REPAIR_UNAVAILABLE","Physical shape, left alignment, disabled autofit, points, SetWidth capability or complete expected width baseline unavailable; no write.",{physical:old,xml:wpsConnectorWppWidthPublicXml(xml)});
+  const requested=plan.format.columnWidths,total=requested.reduce((a,b)=>a+b,0),state=old.widths.map(r=>r.slice()),steps=[];
+  let attempted=false;
+  const snapshot=()=>wpsConnectorWppPhysicalWidthSnapshot(table,wpsConnectorWppStrictTableValues(table));
+  const geometryPreserved=n=>JSON.stringify(n.nativeCellBounds)===JSON.stringify(old.nativeCellBounds)&&JSON.stringify(n.rowAlignments)===JSON.stringify(old.rowAlignments)&&[false,0].includes(n.allowAutoFit)&&n.preferredWidthType===3;
+  const observe=()=>{const n=snapshot();if(!geometryPreserved(n))throw Error("Native width repair changed structure/alignment/autofit.");return n;};
+  try{
+    // SetWidth wdAdjustNone once per physical Cell; do not touch column
+    // preferred widths or Cell.Width/PreferredWidth again. Intermediate
+    // unequal row grids are allowed only while each changed cell is proved.
+    for(let r=0;r<baseline.rows;r++){
+      for(let c=0;c<baseline.cols;c++){
+        if(close(state[r][c],requested[c]))continue;
+        const cell=table.Rows.Item(r+1).Cells.Item(c+1);attempted=true;cell.SetWidth(requested[c],0);
+        const row=table.Rows.Item(r+1),nativeCells=row.Cells;
+        if(Number(wpsConnectorMember(nativeCells,"Count"))!==baseline.cols||wpsConnectorMember(row,"Alignment")!==0)throw Error("Physical row count/alignment changed.");
+        const rowWidths=Array.from({length:baseline.cols},(_,cc)=>{const cell=nativeCells.Item(cc+1),range=cell.Range,a=Number(wpsConnectorMember(range,"Start")),b=Number(wpsConnectorMember(range,"End")),expected=old.nativeCellBounds[r][cc];if(a!==expected[0]||b!==expected[1])throw Error("Physical row cell identity changed.");return wpsConnectorMember(cell,"Width");});
+        const actual=rowWidths[c],stable=rowWidths.every((v,cc)=>cc===c||same(v,state[r][cc]));
+        steps.push({row:r+1,column:c+1,requested:requested[c],actual,otherRowCellWidthsPreserved:stable});
+        if(!close(actual,requested[c])||!stable)throw Error("Cell.SetWidth ignored or altered non-target cell widths; stop before remaining changes.");
+        state[r][c]=actual;
+      }
+      const checkpoint=observe();
+      if(!checkpoint.widths.every((row,rr)=>row.every((v,cc)=>same(v,state[rr][cc]))))throw Error("Native row checkpoint altered other physical rows; stop before remaining changes.");
+    }
+    // Only after actual physical widths agree, synchronize the table's
+    // preferred total if needed. It must not rescale the proven cell grid.
+    let n=observe();
+    if(!close(n.preferredWidth,total)){attempted=true;table.PreferredWidth=total;n=observe();}
+    const after=wpsConnectorWppStrictDocumentSnapshot(),actual=wpsConnectorWppStrictTableValues(after.model.document.Tables.Item(plan.index)),post=wpsConnectorWppWidthOnlyProof(after.model.document.Tables.Item(plan.index),actual,requested);
+    const otherUnchanged=before.raw===after.raw&&before.count===after.count&&JSON.stringify(before.bounds)===JSON.stringify(after.bounds)&&JSON.stringify(actual.values)===JSON.stringify(plan.expectedValues);
+    const widthsVerified=n.widths.every(row=>row.every((w,c)=>close(w,requested[c])))&&close(n.preferredWidth,total),xmlOtherUnchanged=core.verifiedWppWidthPreservation(xml,post);
+    const ok=widthsVerified&&otherUnchanged&&post.ok&&xmlOtherUnchanged&&geometryPreserved(n);
+    return {host:"wpp",tableIndex:plan.index,status:ok?"completed":"stopped",blocksOk:ok,steps,verification:{ok,status:ok?"passed":"mismatch",widthsVerified,originalTextAndTablesPreserved:otherUnchanged,nonWidthXmlPreserved:xmlOtherUnchanged,native:n,xml:wpsConnectorWppWidthPublicXml(post)},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"TABLE_WIDTH_REPAIR_UNVERIFIED",possiblyApplied:attempted,replay:false}}:{})};
+  }catch(error){let current=null;try{current=observe();}catch{}return {host:"wpp",tableIndex:plan.index,status:"stopped",blocksOk:false,steps,verification:{ok:false,status:"unknown",current},failure:{code:"TABLE_WIDTH_REPAIR_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+}
+function wpsConnectorWppStrictReportLayout(table,baseline,plan){
+  const core=globalThis.ConnectorIncremental,f=plan.format,xml=wpsConnectorWppTableOoxml(table);
+  const proof=core.verifiedTableLayoutXml(xml?.xml,plan,true);
+  if(!proof.ok)wpsConnectorFail("PLAN_TABLE_LAYOUT_UNVERIFIABLE","Native single rectangular table OOXML baseline unavailable or merged; no write.",{proof});
+  const checks=[],actions=[],field=(owner,key,value,compare=(a,b)=>a===b)=>{
+    const old=wpsConnectorMember(owner,key);if(!owner||old===undefined||old===null||old==="")wpsConnectorFail("PLAN_TABLE_LAYOUT_UNVERIFIABLE","Requested native table layout property unavailable.",{field:key});
+    if(!compare(old,value))actions.push(()=>{owner[key]=value});checks.push(()=>{const actual=wpsConnectorMember(owner,key);return {field:key,expected:value,actual,ok:compare(actual,value)}});
+  };
+  const number=(a,b)=>typeof a==="number"&&Number.isFinite(a)&&Math.abs(a-b)<=1;
+  const bool=(a,b)=>[true,-1,1].includes(a)===b&&[true,false,-1,1,0].includes(a);
+  if(f.columnWidths){
+    const total=f.columnWidths.reduce((a,b)=>a+b,0),physical=wpsConnectorWppPhysicalWidthSnapshot(table,baseline);
+    if(!physical.canSetWidth||!physical.rowAlignments.every(v=>v===0)||![true,false,0,1,-1].includes(physical.allowAutoFit)||![0,1,2,3].includes(physical.preferredWidthType))wpsConnectorFail("PLAN_TABLE_WIDTH_REPAIR_UNAVAILABLE","Native physical SetWidth and exact left-aligned table required; no formatting written.");
+    actions.push(()=>{
+      if(![false,0].includes(wpsConnectorMember(table,"AllowAutoFit"))){if(typeof table.AutoFitBehavior==="function")table.AutoFitBehavior(0);else table.AllowAutoFit=false;}
+      if(wpsConnectorMember(table,"PreferredWidthType")!==3)table.PreferredWidthType=3;
+      const fixed=wpsConnectorWppPhysicalWidthSnapshot(table,baseline);
+      if(![false,0].includes(fixed.allowAutoFit)||fixed.preferredWidthType!==3)wpsConnectorFail("TABLE_WIDTH_REPAIR_UNVERIFIED","Native fixed/points mode not confirmed; do not replay.");
+      const result=wpsConnectorWppRepairTableWidthsVerified({tableIndex:plan.index,expectedValues:baseline.values,expectedNativeWidths:fixed.widths,columnWidths:f.columnWidths,confirmWidthRepair:true});
+      if(!result.blocksOk)wpsConnectorFail("TABLE_WIDTH_REPAIR_UNVERIFIED",result.failure?.message||"Native width-only repair did not verify; no remaining table formatting applied.",{widthRepair:result});
+    });
+    checks.push(()=>{const n=wpsConnectorWppPhysicalWidthSnapshot(table,baseline),ok=n.widths.every(row=>row.every((v,c)=>number(v,f.columnWidths[c])))&&number(n.preferredWidth,total)&&[false,0].includes(n.allowAutoFit)&&n.preferredWidthType===3;return {field:"physicalTableWidths",expected:f.columnWidths,actual:n,ok};});
+  }
+  if(f.border){
+    const color=wpsConnectorColorValue(f.border.color),width=wpsConnectorWppBorderLineWidth(f.border.width);
+    const edges=[-1,-2,-3,-4,...(baseline.rows>1?[-5]:[]),...(baseline.cols>1?[-6]:[])];
+    for(const edge of edges){const border=table.Borders.Item(edge);field(border,"LineStyle",1,number);field(border,"LineWidth",width,number);field(border,"Color",color,number);}
+  }
+  if(f.headerFillColor)for(const c of baseline.cells.filter(x=>x.row===1))field(wpsConnectorMember(c.range,"Shading"),"BackgroundPatternColor",wpsConnectorColorValue(f.headerFillColor),number);
+  if(f.cellPadding){
+    for(const [edge,property] of [["top","TopPadding"],["bottom","BottomPadding"],["left","LeftPadding"],["right","RightPadding"]]){
+      field(table,property,f.cellPadding[edge],number);
+      for(const c of baseline.cells)field(table.Cell(c.row,c.column),property,f.cellPadding[edge],number);
+    }
+  }
+  if(f.rowHeights)for(let r=0;r<f.rowHeights.length;r++){
+    const row=table.Rows.Item(r+1),item=f.rowHeights[r],rule=item.rule==="exactly"?2:1;
+    const oldRule=wpsConnectorMember(row,"HeightRule"),oldHeight=wpsConnectorMember(row,"Height");
+    if(![0,1,2].includes(oldRule)||typeof oldHeight!=="number"||!Number.isFinite(oldHeight))wpsConnectorFail("PLAN_TABLE_LAYOUT_UNVERIFIABLE","Native row height/rule unavailable; no write.",{row:r+1});
+    // Setting Height can reset HeightRule. Set the rule last (or use native SetHeight).
+    actions.push(()=>{if(typeof row.SetHeight==="function")row.SetHeight(item.height,rule);else{row.Height=item.height;row.HeightRule=rule;}});
+    checks.push(()=>{const height=wpsConnectorMember(row,"Height"),actualRule=wpsConnectorMember(row,"HeightRule");return {field:"rowHeight",row:r+1,expected:item,actual:{height,rule:actualRule},ok:actualRule===rule&&typeof height==="number"&&Number.isFinite(height)&&(rule===2?number(height,item.height):height>=item.height-1)};});
+  }
+  if(f.headerRowCount!==undefined)for(let r=0;r<baseline.rows;r++)field(table.Rows.Item(r+1),"HeadingFormat",r<f.headerRowCount,bool);
+  return {apply:()=>{for(const action of actions)action();},verify:()=>{const native=checks.map(fn=>fn()),fresh=wpsConnectorWppTableOoxml(table),xmlProof=core.verifiedTableLayoutXml(fresh?.xml,plan,false,true);return {ok:native.every(x=>x.ok)&&xmlProof.ok,native,xml:xmlProof};}};
+}
+function wpsConnectorWppFormatTableCellsVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=core.verifiedTableTargetStylePlan(input,"wpp");
+  const rev=wpsConnectorWppRevisionState();if(rev.trackChangesState||rev.revisionCount!==0)wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Cell formatting requires no tracked changes/revisions.");
+  const allFields={fontSize:11,bold:false,italic:false,alignment:"left"};
+  const inspect=()=>{
+    const snapshot=wpsConnectorWppStrictDocumentSnapshot(),table=snapshot.model.document.Tables.Item(plan.index);
+    if(!table||!snapshot.bounds[plan.index-1])wpsConnectorFail("PLAN_TABLE_TARGET_INVALID","Exact native table missing.");
+    const baseline=wpsConnectorWppStrictTableValues(table),[start,end]=snapshot.bounds[plan.index-1];
+    if(JSON.stringify(baseline.values)!==JSON.stringify(plan.expectedValues))wpsConnectorFail("PLAN_TABLE_TARGET_CHANGED","Full table baseline differs; no write.");
+    const xml=core.verifiedTableTargetXml(wpsConnectorWppTableOoxml(table)?.xml,plan);
+    const prepared=plan.positions.map(({r,c})=>{
+      const cell=baseline.cells.find(x=>x.row===r+1&&x.column===c+1),range=cell?.range,a=Number(wpsConnectorMember(range,"Start")),b=Number(wpsConnectorMember(range,"End"));
+      if(!range||!Number.isInteger(a)||!Number.isInteger(b)||a<start||b>end||a>=b)wpsConnectorFail("PLAN_TABLE_FORMAT_UNVERIFIABLE","Native cell boundary unavailable.");
+      return {r,c,range,a,b,actual:wpsConnectorWppStrictParagraphFields(range,allFields)};
+    });
+    for(let i=0;i<prepared.length;i++)for(let j=0;j<i;j++)if(prepared[i].a<prepared[j].b&&prepared[j].a<prepared[i].b)wpsConnectorFail("PLAN_TABLE_FORMAT_UNVERIFIABLE","Overlapping native cell ranges.");
+    return {snapshot,xml,prepared};
+  };
+  const before=inspect();let attempted=false;
+  try{
+    const font={...plan.format};delete font.alignment;const paragraph=plan.format.alignment===undefined?{}:{alignment:plan.format.alignment};
+    for(const item of before.prepared){
+      if(core.verifiedParagraphFormatsMatch(plan.format,item.actual))continue;
+      attempted=true;const a=wpsConnectorWppApplyFontFormatToRange(item.range,font),b=wpsConnectorWppApplyParagraphFormatToRange(item.range,paragraph);
+      if(a.rejected.length||b.rejected.length)throw Error("Native cell format setter rejected.");
+    }
+    const after=inspect(),results=after.prepared.map((item,i)=>({row:item.r+1,column:item.c+1,actual:item.actual,ok:core.verifiedParagraphFormatsMatch({...before.prepared[i].actual,...plan.format},item.actual)}));
+    const originalTextAndTableStructurePreserved=before.snapshot.raw===after.snapshot.raw&&JSON.stringify(before.snapshot.bounds)===JSON.stringify(after.snapshot.bounds);
+    const otherCellsAndLayoutPreserved=JSON.stringify(before.xml)===JSON.stringify(after.xml);
+    const ok=results.every(x=>x.ok)&&originalTextAndTableStructurePreserved&&otherCellsAndLayoutPreserved;
+    return {host:"wpp",tableIndex:plan.index,status:ok?"completed":"stopped",blocksOk:ok,changed:attempted,results,verification:{ok,status:ok?"passed":"mismatch",verifiedCells:results.filter(x=>x.ok).length,originalTextAndTableStructurePreserved,otherCellsAndLayoutPreserved},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"TABLE_CELL_FORMAT_UNVERIFIED",possiblyApplied:attempted,replay:false}}:{})};
+  }catch(error){return {host:"wpp",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"TABLE_CELL_FORMAT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+}
+function wpsConnectorWppFormatTableVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=core.verifiedTableStylePlan(input,"wpp");
+  if(input.operationScope?.mode==="selection")wpsConnectorFail("PLAN_SCOPE_MISMATCH","Strict native table formatting requires document scope.");
+  const rev=wpsConnectorWppRevisionState();if(rev.trackChangesState||rev.revisionCount!==0)wpsConnectorFail("PLAN_TABLE_VERIFY_UNAVAILABLE","Verified table formatting requires no tracked changes/revisions.");
+  const before=wpsConnectorWppStrictDocumentSnapshot(),table=before.model.document.Tables.Item(plan.index);
+  if(!table||!before.bounds[plan.index-1])wpsConnectorFail("PLAN_TABLE_TARGET_INVALID","Exact native table index missing.");
+  const baseline=wpsConnectorWppStrictTableValues(table);
+  if(JSON.stringify(baseline.values)!==JSON.stringify(plan.expectedValues))wpsConnectorFail("PLAN_TABLE_TARGET_CHANGED","Exact whole table values changed; nothing written.");
+  for(const c of baseline.cells)wpsConnectorWppStrictTableStyleFields(c,core.verifiedTableCellStyle(plan.format,c.row-1,c.column-1));
+  const layout=plan.advanced?wpsConnectorWppStrictReportLayout(table,baseline,plan):null;
+  let attempted=false;
+  try{
+    attempted=true;
+    // Existing native paragraph and font primitives, exact cell ranges only.
+    if(layout)layout.apply();
+    for(const c of baseline.cells){
+      const expected=core.verifiedTableCellStyle(plan.format,c.row-1,c.column-1),font={},pf={};if(expected.fontSize!==undefined)font.fontSize=expected.fontSize;if(expected.headerBold!==undefined)font.bold=expected.headerBold;if(expected.cellAlignment!==undefined)pf.alignment=expected.cellAlignment;
+      const a=wpsConnectorWppApplyFontFormatToRange(c.range,font),b=wpsConnectorWppApplyParagraphFormatToRange(c.range,pf);if(a.rejected.length||b.rejected.length)wpsConnectorFail("TABLE_FORMAT_UNVERIFIED","Native cell formatting setter rejected a field.");
+    }
+    const after=wpsConnectorWppStrictDocumentSnapshot(),actual=wpsConnectorWppStrictTableValues(after.model.document.Tables.Item(plan.index));
+    const result=actual.cells.map(c=>{const expected=core.verifiedTableCellStyle(plan.format,c.row-1,c.column-1),a=wpsConnectorWppStrictTableStyleFields(c,expected);return {row:c.row,column:c.column,ok:core.verifiedParagraphFormatsMatch(expected,a),actual:a};});
+    const unchanged=before.raw===after.raw&&JSON.stringify(before.bounds)===JSON.stringify(after.bounds)&&JSON.stringify(actual.values)===JSON.stringify(plan.expectedValues);
+    const layoutVerification=layout?.verify(),ok=unchanged&&result.every(x=>x.ok)&&(!layout||layoutVerification.ok);
+    return {host:"wpp",tableIndex:plan.index,status:ok?"completed":"stopped",blocksOk:ok,results:result,verification:{ok,status:ok?"passed":"mismatch",verifiedCells:result.filter(x=>x.ok).length,originalTextAndOtherTablesPreserved:unchanged,...(layout?{layout:layoutVerification}:{})},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"TABLE_FORMAT_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};
+  }catch(error){return {host:"wpp",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:error.code||"TABLE_FORMAT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false,...(error.details?.widthRepair?{widthRepair:error.details.widthRepair}:{})},timings:{totalMs:Date.now()-began}};}
+}
+// Exact ASCII digit font formatting across authorized main document body,
+// including table-cell paragraphs. Never changes text or Font.Name globally.
+function wpsConnectorWppFormatTextRangesVerified(input={}){
+  const began=Date.now(),fields={fontSize:"Size",bold:"Bold",italic:"Italic",underline:"Underline",fontNameAscii:"NameAscii",fontNameFarEast:"NameFarEast"},format=input.format,targets=input.targets;
+  const fail=(code,message,details={})=>wpsConnectorFail(code,message,{possiblyApplied:false,replay:false,...details});
+  if(input.operationScope?.mode==="selection"||!Array.isArray(targets)||!targets.length||targets.length>25||!format||typeof format!=="object"||Array.isArray(format)||!Object.keys(format).length||Object.entries(format).some(([k,v])=>!Object.hasOwn(fields,k)||(k==="fontSize"?!Number.isFinite(v)||v<6||v>72:["bold","italic","underline"].includes(k)?typeof v!=="boolean":typeof v!=="string"||!v.trim()||v!==v.trim()||v.length>100||/[\x00-\x1f]/.test(v))))fail("TEXT_FORMAT_ARGUMENT","Exact native ranges (1–25), no selection; supported explicit font size/bold/italic/underline/script font fields only.");
+  const plan=targets.map(t=>{const {nativeStart:a,nativeEnd:b,expectedText:text}=t||{};if(!Number.isInteger(a)||!Number.isInteger(b)||a<0||b<=a||typeof text!=="string"||!text.length||text.length>4000||b-a!==text.length||/[\x00-\x1f\x7f]/.test(text))fail("TEXT_FORMAT_ARGUMENT","Exact nonempty native range with matching UTF-16 text length and no structural control characters required.");return {a,b,text};}).sort((a,b)=>a.a-b.a);
+  if(plan.reduce((n,t)=>n+t.text.length,0)>8000||plan.some((t,i)=>i&&plan[i-1].b>t.a))fail("TEXT_FORMAT_ARGUMENT","Nonoverlapping native ranges and total <=8000 characters required.");
+  const rev=wpsConnectorWppRevisionState();if(rev.trackChangesState||rev.revisionCount!==0)fail("TEXT_FORMAT_UNAVAILABLE","No active tracking or revisions allowed.");
+  const before=wpsConnectorWppStrictDocumentSnapshot(),doc=before.model.document,guard=()=>!input.__wpsConnectorTarget?.documentKey||wpsConnectorScope().documentKey===input.__wpsConnectorTarget.documentKey;
+  const exact=(a,b,text)=>{const range=doc.Range(a,b);if(!range||wpsConnectorMember(range,"Start")!==a||wpsConnectorMember(range,"End")!==b||wpsConnectorMember(range,"Text")!==text)throw Error("Native exact range coordinates/text differ.");return range;};
+  const state=range=>{const font=wpsConnectorMember(range,"Font");if(!font)throw Error("Native font unavailable.");const result={};
+    for(const k of Object.keys(format)){const raw=wpsConnectorMember(font,fields[k]);let v=raw;
+      if(["bold","italic"].includes(k))v=raw===true||raw===-1||raw===1?true:raw===false||raw===0?false:null;
+      if(k==="fontSize"&&(!Number.isFinite(v)||v<1||v>1000)||k==="underline"&&(!Number.isInteger(v)||v<0||v>55)||["bold","italic"].includes(k)&&typeof v!=="boolean"||k.startsWith("fontName")&&(typeof v!=="string"||!v.trim()||v==="9999999"))throw Error("Native requested field mixed or unreadable: "+k);
+      result[k]=v;
+    }return {font,result};};
+  const pieces=[],matched=new Set();let total=0,lastEnd=-1;
+  try{
+    if(!guard()||typeof doc.Range!=="function")throw Error("Bound document/native Range unavailable.");
+    for(let i=1;i<=before.count;i++){
+      if(Date.now()-began>8000)throw Error("Native preflight budget exceeded.");
+      const range=doc.Paragraphs.Item(i)?.Range,a=wpsConnectorMember(range,"Start"),b=wpsConnectorMember(range,"End");if(!Number.isInteger(a)||!Number.isInteger(b)||b<a||a<lastEnd)throw Error("Native paragraph inventory unreadable or overlapping.");lastEnd=b;
+      const selected=plan.filter(t=>t.b>a&&t.a<b);if(!selected.length)continue;
+      const raw=wpsConnectorMember(range,"Text");if(typeof raw!=="string"||b-a!==raw.length||raw.length>4000||selected.some(t=>t.a<a||t.b>b||raw.slice(t.a-a,t.b-a)!==t.text||matched.has(t)))throw Error("Target crosses paragraph or native text offsets are ambiguous.");
+      exact(a,b,raw);total+=raw.length;if(total>12000)throw Error("Affected paragraphs exceed 12000 native characters.");
+      let cursor=a;const add=(start,end,text,target)=>{if(start===end)return;const baseline=state(exact(start,end,text)).result;pieces.push({a:start,b:end,text,target,baseline});};
+      for(const t of selected){add(cursor,t.a,raw.slice(cursor-a,t.a-a),false);add(t.a,t.b,t.text,true);matched.add(t);cursor=t.b;}
+      add(cursor,b,raw.slice(cursor-a),false);
+    }
+    if(matched.size!==plan.length||!guard())throw Error("At least one target is outside exact native main body paragraph coverage.");
+  }catch(e){fail("TEXT_FORMAT_PREFLIGHT_REFUSED",e.message+" Nothing written.");}
+  const eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b),expected=k=>k==="underline"?(format[k]?1:0):format[k],matches=value=>Object.keys(format).every(k=>k.startsWith("fontName")?String(value[k]).toLowerCase()===String(expected(k)).toLowerCase():k==="fontSize"?Math.abs(value[k]-expected(k))<=0.05:value[k]===expected(k));
+  let attempted=false,verified=0,failed=null;
+  try{for(const p of pieces.filter(x=>x.target)){
+      if(!guard())throw Error("Bound document changed.");const {font,result}=state(exact(p.a,p.b,p.text));if(!eq(result,p.baseline))throw Error("Native target format changed since preflight.");
+      if(!matches(result)){for(const [k,v] of Object.entries(format)){if(k.startsWith("fontName")?String(result[k]).toLowerCase()===v.toLowerCase():result[k]===expected(k))continue;attempted=true;font[fields[k]]=k==="bold"||k==="italic"?(v?-1:0):expected(k);}}
+      if(!matches(state(exact(p.a,p.b,p.text)).result))throw Error("Requested native font field readback differs.");verified++;
+    }}catch(e){failed={code:e.code||"TEXT_FORMAT_WRITE_UNVERIFIED",message:e.message,possiblyApplied:attempted,replay:false};}
+  try{
+    let complements=0,final=0;for(const p of pieces){const value=state(exact(p.a,p.b,p.text)).result;if(p.target?matches(value):eq(p.baseline,value)){if(p.target)final++;else complements++;}}
+    const after=wpsConnectorWppStrictDocumentSnapshot(),bodyPreserved=guard()&&before.raw===after.raw&&before.count===after.count&&JSON.stringify(before.bounds)===JSON.stringify(after.bounds),outside=pieces.length-plan.length,ok=!failed&&bodyPreserved&&complements===outside&&final===plan.length;
+    return {host:"wpp",status:ok?"completed":"stopped",blocksOk:ok,verification:{ok,status:ok?"passed":"mismatch",verifiedTargets:final,requestedTargets:plan.length,verifiedSameParagraphComplementRanges:complements,sameParagraphComplementRanges:outside,requestedFieldsVerified:Object.keys(format),originalTextAndTableBoundsPreserved:bodyPreserved,otherParagraphFormattingNotCovered:true,unrequestedFontFieldsNotCovered:true},timings:{totalMs:Date.now()-began},...(!ok?{failure:failed||{code:"TEXT_FORMAT_WRITE_UNVERIFIED",possiblyApplied:attempted,replay:false}}:{})};
+  }catch(e){return {host:"wpp",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown",verifiedTargets:verified},failure:{code:e.code||"TEXT_FORMAT_WRITE_UNVERIFIED",message:e.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+}
+function wpsConnectorWppFormatDigitFontVerified(input={}){
+  const began=Date.now(),fontName=input.fontName??"Times New Roman";
+  if(fontName!=="Times New Roman"||input.scope!=="bodyIncludingTables"||typeof input.expectedDocumentText!=="string"||!input.expectedDocumentText.length||input.expectedDocumentText.length>12000||input.operationScope?.mode==="selection")wpsConnectorFail("PLAN_DIGIT_FONT_ARGUMENT","Explicit bodyIncludingTables, complete exact expectedDocumentText <=12000 and Times New Roman required; no arbitrary text/range.");
+  const rev=wpsConnectorWppRevisionState();if(rev.trackChangesState||rev.revisionCount!==0)wpsConnectorFail("PLAN_DIGIT_FONT_UNVERIFIABLE","No tracked changes/revisions allowed.");
+  const before=wpsConnectorWppStrictDocumentSnapshot(),doc=before.model.document;
+  if(before.model.text!==input.expectedDocumentText||typeof doc.Range!=="function")wpsConnectorFail("PLAN_DIGIT_FONT_TARGET_CHANGED","Complete normalized document text does not match; no write.",{possiblyApplied:false});
+  const exactRange=(start,end,text)=>{
+    const range=doc.Range(start,end);
+    if(!range||Number(wpsConnectorMember(range,"Start"))!==start||Number(wpsConnectorMember(range,"End"))!==end||wpsConnectorMember(range,"Text")!==text)wpsConnectorFail("PLAN_DIGIT_FONT_RANGE_UNVERIFIABLE","Native digit/non-digit range coordinates/text cannot be proven.",{start,end,possiblyApplied:false});
+    return range;
+  };
+  const fontState=(range,text,digits)=>{
+    const font=wpsConnectorMember(range,"Font");if(!font)wpsConnectorFail("PLAN_DIGIT_FONT_UNVERIFIABLE","Native font object unavailable.");
+    const state={};
+    for(const key of ["NameAscii","NameFarEast","NameOther","NameBi","Name","Size","Bold","Italic","Underline","Color"]){
+      const value=wpsConnectorSafeGet(font,key);if((typeof value==="string"&&value.length>0)||(typeof value==="number"&&Number.isFinite(value))||typeof value==="boolean")state[key]=value;
+    }
+    const ascii=typeof state.NameAscii==="string"&&state.NameAscii.trim(),farEast=typeof state.NameFarEast==="string"&&state.NameFarEast.trim();
+    if((digits||/[\x20-\x7e]/.test(text))&&!ascii||/[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(text)&&!farEast||!digits&&!ascii&&!farEast)wpsConnectorFail("PLAN_DIGIT_FONT_UNVERIFIABLE","Required native ASCII/Far East font is mixed or unavailable; no silent font inference.",{digits});
+    return {font,state};
+  };
+  const runs=[];let coverage="",lastEnd=-1;
+  for(let i=1;i<=before.count;i++){
+    const range=doc.Paragraphs.Item(i)?.Range,raw=wpsConnectorMember(range,"Text"),start=Number(wpsConnectorMember(range,"Start")),end=Number(wpsConnectorMember(range,"End"));
+    if(typeof raw!=="string"||!Number.isInteger(start)||!Number.isInteger(end)||end<start||start<lastEnd)wpsConnectorFail("PLAN_DIGIT_FONT_UNVERIFIABLE","Native paragraph inventory bounds unavailable or overlap.",{paragraphIndex:i});
+    lastEnd=end;
+    const text=raw.replace(/[\r\n\x07]+$/,"");
+    if(/[\r\n\x07]/.test(text))wpsConnectorFail("PLAN_DIGIT_FONT_UNVERIFIABLE","Paragraph text contains unsupported interior structural markers.",{paragraphIndex:i});
+    coverage+=text;
+    for(const match of text.matchAll(/[0-9]+|[^0-9]+/g)){
+      const segment=match[0],offset=match.index,a=start+offset,b=a+segment.length,digits=/^[0-9]+$/.test(segment);
+      if(b>end)wpsConnectorFail("PLAN_DIGIT_FONT_RANGE_UNVERIFIABLE","Native paragraph text offsets exceed its range.",{paragraphIndex:i});
+      const run=exactRange(a,b,segment),native=fontState(run,segment,digits);
+      runs.push({start:a,end:b,text:segment,digits,baseline:native.state});if(runs.length>600)wpsConnectorFail("PLAN_DIGIT_FONT_UNVERIFIABLE","Body exceeds 600 exact native runs; split or use smaller document.");
+    }
+  }
+  if(coverage!==before.model.text.replace(/[\r\n\x07]/g,""))wpsConnectorFail("PLAN_DIGIT_FONT_UNVERIFIABLE","Native paragraph enumeration does not cover every visible character; no write.",{coverageLength:coverage.length,expectedLength:before.model.text.replace(/[\r\n\x07]/g,"").length});
+  const digitRuns=runs.filter(r=>r.digits),nonDigitRuns=runs.filter(r=>!r.digits);
+  const equal=(expected,actual)=>JSON.stringify(expected)===JSON.stringify(actual);
+  const digitOther=s=>Object.fromEntries(Object.entries(s).filter(([k])=>k!=="NameAscii"&&k!=="Name"));
+  const matchFont=s=>typeof s.NameAscii==="string"&&s.NameAscii.toLowerCase()===fontName.toLowerCase();
+  let attempted=false,verifiedRuns=0,verifiedDigits=0,failed=null;
+  try{
+    for(const r of digitRuns){
+      const range=exactRange(r.start,r.end,r.text),{font,state}=fontState(range,r.text,true);
+      if(!equal(state,r.baseline))throw Error("Native digit range font changed since preflight.");
+      if(!matchFont(state)){attempted=true;font.NameAscii=fontName;}
+      const current=fontState(exactRange(r.start,r.end,r.text),r.text,true).state;
+      if(!matchFont(current)||!equal(digitOther(current),digitOther(r.baseline)))throw Error("Native digit font readback differs or other font attributes changed.");
+      verifiedRuns++;verifiedDigits+=r.text.length;
+    }
+  }catch(error){failed={code:error.code||"DIGIT_FONT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false};}
+  try{
+    let nonDigitVerified=0;
+    for(const r of nonDigitRuns){const state=fontState(exactRange(r.start,r.end,r.text),r.text,false).state;if(equal(r.baseline,state))nonDigitVerified++;}
+    const after=wpsConnectorWppStrictDocumentSnapshot(),bodyPreserved=before.raw===after.raw&&before.count===after.count&&JSON.stringify(before.bounds)===JSON.stringify(after.bounds);
+    // Final whole targeted set catches a later adjacent-range spill.
+    let finalDigitRuns=0;for(const r of digitRuns){const state=fontState(exactRange(r.start,r.end,r.text),r.text,true).state;if(matchFont(state)&&equal(digitOther(state),digitOther(r.baseline)))finalDigitRuns++;}
+    const ok=!failed&&bodyPreserved&&nonDigitVerified===nonDigitRuns.length&&finalDigitRuns===digitRuns.length;
+    return {host:"wpp",scope:"bodyIncludingTables",status:ok?"completed":"stopped",blocksOk:ok,fontName,verification:{ok,status:ok?"passed":"mismatch",digitRuns:digitRuns.length,verifiedDigitRuns:finalDigitRuns,verifiedDigits,nonDigitRuns:nonDigitRuns.length,verifiedNonDigitRuns:nonDigitVerified,originalTextAndTablesPreserved:bodyPreserved,fontFieldsVerified:["NameAscii","NameFarEast","otherReadableNativeFontFields"],headersFootersNotCovered:true},timings:{totalMs:Date.now()-began},...(!ok?{failure:failed||{code:"DIGIT_FONT_UNVERIFIED",possiblyApplied:attempted,replay:false}}:{})};
+  }catch(error){return {host:"wpp",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown",verifiedDigitRuns:verifiedRuns},failure:{code:error.code||"DIGIT_FONT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+}
+function wpsConnectorWppFormatParagraphsVerified(input={}){
+  if(input.operationScope?.mode==="selection")wpsConnectorFail("PLAN_SCOPE_MISMATCH","Exact body formatting requires document scope.");
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=core.verifiedParagraphFormatPlan(input,"wpp");
+  const rev=wpsConnectorWppRevisionState();if(rev.trackChangesState||rev.revisionCount!==0)wpsConnectorFail("PLAN_DOCUMENT_FORMAT_UNVERIFIABLE","Verified formatting requires no tracked changes/revisions.");
+  const before=wpsConnectorWppStrictDocumentSnapshot(),prepared=[];
+  // Entire plan preflight, including native format property capability, before setters.
+  for(const target of plan.targets){
+    const range=wpsConnectorWppStrictParagraphTarget(before,target);
+    let expected={...plan.format},indentVerification=null;
+    if(expected.firstLineIndentChars!==undefined){
+      const pf=wpsConnectorMember(range,"ParagraphFormat"),native=wpsConnectorSafeGet(pf,"CharacterUnitFirstLineIndent");
+      if(typeof native==="number"&&Number.isFinite(native)&&Math.abs(native)<1000)indentVerification={unit:"nativeCharacters",requestedChars:expected.firstLineIndentChars};
+      else{
+        const size=expected.fontSize??wpsConnectorMember(wpsConnectorMember(range,"Font"),"Size");
+        if(typeof size!=="number"||!Number.isFinite(size)||size<6||size>72)wpsConnectorFail("PLAN_PARAGRAPH_FORMAT_UNVERIFIABLE","Character indent unavailable and actual font size cannot establish equivalent points.");
+        indentVerification={unit:"equivalentPoints",requestedChars:expected.firstLineIndentChars,fontSize:size,requestedPoints:expected.firstLineIndentChars*size};
+        expected.firstLineIndent=indentVerification.requestedPoints;delete expected.firstLineIndentChars;
+      }
+    }
+    const baseline=wpsConnectorWppStrictParagraphFields(range,expected);prepared.push({target,range,baseline,expected,indentVerification});
+  }
+
+  const results=[];let attempted=false;
+  try{
+    for(const {target,range,expected,indentVerification} of prepared){
+      const pf={},font={};for(const [k,v] of Object.entries(expected))(["fontSize","bold","italic"].includes(k)?font:pf)[k]=v;
+      attempted=true;
+      const a=wpsConnectorWppApplyParagraphFormatToRange(range,pf),b=wpsConnectorWppApplyFontFormatToRange(range,font);
+      if(a.rejected.length||b.rejected.length)wpsConnectorFail("PARAGRAPH_FORMAT_WRITE_FAILED","Native formatting setter rejected a field.",{index:target.index,rejected:[...a.rejected,...b.rejected]});
+      const actual=wpsConnectorWppStrictParagraphFields(range,expected),ok=core.verifiedParagraphFormatsMatch(expected,actual);
+      results.push({index:target.index,ok,actual,...(indentVerification?{indentVerification}:{})});
+      if(!ok)break;
+    }
+    const after=wpsConnectorWppStrictDocumentSnapshot(),unchanged=before.raw===after.raw&&before.count===after.count,tableUnchanged=JSON.stringify(before.bounds)===JSON.stringify(after.bounds);
+    const ok=results.length===plan.targets.length&&results.every(x=>x.ok)&&unchanged&&tableUnchanged;
+    return {host:"wpp",status:ok?"completed":"stopped",blocksOk:ok,results,verification:{ok,status:ok?"passed":"mismatch",expectedTargets:plan.targets.length,verifiedTargets:results.filter(x=>x.ok).length,originalTextPreserved:unchanged,tableStructurePreserved:tableUnchanged},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"PARAGRAPH_FORMAT_UNVERIFIED",possiblyApplied:attempted,replay:false}}:{})};
+  }catch(error){return {host:"wpp",status:"stopped",blocksOk:false,results,verification:{ok:false,status:"unknown"},failure:{code:error.code||"PARAGRAPH_FORMAT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
 }
 function wpsConnectorWppApplyParagraphFormatByIndexes(input = {}) {
   const started = Date.now();
@@ -4808,6 +6019,31 @@ function wpsConnectorWppListStyles() {
   }
   const builtIn = ["标题1", "标题2", "标题3", "正文", "项目符号", "编号列表", "Heading 1", "Heading 2", "Heading 3", "Normal"];
   return { host: "wpp", count: items.length, styles: items.filter((item) => item.name), builtIn };
+}
+function wpsConnectorWppApplyStyleVerified(input={}) {
+  const started=Date.now(),plan=globalThis.ConnectorIncremental.verifiedApplyStylePlan(input,"wpp");
+  const fail=(message,details={})=>wpsConnectorFail("PLAN_STYLE_UNVERIFIABLE",message,{...details,possiblyApplied:false});
+  const snapshot=()=>{
+    const state=wpsConnectorWppStrictDocumentSnapshot(),doc=state.model.document,track=wpsConnectorMember(doc,"TrackRevisions"),revisions=wpsConnectorMember(doc.Revisions,"Count");
+    if(![false,0].includes(track)||revisions!==0||state.count>500)fail("Complete native revision-free body with at most 500 paragraphs required.");
+    const styles=doc.Styles,count=wpsConnectorMember(styles,"Count");
+    if(!Number.isInteger(count)||count<1||count>1000||typeof styles.Item!=="function")fail("Native document style inventory unavailable.");
+    let chosen;try{chosen=styles.Item(plan.styleName);}catch{fail("Named style absent from native style inventory.");}
+    if(!chosen||wpsConnectorMember(chosen,"NameLocal")!==plan.styleName||wpsConnectorMember(chosen,"Type")!==1)fail("Only exact existing localized paragraph style (native Type=1) supported.");
+    const identities=[];for(let index=1;index<=state.count;index++){
+      const range=doc.Paragraphs.Item(index)?.Range,style=wpsConnectorMember(range,"Style"),name=typeof style==="string"?style:wpsConnectorMember(style,"NameLocal");
+      if(typeof name!=="string"||!name.length||name==="[object Object]")fail("Native paragraph style identity unreadable.",{index});identities.push(name);
+    }
+    return {...state,styleCount:count,identities};
+  };
+  const before=snapshot(),target=wpsConnectorWppStrictParagraphTarget(before,plan);
+  let attempted=false;
+  try{
+    if(before.identities[plan.offset]!==plan.styleName){attempted=true;target.Style=plan.styleName;}
+    const after=snapshot(),targetStyle=after.identities[plan.offset],otherStyles=before.identities.every((v,i)=>i===plan.offset||v===after.identities[i]);
+    const unchanged=before.raw===after.raw&&before.count===after.count&&JSON.stringify(before.bounds)===JSON.stringify(after.bounds),ok=targetStyle===plan.styleName&&otherStyles&&unchanged&&before.styleCount===after.styleCount;
+    return {host:"wpp",status:ok?"completed":"stopped",blocksOk:ok,index:plan.index,styleName:targetStyle,verification:{ok,status:ok?"passed":"mismatch",styleIdentityVerified:targetStyle===plan.styleName,otherParagraphStylesPreserved:otherStyles,originalTextAndTableBoundsPreserved:unchanged,styleInventoryCountPreserved:before.styleCount===after.styleCount,globalStyleDefinitionSetterCalled:false},timings:{totalMs:Date.now()-started},...(!ok?{failure:{code:"STYLE_VERIFY_MISMATCH",possiblyApplied:attempted,replay:false,message:"Native style or control snapshot differs; inspect before further action."}}:{})};
+  }catch(e){return {host:"wpp",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"STYLE_VERIFY_UNAVAILABLE",possiblyApplied:attempted,replay:false,message:e.message},timings:{totalMs:Date.now()-started}};}
 }
 function wpsConnectorWppApplyStyle(input = {}) {
   const styleName = String(input.styleName || "").trim();
@@ -6175,6 +7411,33 @@ function wpsConnectorWppDeleteTableColumns(input = {}) {
     try { table.Columns.Item(columnIndex).Delete(); } catch (error) { wpsConnectorFail("HOST_UNSUPPORTED", "WPS Writer failed to delete table columns.", { hostMessage: error.message }); }
   }
   return { host: "wpp", deletedColumns: count, tableIndex, columnIndex, ...wpsConnectorWppTableSize(table) };
+}
+function wpsConnectorWppMergeTableVerified(input={},merge){
+  const core=globalThis.ConnectorIncremental,plan=core.verifiedTableHorizontalMergePlan(input,"wpp"),rev=wpsConnectorWppRevisionState();
+  if(rev.trackChangesState||rev.revisionCount!==0)wpsConnectorFail("PLAN_TABLE_MERGE_UNVERIFIABLE","No tracked revisions permitted.");
+  const inspect=()=>{
+    const snapshot=wpsConnectorWppStrictDocumentSnapshot(),doc=snapshot.model.document,table=doc.Tables.Item(plan.index),[a,b]=snapshot.bounds[plan.index-1]||[],start=snapshot.model.contentStart,end=Number(wpsConnectorMember(snapshot.model.content,"End"));
+    if(!table||!Number.isInteger(a)||!Number.isInteger(b)||a<start||b<=a||b>end)wpsConnectorFail("PLAN_TABLE_MERGE_UNVERIFIABLE","Native exact table bounds unavailable.");
+    const xml=core.verifiedTableHorizontalMergeXml(wpsConnectorWppTableOoxml(table)?.xml,plan);
+    const nativeText=(s,e)=>{const r=doc.Range(s,e),v=wpsConnectorMember(r,"Text");return Number(wpsConnectorMember(r,"Start"))===s&&Number(wpsConnectorMember(r,"End"))===e&&typeof v==="string"?v:null;};
+    let prefix=null,suffix=null;try{prefix=nativeText(start,a);suffix=nativeText(b,end);}catch{}
+    if(prefix===null||suffix===null){if(end-start!==snapshot.raw.length)wpsConnectorFail("PLAN_TABLE_MERGE_UNVERIFIABLE","Body outside target native ranges unavailable.");prefix=snapshot.raw.slice(0,a-start);suffix=snapshot.raw.slice(b-start);}
+    const anchor=table.Cell(plan.row+1,plan.start+1),text=wpsConnectorMember(anchor?.Range,"Text");
+    if(typeof text!=="string"||text.replace(/\r?\x07$/,"").replace(/\r+$/,"")!==plan.expectedValues[plan.row][plan.start])wpsConnectorFail("PLAN_TABLE_TARGET_CHANGED","Native anchor text differs.");
+    if(!xml.merged&&JSON.stringify(wpsConnectorWppStrictTableValues(table).values)!==JSON.stringify(plan.expectedValues))wpsConnectorFail("PLAN_TABLE_TARGET_CHANGED","Native complete rectangular matrix differs.");
+    return {snapshot,table,anchor,xml,prefix,suffix,a,b};
+  };
+  const before=inspect();if(before.xml.merged===merge)return {host:"wpp",tableIndex:plan.index,merged:merge,changed:false,blocksOk:true,verification:{ok:true,status:"passed",nativeAndXmlGeometry:true,contentsPreserved:true,otherCellsAndBodyPreserved:true}};
+  const end=merge?before.table.Cell(plan.row+1,plan.end+1):null;
+  if(typeof before.anchor?.[merge?"Merge":"Split"]!=="function"||merge&&!end)wpsConnectorFail("PLAN_TABLE_MERGE_UNVERIFIABLE","Native exact merge/split unavailable; no write.");
+  try{
+    if(merge)before.anchor.Merge(end);else before.anchor.Split(1,plan.span);
+    const after=inspect(),delta=after.b-before.b;
+    const boundsOk=before.a===after.a&&before.snapshot.bounds.length===after.snapshot.bounds.length&&before.snapshot.bounds.every(([s,e],i)=>i===plan.index-1||JSON.stringify(after.snapshot.bounds[i])===JSON.stringify(i<plan.index-1?[s,e]:[s+delta,e+delta]));
+    const other=before.prefix===after.prefix&&before.suffix===after.suffix&&boundsOk&&JSON.stringify(before.xml.untouched)===JSON.stringify(after.xml.untouched)&&JSON.stringify(before.xml.layout)===JSON.stringify(after.xml.layout)&&before.xml.tableEnvelope===after.xml.tableEnvelope;
+    if(after.xml.merged!==merge||!other)throw Error("Native geometry, original body, other cells or table layout did not verify.");
+    return {host:"wpp",tableIndex:plan.index,merged:merge,changed:true,blocksOk:true,verification:{ok:true,status:"passed",nativeAndXmlGeometry:true,contentsPreserved:true,otherCellsAndBodyPreserved:true}};
+  }catch(e){return {host:"wpp",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"TABLE_MERGE_UNVERIFIED",message:e.message,possiblyApplied:true,replay:false}};}
 }
 function wpsConnectorWppMergeTableCells(input = {}) {
   const { table, tableIndex } = wpsConnectorWppTable(input);
@@ -7606,7 +8869,7 @@ function wpsConnectorWppReadTableStructure(input = {}) {
   const { table, tableIndex } = wpsConnectorWppTable(input);
   const size = wpsConnectorWppTableSize(table);
   const out = { host: "wpp", tableIndex, ...size };
-  if (input.includeMergedCells !== false) out.mergedCells = wpsConnectorWppReadMergedCells({ tableIndex }).mergedCells;
+  if (input.includeMergedCells !== false) {const merged=wpsConnectorWppReadMergedCells({tableIndex});out.mergedCells=merged.mergedCells;out.mergedCellsCoverage={complete:merged.complete,verified:merged.verified,readMethod:merged.readMethod,warnings:merged.warnings};}
   if (input.includeRowHeights) out.rowHeights = wpsConnectorWppReadRowHeights({ tableIndex }).rowHeights;
   if (input.includeColumnWidths) out.columnWidths = wpsConnectorWppReadColumnWidths({ tableIndex }).columnWidths;
   return out;
@@ -7739,6 +9002,224 @@ function wpsConnectorWppApplyImageFormat(shape, input = {}) {
   if (input.width !== undefined) { shape.Width = wpsConnectorPositiveNumber(input.width, "width"); applied.push("width"); }
   if (input.height !== undefined) { shape.Height = wpsConnectorPositiveNumber(input.height, "height"); applied.push("height"); }
   return applied;
+}
+function wpsConnectorWppStrictInlineImages(doc){
+  const collection=doc.InlineShapes,rawCount=wpsConnectorMember(collection,"Count"),count=Number(rawCount);
+  if(!collection||rawCount===undefined||rawCount===null||rawCount===""||!Number.isInteger(count)||count<0||count>100)wpsConnectorFail("PLAN_IMAGE_VERIFY_UNAVAILABLE","Native inline-picture collection unavailable or exceeds readback limit.");
+  const images=[];
+  for(let index=1;index<=count;index++){
+    const shape=collection.Item(index),range=shape?.Range,width=wpsConnectorMember(shape,"Width"),height=wpsConnectorMember(shape,"Height"),rawType=wpsConnectorMember(shape,"Type"),type=Number(rawType),start=Number(wpsConnectorMember(range,"Start")),end=Number(wpsConnectorMember(range,"End"));
+    if(!shape||!range||rawType===undefined||rawType===null||rawType===""||!Number.isInteger(type)||type<1||typeof width!=="number"||typeof height!=="number"||!Number.isFinite(width)||!Number.isFinite(height)||width<=0||height<=0||!Number.isInteger(start)||!Number.isInteger(end)||end<=start)wpsConnectorFail("PLAN_IMAGE_VERIFY_UNAVAILABLE","Inline image dimensions or native range unavailable.",{index});
+    const a=wpsConnectorSafeGet(shape,"LockAspectRatio"),lockAspectRatio=a===true||a===1||a===-1?true:a===false||a===0?false:null;
+    images.push({index,type,start,end,width,height,lockAspectRatio});
+  }return {collection,images};
+}
+function wpsConnectorWppReadImagesVerified(){
+  const {images}=wpsConnectorWppStrictInlineImages(wpsConnectorApp().ActiveDocument);
+  const pictures=images.filter(x=>x.type===3||x.type===4);return {host:"wpp",indexBase:1,images:pictures,scope:"inlinePicturesOnly",verification:{ok:true,status:"passed",count:pictures.length,inlineObjectsScanned:images.length}};
+}
+function wpsConnectorWppSetStrictImageDimensions(shape,format){
+  if(format.lockAspectRatio!==undefined)shape.LockAspectRatio=format.lockAspectRatio?-1:0;
+  if(format.width!==undefined)shape.Width=format.width;
+  if(format.height!==undefined)shape.Height=format.height;
+}
+// Native WPS FileSystem staging uses only server-validated supplied image bytes. The
+// native path never comes from the external caller; exactly one AddPicture route runs.
+const wpsConnectorHostImageMaterials=new Map();
+function wpsConnectorImageFsExists(fs,path){
+  const method=typeof fs.Exists==="function"?"Exists":typeof fs.existsSync==="function"?"existsSync":null;
+  if(!method)throw Error("Native FileSystem existence read unavailable.");const value=fs[method](path);if(value===true||value===-1||value===1)return true;if(value===false||value===0)return false;throw Error("Native FileSystem existence result unreadable.");
+}
+function wpsConnectorImageServerPathDiagnostic(input){
+  const out={nativeFileSystemAvailable:false,nativeSourceExists:null,nativeSourceReadBytes:null,nativeSourceLengthMatches:null};
+  try{const fs=wpsConnectorMember(wpsConnectorApp(),"FileSystem");if(!fs)return out;out.nativeFileSystemAvailable=true;
+    out.nativeSourceExists=wpsConnectorImageFsExists(fs,input.materialPath);
+    const expected=input.materialMeta?.byteLength;if(out.nativeSourceExists&&Number.isInteger(expected)&&expected>0&&expected<=2*1024*1024&&typeof fs.readAsBinaryString==="function"){
+      const raw=fs.readAsBinaryString(input.materialPath);if(typeof raw==="string"){out.nativeSourceReadBytes=raw.length;out.nativeSourceLengthMatches=raw.length===expected;}
+    }
+  }catch{out.nativeFileSystemDiagnosticIncomplete=true;}return out;
+}
+function wpsConnectorWppHostImageStage(input){
+  const limit=2*1024*1024,meta=input.materialMeta,base64=input.imageBase64;
+  if(typeof base64!=="string"||!base64.length||base64.length>Math.ceil(limit/3)*4||!(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/).test(base64)||!Number.isInteger(meta?.byteLength)||meta.byteLength<1||meta.byteLength>limit||!["png","jpg"].includes(meta.format)||typeof atob!=="function"||typeof btoa!=="function")wpsConnectorFail("PLAN_IMAGE_MATERIAL_INVALID","Host staging requires canonical server-validated bounded image bytes and native byte decoding.",{possiblyApplied:false});
+  let bytes;try{bytes=atob(base64);if(bytes.length!==meta.byteLength||btoa(bytes)!==base64||meta.format==="png"&&!bytes.startsWith("\x89PNG\r\n\x1a\n")||meta.format==="jpg"&&(!bytes.startsWith("\xff\xd8")||!bytes.endsWith("\xff\xd9")))throw Error();}catch{wpsConnectorFail("PLAN_IMAGE_MATERIAL_INVALID","Host staging byte decode differs from validated material metadata.",{possiblyApplied:false});}
+  const fs=wpsConnectorMember(wpsConnectorApp(),"FileSystem"),methods=["tmpdir","mkdtempSync","writeAsBinaryString","readAsBinaryString","unlinkSync","rmdirSync"];
+  if(!fs||methods.some(k=>typeof fs[k]!=="function")||typeof fs.Exists!=="function"&&typeof fs.existsSync!=="function")wpsConnectorFail("PLAN_IMAGE_VERIFY_UNAVAILABLE","Native WPS FileSystem temporary staging/readback/cleanup APIs unavailable; no document write.",{possiblyApplied:false});
+  if(wpsConnectorHostImageMaterials.size>=32)wpsConnectorFail("PLAN_IMAGE_VERIFY_UNAVAILABLE","Native temporary material capacity reached; inspect unresolved image operations first.",{possiblyApplied:false});
+  const id=meta.hostStageId;if(typeof id!=="string"||!(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i).test(id)||wpsConnectorHostImageMaterials.has(id))wpsConnectorFail("PLAN_IMAGE_VERIFY_UNAVAILABLE","Server-generated unique native staging identity unavailable or already retained; no write.",{possiblyApplied:false});
+  let root;try{root=fs.tmpdir();}catch{}
+  if(typeof root!=="string"||!(/^(?:\/[^\x00-\x1f]*|[A-Za-z]:[\\/][^\x00-\x1f]*)$/).test(root)||/(?:^|[\\/])\.{1,2}(?:$|[\\/])/.test(root)||root==="/"||/^[/\\]{2}/.test(root))wpsConnectorFail("PLAN_IMAGE_VERIFY_UNAVAILABLE","Native temporary directory path unavailable or unsafe; no document write.",{possiblyApplied:false});
+  const sep=/^[A-Za-z]:/.test(root)?"\\":"/",prefix=root.replace(/[\\/]+$/,"")+sep+"connector-suite-host-img-"+id;
+  let directory=null,path=null,creationBegan=false,unexpectedFile=false,byteDiagnostic={expectedByteLength:bytes.length,expectedSha256:meta.sha256};
+  const cleanup=()=>{
+    if(!directory||unexpectedFile)return false;
+    try{if(path&&wpsConnectorImageFsExists(fs,path))fs.unlinkSync(path);if(path&&wpsConnectorImageFsExists(fs,path))return false;
+      if(wpsConnectorImageFsExists(fs,directory)){if(typeof fs.readdirSync!=="function")return false;const entries=fs.readdirSync(directory);if(!Array.isArray(entries)||entries.length!==0)return false;fs.rmdirSync(directory);}if(wpsConnectorImageFsExists(fs,directory))return false;
+      wpsConnectorHostImageMaterials.delete(id);return true;
+    }catch{return false;}
+  };
+  try{
+    if(wpsConnectorImageFsExists(fs,prefix))throw Error("Native unique staging prefix already exists.");
+    creationBegan=true;const made=fs.mkdtempSync(prefix);
+    // Some implementations follow Node's prefix+random return, others create
+    // the exact path and return void. Only a newly created exact direct child
+    // of the native temp root is accepted; no guessed path or traversal.
+    if(typeof made==="string"&&made.startsWith(prefix)&&/^[A-Za-z0-9_-]{0,32}$/.test(made.slice(prefix.length))&&wpsConnectorImageFsExists(fs,made))directory=made;
+    else if((made===undefined||made===null||made===true||made===1||made===-1)&&wpsConnectorImageFsExists(fs,prefix))directory=prefix;
+    else throw Error("Native temporary directory creation result could not be proven.");
+    wpsConnectorHostImageMaterials.set(id,{directory,path:null});const candidate=directory+sep+"material."+meta.format;
+    if(wpsConnectorImageFsExists(fs,candidate)){unexpectedFile=true;throw Error("Native staged file unexpectedly exists.");}path=candidate;
+    wpsConnectorHostImageMaterials.set(id,{directory,path});const written=fs.writeAsBinaryString(path,bytes);
+    byteDiagnostic.nativeWriteResultType=written===null?"null":typeof written;if(typeof written==="boolean"||typeof written==="number"&&Number.isFinite(written))byteDiagnostic.nativeWriteResult=written;
+    const actual=fs.readAsBinaryString(path);byteDiagnostic.nativeReadResultType=actual===null?"null":Array.isArray(actual)?"array":ArrayBuffer.isView(actual)?"typedArray":actual instanceof ArrayBuffer?"arrayBuffer":typeof actual;
+    byteDiagnostic.nativeStagedFileExists=wpsConnectorImageFsExists(fs,path);
+    // Real Mac WPS build20 readAsBinaryString returns signed-byte extensions
+    // (PNG 0x89 -> UTF-16 0xff89), not a raw 8-bit JS string. Accept only
+    // exact expected bytes OR their exact signed-eight-bit extension. Never
+    // mask arbitrary high bits or decode unknown encodings.
+    let stringBytesMatch=false,signedExtensionCount=0,firstSignedExtensionIndex=null;
+    if(typeof actual==="string"||Array.isArray(actual)||ArrayBuffer.isView(actual)||actual instanceof ArrayBuffer){const array=actual instanceof ArrayBuffer?new Uint8Array(actual):actual,n=typeof array==="string"||Array.isArray(array)?array.length:array.length??array.byteLength;byteDiagnostic.nativeReadLength=Number.isInteger(n)?n:null;
+      if(Number.isInteger(n)){const unit=i=>typeof array==="string"?array.charCodeAt(i):Number.isInteger(array[i])?array[i]:null;let mismatch=0,compareLimit=Math.min(bytes.length,n);
+        while(mismatch<compareLimit){const expected=bytes.charCodeAt(mismatch),read=unit(mismatch);if(read===expected){mismatch++;continue;}
+          if(typeof actual==="string"&&expected>=0x80&&read===(0xff00|expected)){if(firstSignedExtensionIndex===null)firstSignedExtensionIndex=mismatch;signedExtensionCount++;mismatch++;continue;}break;}
+        if(mismatch<compareLimit||n!==bytes.length)byteDiagnostic.firstMismatch={index:mismatch,expectedCodeUnit:mismatch<bytes.length?bytes.charCodeAt(mismatch):null,actualCodeUnit:mismatch<n?unit(mismatch):null};
+        stringBytesMatch=typeof actual==="string"&&n===bytes.length&&mismatch===n;
+      }}
+    byteDiagnostic.nativeSignedExtensionCount=signedExtensionCount;byteDiagnostic.firstSignedExtensionIndex=firstSignedExtensionIndex;
+    if(!byteDiagnostic.nativeStagedFileExists||!stringBytesMatch)throw Error("Native staged image bytes do not exactly match.");
+    return {source:path,id,cleanup,proof:{nativeHostTemp:true,hostTempByteLength:actual.length,hostTempBytesMatch:true,nativeReadEncoding:signedExtensionCount?"signed8BitExtension":"exact8Bit",nativeSignedExtensionCount:signedExtensionCount,firstSignedExtensionIndex,hostTempMaterialId:id,hostTempDirectoryModeVerified:false}};
+  }catch(e){
+    const cleaned=directory?cleanup():!creationBegan;if(!cleaned&&creationBegan&&!wpsConnectorHostImageMaterials.has(id))wpsConnectorHostImageMaterials.set(id,{directory,path,unprovenDirectory:true});
+    wpsConnectorFail("PLAN_IMAGE_VERIFY_UNAVAILABLE","Native temporary image staging or exact byte readback failed; no document write.",{reason:["Native unique staging prefix already exists.","Native temporary directory creation result could not be proven.","Native staged file unexpectedly exists.","Native staged image bytes do not exactly match."].includes(e.message)?e.message:"native_filesystem_error",possiblyApplied:false,hostTempMaterialId:id,hostTempCleanup:cleaned?"cleaned_or_not_created":"retained_unproven",byteDiagnostic});
+  }
+}
+function wpsConnectorWppInsertImageVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,format=core.verifiedImageDimensions(input);
+  const presentation=input.materialPresentation??"nativePath",hostTemp=presentation==="hostTemp";
+  if(input.location!=="DocumentEnd"||input.operationScope?.mode==="selection"||!["nativePath","fileUri","hostTemp"].includes(presentation)||hostTemp&&(input.materialPath!==undefined||typeof input.imageBase64!=="string")||!hostTemp&&(typeof input.materialPath!=="string"||!/[\/\\]connector-suite-img-[^/\\]+[\/\\][0-9a-f-]+\.(png|jpg)$/i.test(input.materialPath)||input.imageBase64!==undefined)||!/^[a-f0-9]{64}$/.test(input.materialMeta?.sha256||""))wpsConnectorFail("PLAN_IMAGE_MATERIAL_INVALID","Verified insertion requires server-validated image bytes and DocumentEnd. No arbitrary path/URL.",{possiblyApplied:false});
+  if(input.diagnosticOnly!==undefined){
+    if(input.diagnosticOnly!==true||!hostTemp)wpsConnectorFail("PLAN_IMAGE_MATERIAL_INVALID","diagnosticOnly:true requires explicit hostTemp; no document write.",{possiblyApplied:false});
+    if(input.__wpsConnectorTarget?.documentKey&&wpsConnectorScope().documentKey!==input.__wpsConnectorTarget.documentKey)wpsConnectorFail("PLAN_IMAGE_VERIFY_UNAVAILABLE","Bound document identity changed; no document write.",{possiblyApplied:false});
+    const stage=wpsConnectorWppHostImageStage(input),cleaned=stage.cleanup();
+    return {host:"wpp",diagnosticOnly:true,inserted:false,status:cleaned?"completed":"stopped",blocksOk:cleaned,verification:{ok:cleaned,status:cleaned?"passed":"mismatch",documentWritten:false,nativeHostTempBytesMatch:true,embedded:false},diagnostics:{...stage.proof,hostTempCleanup:cleaned?"cleaned":"cleanup_unverified"},timings:{totalMs:Date.now()-began},...(!cleaned?{failure:{code:"IMAGE_MATERIAL_CLEANUP_UNVERIFIED",possiblyApplied:false,replay:false}}:{})};
+  }
+  const rev=wpsConnectorWppRevisionState();if(rev.trackChangesState||rev.revisionCount!==0)wpsConnectorFail("PLAN_IMAGE_VERIFY_UNAVAILABLE","Verified image insertion requires no tracked changes.");
+  const before=wpsConnectorWppStrictDocumentSnapshot(),doc=before.model.document,old=wpsConnectorWppStrictInlineImages(doc);
+  const start=before.model.contentStart,end=Number(wpsConnectorMember(before.model.content,"End"));
+  const refuse=(reason,details={})=>wpsConnectorFail("PLAN_IMAGE_VERIFY_UNAVAILABLE","Native document-end image insertion unavailable; no write.",{reason,contentLength:before.raw.length,nativeStart:start,nativeEnd:end,tableCount:before.bounds.length,possiblyApplied:false,...details});
+  if(!Number.isInteger(start)||!Number.isInteger(end)||end<=start||typeof doc.Range!=="function")refuse("native_document_bounds");
+  let at=null,target=null;
+  // Prefer the last paragraph mark. If the host's table range includes that
+  // mark, use only an exact native collapse at document End, never inside it.
+  for(const candidate of [end-1,end]){
+    if(before.bounds.some(([a,b])=>candidate>=a&&candidate<b))continue;
+    try{const r=doc.Range(candidate,candidate);if(Number(wpsConnectorMember(r,"Start"))===candidate&&Number(wpsConnectorMember(r,"End"))===candidate){at=candidate;target=r;break;}}catch{}
+  }
+  if(!target)refuse("collapsed_boundary_inside_table",{lastTableEnd:before.bounds.at(-1)?.[1]??null});
+  const nativeText=(from,to)=>{
+    const range=doc.Range(from,to);
+    if(!range||Number(wpsConnectorMember(range,"Start"))!==from||Number(wpsConnectorMember(range,"End"))!==to)return null;
+    const text=wpsConnectorMember(range,"Text");return typeof text==="string"?text:null;
+  };
+  const canonical=v=>v.replace(/\r\n/g,"\r");
+  let terminalMark=null;try{terminalMark=nativeText(end-1,end);}catch{}
+  const rawOffsetProof=end-start===before.raw.length&&before.raw.endsWith("\r");
+  const nativeTerminalProof=terminalMark!==null&&canonical(terminalMark)==="\r";
+  // In a document containing a table, native positions need not equal the
+  // raw Content.Text length. Require the native terminal paragraph mark,
+  // exact collapse and outside-table bounds rather than guessing offset.
+  if(terminalMark!==null?!nativeTerminalProof:!rawOffsetProof)refuse("terminal_paragraph_mark",{at,nativeTerminalMarkRead:terminalMark!==null,rawOffsetProof});
+  let pictureCollection=old.collection,route="Document.InlineShapes.AddPicture";
+  if(typeof pictureCollection.AddPicture!=="function"){
+    // The documented Range.InlineShapes collection is a scoped alternative
+    // when the document collection does not expose its AddPicture method.
+    // Use the same native embedding arguments and exact collapsed Range.
+    try{pictureCollection=wpsConnectorMember(target,"InlineShapes");}catch{}
+    route="Range.InlineShapes.AddPicture";
+    if(!pictureCollection||typeof pictureCollection.AddPicture!=="function")refuse("inline_add_picture_unavailable",{at});
+  }
+  // Exactly one explicitly chosen native representation for the trusted,
+  // locally staged file; never try both automatically after a void return.
+  if(presentation==="fileUri"&&!input.materialPath.startsWith("/"))refuse("unsupported_material_presentation");
+  const floatingCount=()=>{try{const collection=doc.Shapes,n=wpsConnectorMember(collection,"Count");return collection&&Number.isInteger(n)&&n>=0?n:null;}catch{return null;}};
+  const floatingBefore=floatingCount();
+  const guard=()=>!input.__wpsConnectorTarget?.documentKey||wpsConnectorScope().documentKey===input.__wpsConnectorTarget.documentKey;
+  if(hostTemp&&(floatingBefore===null||!guard()))refuse("native_floating_inventory_or_document_unavailable");
+  const stage=hostTemp?wpsConnectorWppHostImageStage(input):null;
+  const source=stage?stage.source:presentation==="fileUri"?"file://"+input.materialPath.split("/").map(encodeURIComponent).join("/"):input.materialPath;
+  const materialProof=stage?stage.proof:wpsConnectorImageServerPathDiagnostic(input);
+  const materialDiagnostics=(verified=false)=>({...materialProof,...(stage?{hostTempCleanup:verified?(stage.cleanup()?"cleaned":"cleanup_unverified"):"retained_unknown"}:{})});
+  if(stage){try{
+    const current=wpsConnectorWppStrictDocumentSnapshot(),inventory=wpsConnectorWppStrictInlineImages(doc);
+    if(!guard()||current.raw!==before.raw||current.count!==before.count||JSON.stringify(current.bounds)!==JSON.stringify(before.bounds)||JSON.stringify(inventory.images)!==JSON.stringify(old.images)||floatingCount()!==floatingBefore)throw Error();
+    const fresh=doc.Range(at,at);if(Number(wpsConnectorMember(fresh,"Start"))!==at||Number(wpsConnectorMember(fresh,"End"))!==at)throw Error();target=fresh;
+    if(route==="Range.InlineShapes.AddPicture"){pictureCollection=wpsConnectorMember(target,"InlineShapes");if(!pictureCollection||typeof pictureCollection.AddPicture!=="function")throw Error();}
+  }catch{wpsConnectorFail("PLAN_IMAGE_VERIFY_UNAVAILABLE","Native document/anchor changed during host temporary staging; no document write.",{possiblyApplied:false,...materialDiagnostics(true)});}}
+  let attempted=false;
+  try{
+    attempted=true;const returned=pictureCollection.AddPicture(source,false,true,target);
+    // Some native bridges return void even after mutating the document.
+    // Only the exact +1 inline inventory and anchor can establish an object;
+    // do not trust a returned proxy nor size an unrelated preexisting image.
+    const inserted= wpsConnectorWppStrictInlineImages(doc),candidate=inserted.images.at(-1),floatingAfter=floatingCount();
+    const inventoryOk=inserted.images.length===old.images.length+1&&JSON.stringify(inserted.images.slice(0,-1))===JSON.stringify(old.images)&&candidate?.type===3&&candidate.start>=at&&candidate.start<=at+1&&before.bounds.every(([,b])=>candidate.start>=b)&&candidate.end>candidate.start&&(floatingBefore===null||floatingAfter===floatingBefore);
+    if(!inventoryOk){
+      const observed=wpsConnectorWppStrictDocumentSnapshot(),rawUnchanged=observed.raw===before.raw,tableBoundsUnchanged=JSON.stringify(observed.bounds)===JSON.stringify(before.bounds);
+      const diagnostics={...materialDiagnostics(),nativeReturnedObject:!!returned,materialPresentation:presentation,inlineBefore:old.images.length,inlineAfter:inserted.images.length,floatingBefore,floatingAfter,rawUnchanged,tableBoundsUnchanged,observedNoChange:inserted.images.length===old.images.length&&JSON.stringify(inserted.images)===JSON.stringify(old.images)&&rawUnchanged&&tableBoundsUnchanged&&floatingBefore!==null&&floatingAfter===floatingBefore};
+      return {host:"wpp",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"IMAGE_INSERT_UNVERIFIED",message:"Native AddPicture did not prove exactly one newly embedded inline picture at the requested anchor; inspect, never replay automatically.",possiblyApplied:true,replay:false},diagnostics,timings:{totalMs:Date.now()-began}};
+    }
+    const shape=inserted.collection.Item(candidate.index);
+    if(!shape)wpsConnectorFail("IMAGE_INSERT_UNVERIFIED","New native inline object proxy unavailable.");
+    wpsConnectorWppSetStrictImageDimensions(shape,format);
+    const after=wpsConnectorWppStrictDocumentSnapshot(),now=wpsConnectorWppStrictInlineImages(after.model.document),image=now.images.at(-1);
+    const otherImagesPreserved=now.images.length===old.images.length+1&&JSON.stringify(old.images)===JSON.stringify(now.images.slice(0,-1));
+    const tablePreserved=JSON.stringify(before.bounds)===JSON.stringify(after.bounds);
+    const nativeEnd=Number(wpsConnectorMember(after.model.content,"End"));
+    const pos=image&&image.start>=at&&image.start<=at+1&&image.end>image.start&&image.end<=nativeEnd&&before.bounds.every(([,b])=>image.start>=b);
+    const outside=image&&nativeEnd-start===after.raw.length?after.raw.slice(0,image.start-start)+after.raw.slice(image.end-start):null;
+    const oldOriginal=after.raw===before.raw||outside===before.raw||outside===before.raw+"\r";
+    let prefix=null,suffix=null;
+    if(pos)try{prefix=nativeText(start,image.start);suffix=nativeText(image.end,nativeEnd);}catch{}
+    const nativeRangesChecked=prefix!==null&&suffix!==null;
+    const sameOriginal=(actual,old)=>actual===old||actual===old+"\r"||actual+"\r"===old;
+    // Remove only the host's known image object marker from the full raw
+    // body, at most one new marker; do not normalize ordinary body text.
+    const fullBefore=canonical(before.raw),fullAfter=canonical(after.raw);
+    const fullRawPreserved=sameOriginal(fullAfter,fullBefore)||
+      (fullAfter.length>=fullBefore.length&&[...fullAfter].filter(c=>c==="\x01").length===[...fullBefore].filter(c=>c==="\x01").length+1&&sameOriginal(fullAfter.replace(/\x01(?=\r*$)/,""),fullBefore));
+    const nativeOriginal=nativeRangesChecked&&sameOriginal(canonical(prefix+suffix),fullBefore)&&/^\r*$/.test(canonical(suffix))&&fullRawPreserved;
+    // Real Mac WPS build21 represents a native inline Picture object as a
+    // literal "/" in Content.Text. A slash is ordinary text everywhere
+    // else. Accept it only when exactly one newly embedded, one-character
+    // native object owns the exact terminal insertion point, and the
+    // native outside ranges concatenate to the complete original text.
+    // Never globally replace slashes or accept an unconstrained text diff.
+    let markerRangeText=null;
+    const finalFloatingCount=floatingCount();
+    const exactTerminalObject=otherImagesPreserved&&tablePreserved&&image?.type===3&&image.start===at&&image.end===at+1&&candidate.start===image.start&&candidate.end===image.end&&at===end-1&&nativeEnd===end+1&&before.count===after.count&&floatingBefore!==null&&floatingAfter===floatingBefore&&finalFloatingCount===floatingBefore;
+    if(exactTerminalObject&&nativeRangesChecked)try{markerRangeText=nativeText(image.start,image.end);}catch{}
+    const slashObjectMarkerProof=!!(exactTerminalObject&&nativeRangesChecked&&nativeTerminalProof&&canonical(suffix)===canonical(terminalMark)&&canonical(prefix+suffix)===fullBefore&&fullAfter===canonical(prefix)+"/"+canonical(suffix)&&["/","\x01"].includes(markerRangeText));
+    const originalTextPreserved=nativeRangesChecked?(nativeOriginal||slashObjectMarkerProof):(rawOffsetProof&&oldOriginal);
+    const dimensionsVerified=!!image&&core.verifiedImageDimensionsMatch(format,image);
+    const embedded=image?.type===3;const ok=guard()&&otherImagesPreserved&&tablePreserved&&pos&&originalTextPreserved&&dimensionsVerified&&embedded;
+    return {host:"wpp",status:ok?"completed":"stopped",blocksOk:ok,image,materialDigest:input.materialMeta.sha256,scope:"inlineOnly",verification:{ok,status:ok?"passed":"mismatch",positionVerified:!!pos,dimensionsVerified,embedded,originalTextPreserved,otherImagesPreserved,floatingImagesNotCovered:true,otherTablesPreserved:tablePreserved,boundaryProof:nativeRangesChecked?"native_ranges":"exact_raw_offsets",nativeRoute:route,materialPresentation:presentation,nativeReturnedObject:!!returned,boundaryDiagnostics:{oldContentLength:before.raw.length,newContentLength:after.raw.length,oldNativeEnd:end,newNativeEnd:nativeEnd,tableCount:before.bounds.length,nativeTerminalProof,nativeRangesChecked,slashObjectMarkerProof,markerRangeVerified:slashObjectMarkerProof,finalFloatingCount}},diagnostics:materialDiagnostics(ok),timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"IMAGE_INSERT_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};
+  }catch(error){return {host:"wpp",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:error.code||"IMAGE_INSERT_UNVERIFIED",message:stage?"Native host-staged image insertion outcome unverified; inspect, no replay.":error.message,possiblyApplied:attempted,replay:false},diagnostics:materialDiagnostics(),timings:{totalMs:Date.now()-began}};}
+}
+function wpsConnectorWppFormatImageVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,format=core.verifiedImageDimensions(input),expected=input.expected;
+  if(input.operationScope?.mode==="selection"||!Object.keys(format).length||!expected||!Number.isInteger(expected.index)||expected.index<1||!Number.isInteger(expected.start)||!Number.isInteger(expected.end)||!Number.isFinite(expected.width)||!Number.isFinite(expected.height))wpsConnectorFail("PLAN_IMAGE_TARGET_INVALID","Explicit readback image index, range and dimensions required.");
+  const rev=wpsConnectorWppRevisionState();if(rev.trackChangesState||rev.revisionCount!==0)wpsConnectorFail("PLAN_IMAGE_VERIFY_UNAVAILABLE","Verified resize requires no tracked changes.");
+  const before=wpsConnectorWppStrictDocumentSnapshot(),old=wpsConnectorWppStrictInlineImages(before.model.document),target=old.images[expected.index-1];
+  if(!target||target.type!==3||target.start!==expected.start||target.end!==expected.end||!core.verifiedImageDimensionsMatch({width:expected.width,height:expected.height},target)||format.lockAspectRatio!==undefined&&target.lockAspectRatio===null)wpsConnectorFail("PLAN_IMAGE_TARGET_CHANGED","Exact native picture identity or requested property not proven.");
+  let attempted=false;
+  try{
+    attempted=true;wpsConnectorWppSetStrictImageDimensions(old.collection.Item(expected.index),format);
+    const after=wpsConnectorWppStrictDocumentSnapshot(),now=wpsConnectorWppStrictInlineImages(after.model.document),image=now.images[expected.index-1];
+    const otherImagesPreserved=now.images.length===old.images.length&&JSON.stringify(now.images.filter(x=>x.index!==expected.index))===JSON.stringify(old.images.filter(x=>x.index!==expected.index));
+    const unchanged=before.raw===after.raw&&JSON.stringify(before.bounds)===JSON.stringify(after.bounds),dimensionsVerified=image&&image.start===target.start&&image.end===target.end&&core.verifiedImageDimensionsMatch(format,image);
+    const ok=!!(otherImagesPreserved&&unchanged&&dimensionsVerified);
+    return {host:"wpp",status:ok?"completed":"stopped",blocksOk:ok,image,scope:"inlineOnly",verification:{ok,status:ok?"passed":"mismatch",dimensionsVerified:!!dimensionsVerified,originalTextAndTablesPreserved:unchanged,otherImagesPreserved,floatingImagesNotCovered:true},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"IMAGE_FORMAT_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};
+  }catch(error){return {host:"wpp",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:error.code||"IMAGE_FORMAT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
 }
 function wpsConnectorWppInsertImage(input = {}) {
   wpsConnectorApplyOperationScope(input);
@@ -7900,6 +9381,29 @@ function wpsConnectorWppFindComment(input = {}) {
     if (wpsConnectorWppStableCommentId(comment, i) === id || String(wpsConnectorMember(comment, "ID") || i) === id) return { comments, comment, index: i, count };
   }
   wpsConnectorFail("COMMENT_NOT_FOUND", `Comment not found: ${id}`, { commentId: id, commentCount: count });
+}
+function wpsConnectorWppAddCommentsVerified(input={}){
+  const items=input.items,fail=(m,possiblyApplied=false)=>wpsConnectorFail("COMMENT_UNVERIFIED",m,{possiblyApplied});
+  if(!Array.isArray(items)||!items.length||items.length>20||items.some(x=>!x||!Number.isInteger(x.nativeStart)||!Number.isInteger(x.nativeEnd)||x.nativeStart<0||x.nativeEnd<=x.nativeStart||typeof x.expectedText!=="string"||!x.expectedText||x.expectedText.length>1000||typeof x.text!=="string"||!x.text.trim()||x.text.length>1000||Object.keys(x).some(k=>!["nativeStart","nativeEnd","expectedText","text"].includes(k))))fail("1–20 exact native ranges, expected text and comments required.");
+  if(items.some((x,i)=>items.some((y,j)=>i!==j&&x.nativeStart<y.nativeEnd&&y.nativeStart<x.nativeEnd)))fail("Comment targets overlap.");
+  const before=wpsConnectorWppStrictDocumentSnapshot(),doc=before.model.document,comments=doc.Comments;
+  if(!comments||typeof comments.Add!=="function"||typeof doc.Range!=="function")fail("Native comment insertion unavailable.");
+  const inventory=()=>{
+    const count=wpsConnectorMember(comments,"Count");if(!Number.isInteger(count)||count<0||count>200)throw Error("Native comments inventory unavailable or exceeds 200.");
+    return Array.from({length:count},(_,i)=>{const c=comments.Item(i+1),scope=wpsConnectorMember(c,"Scope"),start=wpsConnectorMember(scope,"Start"),end=wpsConnectorMember(scope,"End"),raw=wpsConnectorMember(wpsConnectorMember(c,"Range"),"Text"),anchor=wpsConnectorMember(scope,"Text");if(!Number.isInteger(start)||!Number.isInteger(end)||end<=start||typeof raw!=="string"||typeof anchor!=="string")throw Error("Native comment anchor/content unavailable.");return {id:String(wpsConnectorMember(c,"ID")||""),start,end,anchor:wpsConnectorWppNormalizeRangeText(anchor),text:raw.replace(/\r+$/,"")};});
+  };
+  let baseline;try{baseline=inventory();}catch{fail("Complete native comment baseline unavailable.");}
+  const targets=items.map(x=>{const range=doc.Range(x.nativeStart,x.nativeEnd);if(Number(wpsConnectorMember(range,"Start"))!==x.nativeStart||Number(wpsConnectorMember(range,"End"))!==x.nativeEnd||wpsConnectorWppNormalizeRangeText(wpsConnectorMember(range,"Text"))!==x.expectedText)fail("Exact native comment anchor changed.");if(baseline.some(c=>c.start===x.nativeStart&&c.end===x.nativeEnd&&c.text===x.text))fail("Identical comment already exists at target.");return {x,range};});
+  const results=[];let attempted=false,previous=baseline;
+  try{for(const {x,range} of targets){
+    attempted=true;comments.Add(range,x.text);const after=inventory();
+    const matches=after.filter(c=>c.start===x.nativeStart&&c.end===x.nativeEnd&&c.anchor===x.expectedText&&c.text===x.text);
+    if(after.length!==previous.length+1||matches.length!==1||JSON.stringify(after.filter(c=>c!==matches[0]))!==JSON.stringify(previous))throw Error("Native new comment count, content or anchor mismatch.");
+    previous=after;results.push({nativeStart:x.nativeStart,nativeEnd:x.nativeEnd,verified:true});
+  }
+  const final=wpsConnectorWppStrictDocumentSnapshot(),ok=before.raw===final.raw&&JSON.stringify(before.bounds)===JSON.stringify(final.bounds);
+  return {host:"wpp",status:ok?"completed":"stopped",blocksOk:ok,results,verification:{ok,status:ok?"passed":"mismatch",verifiedComments:results.length,originalTextAndTablesPreserved:ok,previousCommentsPreserved:true},...(!ok?{failure:{code:"COMMENT_UNVERIFIED",possiblyApplied:attempted,replay:false}}:{})};
+  }catch(e){return {host:"wpp",status:"stopped",blocksOk:false,results,verification:{ok:false,status:"unknown",verifiedComments:results.length},failure:{code:"COMMENT_UNVERIFIED",message:e.message,possiblyApplied:attempted,replay:false}};}
 }
 function wpsConnectorWppAddCommentResolved(input = {}, resolved) {
   const text = String(input.text || "").trim();
@@ -8320,6 +9824,33 @@ function wpsConnectorWppPlainParagraphSnapshot(model) {
   if(!Number.isInteger(count)||count!==paragraphs.length)wpsConnectorFail("PLAN_PARAGRAPH_VERIFY_UNAVAILABLE","Native paragraph count differs from body snapshot.");
   return {paragraphs,count,start,end};
 }
+function wpsConnectorWppInsertParagraphsAtAnchorVerified(input={}) {
+  const started=Date.now(),plan=globalThis.ConnectorIncremental.verifiedAnchorParagraphPlan(input,"wpp");
+  const snapshot=()=>{
+    const model=wpsConnectorWppTextModel(),doc=model.document,track=wpsConnectorMember(doc,"TrackRevisions"),revisions=wpsConnectorMember(doc.Revisions,"Count"),tables=wpsConnectorMember(doc.Tables,"Count");
+    if(![false,0].includes(track)||revisions!==0||tables!==0)wpsConnectorFail("PLAN_ANCHOR_UNVERIFIABLE","Native plain document with no tables or revisions required; nothing written.");
+    const plain=wpsConnectorWppPlainParagraphSnapshot(model);
+    if(plain.count>2000||model.raw.length>200000||plain.paragraphs.some(p=>/[\x00-\x08\x0a-\x1f]/.test(p)))wpsConnectorFail("PLAN_ANCHOR_UNVERIFIABLE","Plain body exceeds native snapshot limit or contains structural control characters; no write.");
+    return {...plain,doc};
+  };
+  const before=snapshot(),anchor=before.paragraphs[plan.offset];
+  if(anchor!==plan.expectedText)wpsConnectorFail("PLAN_ANCHOR_CHANGED","Exact native anchor index/text changed; nothing written.");
+  const index=plan.index,doc=before.doc,range=doc.Paragraphs.Item(index)?.Range,start=wpsConnectorMember(range,"Start"),end=wpsConnectorMember(range,"End"),raw=wpsConnectorMember(range,"Text");
+  const expectedStart=before.start+before.paragraphs.slice(0,plan.offset).reduce((n,p)=>n+p.length+1,0);
+  if(start!==expectedStart||end!==expectedStart+anchor.length+1||raw!==anchor+"\r")wpsConnectorFail("PLAN_ANCHOR_UNVERIFIABLE","Native anchor bounds and terminal paragraph mark not proven; nothing written.");
+  const terminal=plan.position==="after"&&index===before.count,position=plan.position==="before"?start:terminal?end-1:end;
+  const mark=doc.Range(end-1,end);
+  if(wpsConnectorMember(mark,"Start")!==end-1||wpsConnectorMember(mark,"End")!==end||wpsConnectorMember(mark,"Text")!=="\r")wpsConnectorFail("PLAN_ANCHOR_UNVERIFIABLE","Native paragraph separator not proven; no write.");
+  const target=doc.Range(position,position),text=terminal?"\r"+plan.items.join("\r"):plan.items.join("\r")+"\r";
+  if(wpsConnectorMember(target,"Start")!==position||wpsConnectorMember(target,"End")!==position||typeof target.InsertBefore!=="function")wpsConnectorFail("PLAN_ANCHOR_UNVERIFIABLE","Native empty absolute insertion range unavailable; no write.");
+  const offset=plan.offset+(plan.position==="after"?1:0),expected=before.paragraphs.slice(0,offset).concat(plan.items,before.paragraphs.slice(offset));
+  if(expected.length>2000||expected.join("\r").length+1>200000)wpsConnectorFail("PLAN_ANCHOR_UNVERIFIABLE","Expected body exceeds verification budget; no write.");
+  try{
+    target.InsertBefore(text);
+    const actual=snapshot(),ok=actual.count===expected.length&&actual.paragraphs.every((p,i)=>p===expected[i]);
+    return {host:"wpp",status:ok?"completed":"stopped",blocksOk:ok,verification:{ok,status:ok?"passed":"mismatch",anchorIndex:index,position:plan.position,paragraphsBefore:before.count,paragraphsAfter:actual.count,expectedInsertedParagraphs:plan.items.length,positionVerified:ok,originalParagraphSequencePreserved:ok,plainBodyNoTablesOrRevisions:true},timings:{totalMs:Date.now()-started},...(!ok?{failure:{code:"INSERT_POSITION_OR_PARAGRAPH_MISMATCH",possiblyApplied:true,replay:false,message:"Native paragraph sequence differs; inspect, never replay."}}:{})};
+  }catch(e){return {host:"wpp",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown",positionVerified:false},failure:{code:"INSERT_VERIFY_UNAVAILABLE",possiblyApplied:true,replay:false,message:e.message},timings:{totalMs:Date.now()-started}};}
+}
 function wpsConnectorWppInsertIndependentParagraphs(input,started) {
   const items=wpsConnectorWppExplicitParagraphs(input),location=input.insertLocation;
   if(!["DocumentStart","DocumentEnd"].includes(location))wpsConnectorFail("PLAN_INVALID_LOCATION","Explicit paragraph arrays require DocumentStart or DocumentEnd.");
@@ -8509,19 +10040,26 @@ const WPS_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
   "et.delete_sheet_overlays": (input) => wpsConnectorEtDeleteSheetOverlays(input),
   "et.list_worksheets": (input) => wpsConnectorEtListWorksheets(input),
   "et.add_worksheet": (input) => wpsConnectorEtAddWorksheet(input),
+  "et.set_gridlines": (input) => wpsConnectorEtSetGridlines(input),
+  "et.set_worksheet_visibility": (input) => wpsConnectorEtSetWorksheetVisibility(input),
   "et.rename_worksheet": (input) => wpsConnectorEtRenameWorksheet(input),
+  "et.rename_worksheet_verified": (input) => wpsConnectorEtRenameWorksheetVerified(input),
   "et.delete_worksheet": (input) => wpsConnectorEtDeleteWorksheet(input),
   "et.read_range": (input) => wpsConnectorEtReadRange(input),
   "et.read_used_range": (input) => wpsConnectorEtReadUsedRange(input),
   "et.write_range": (input) => wpsConnectorEtWriteRange(input),
   "et.format_range": (input) => wpsConnectorEtFormatRange(input),
   "et.format_range_batch": (input) => wpsConnectorEtFormatRangeBatch(input),
+  "et.merge_cells_verified": (input) => wpsConnectorEtMergeVerified(input,true),
+  "et.unmerge_cells_verified": (input) => wpsConnectorEtMergeVerified(input,false),
   "et.merge_cells": (input) => wpsConnectorEtMergeCells(input),
   "et.unmerge_cells": (input) => wpsConnectorEtUnmergeCells(input),
   "et.read_merged_cells": (input) => wpsConnectorEtReadMergedCells(input),
   "et.clear_range": (input) => wpsConnectorEtClearRange(input),
   "et.insert_range": (input) => wpsConnectorEtInsertRange(input),
+  "et.insert_columns_verified": (input) => wpsConnectorEtInsertColumnsVerified(input),
   "et.delete_range": (input) => wpsConnectorEtDeleteRange(input),
+  "et.row_outline_verified": (input) => wpsConnectorEtRowOutlineVerified(input),
   "et.group_rows": (input) => wpsConnectorEtApplyRowOutline(input, "group"),
   "et.ungroup_rows": (input) => wpsConnectorEtApplyRowOutline(input, "ungroup"),
   "et.read_row_outline": (input) => wpsConnectorEtReadRowOutline(input),
@@ -8531,14 +10069,23 @@ const WPS_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
   "et.write_blocks": (input) => wpsConnectorEtWriteBlocks(input),
   "et.save_workbook": (input) => wpsConnectorEtSaveWorkbook(input),
   "et.create_chart": (input) => wpsConnectorEtCreateChart(input),
+  "et.create_chart_verified": (input) => wpsConnectorEtCreateChartVerified(input),
+  "et.list_charts_verified": (input) => wpsConnectorEtListChartsVerified(input),
+  "et.insert_picture_verified": (input) => wpsConnectorEtPictureVerified(input,true),
+  "et.format_picture_verified": (input) => wpsConnectorEtPictureVerified(input,false),
+  "et.read_pictures_verified": (input) => wpsConnectorEtReadPicturesVerified(input),
   "et.insert_picture": (input) => wpsConnectorEtInsertPicture(input),
+  "et.insert_shape_verified": (input) => wpsConnectorEtInsertShapeVerified(input),
   "et.insert_shape": (input) => wpsConnectorEtInsertShape(input),
   "et.freeze_panes": (input) => wpsConnectorEtFreezePanes(input),
+  "et.freeze_panes_verified": (input) => wpsConnectorEtFreezePanesVerified(input),
   "et.set_tab_color": (input) => wpsConnectorEtSetTabColor(input),
+  "et.set_tab_color_verified": (input) => wpsConnectorEtSetTabColorVerified(input),
   "wpp.read_selection": (input) => wpsConnectorWppSelection(input),
   "wpp.read_document_identity": (input) => wpsConnectorWppDocumentIdentity(input),
   "wpp.read_document_text": (input) => wpsConnectorWppReadDocumentText(input),
   "wpp.select_range": (input) => wpsConnectorWppSelectRange(input),
+  "wpp.navigate_verified": (input) => wpsConnectorWppNavigateVerified(input),
   "wpp.select_paragraph": (input) => wpsConnectorWppSelectParagraph(input),
   "wpp.select_current_paragraph": (input) => wpsConnectorWppSelectCurrentParagraph(input),
   "wpp.get_selection_range": (input) => wpsConnectorWppGetSelectionRange(input),
@@ -8552,6 +10099,7 @@ const WPS_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
   "wpp.replace_paragraph": (input) => wpsConnectorWppReplaceParagraph(input),
   "wpp.replace_current_paragraph": (input) => wpsConnectorWppReplaceCurrentParagraph(input),
   "wpp.replace_block": (input) => wpsConnectorWppReplaceBlock(input),
+  "wpp.insert_paragraphs_at_anchor_verified": (input) => wpsConnectorWppInsertParagraphsAtAnchorVerified(input),
   "wpp.insert_after_paragraph": (input) => wpsConnectorWppInsertTextAtParagraph(input, "after"),
   "wpp.insert_before_paragraph": (input) => wpsConnectorWppInsertTextAtParagraph(input, "before"),
   "wpp.insert_table_after_paragraph": (input) => wpsConnectorWppInsertTableAtParagraph(input, "after"),
@@ -8561,12 +10109,24 @@ const WPS_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
   "wpp.apply_text_format": (input) => wpsConnectorWppApplyTextFormat(input),
   "wpp.read_paragraph_format": (input) => wpsConnectorWppReadParagraphFormat(input),
   "wpp.apply_paragraph_format_by_indexes": (input) => wpsConnectorWppApplyParagraphFormatByIndexes(input),
+  "wpp.format_paragraphs_verified": (input) => wpsConnectorWppFormatParagraphsVerified(input),
+  "wpp.format_text_ranges_verified": (input) => wpsConnectorWppFormatTextRangesVerified(input),
+  "wpp.format_digit_font_verified": (input) => wpsConnectorWppFormatDigitFontVerified(input),
+  "wpp.insert_table_verified": (input) => wpsConnectorWppInsertTableVerified(input),
+  "wpp.format_table_cells_verified": (input) => wpsConnectorWppFormatTableCellsVerified(input),
+  "wpp.inspect_table_widths_verified": (input) => wpsConnectorWppInspectTableWidthsVerified(input),
+  "wpp.set_table_alignment_verified": (input) => wpsConnectorWppSetTableAlignmentVerified(input),
+  "wpp.repair_table_widths_verified": (input) => wpsConnectorWppRepairTableWidthsVerified(input),
+  "wpp.format_table_verified": (input) => wpsConnectorWppFormatTableVerified(input),
   "wpp.copy_paragraph_format": (input) => wpsConnectorWppCopyParagraphFormat(input),
   "wpp.copy_selected_paragraph_format_to_indexes": (input) => wpsConnectorWppCopySelectedParagraphFormatToIndexes(input),
   "wpp.compare_paragraph_format": (input) => wpsConnectorWppCompareParagraphFormat(input),
   "wpp.list_tables": (input) => wpsConnectorWppListTables(input),
   "wpp.select_table": (input) => wpsConnectorWppSelectTable(input),
   "wpp.replace_table_values": (input) => wpsConnectorWppReplaceTableValues(input),
+  "wpp.replace_table_values_verified": (input) => wpsConnectorWppReplaceTableValuesVerified(input),
+  "wpp.insert_table_axes_verified": (input) => wpsConnectorWppInsertTableAxesVerified(input),
+  "wpp.insert_table_at_anchor_verified": (input) => wpsConnectorWppInsertTableAtAnchorVerified(input),
   "wpp.ensure_table_sync_anchor": (input) => wpsConnectorWppEnsureTableSyncAnchor(input),
   "wpp.resolve_table_sync_anchor": (input) => wpsConnectorWppResolveTableSyncAnchor(input),
   "wpp.read_table": (input) => wpsConnectorWppReadTable(input),
@@ -8576,6 +10136,8 @@ const WPS_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
   "wpp.delete_table_rows": (input) => wpsConnectorWppDeleteTableRows(input),
   "wpp.insert_table_columns": (input) => wpsConnectorWppInsertTableColumns(input),
   "wpp.delete_table_columns": (input) => wpsConnectorWppDeleteTableColumns(input),
+  "wpp.merge_table_cells_verified": (input) => wpsConnectorWppMergeTableVerified(input,true),
+  "wpp.unmerge_table_cells_verified": (input) => wpsConnectorWppMergeTableVerified(input,false),
   "wpp.merge_table_cells": (input) => wpsConnectorWppMergeTableCells(input),
   "wpp.format_table": (input) => wpsConnectorWppFormatTable(input),
   "wpp.format_table_range": (input) => wpsConnectorWppFormatTableRange(input),
@@ -8602,12 +10164,16 @@ const WPS_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
   "wpp.apply_merged_cells": (input) => wpsConnectorWppApplyMergedCells(input),
   "wpp.unmerge_table_cells": (input) => wpsConnectorWppUnmergeTableCells(input),
   "wpp.insert_image": (input) => wpsConnectorWppInsertImage(input),
+  "wpp.insert_image_verified": (input) => wpsConnectorWppInsertImageVerified(input),
+  "wpp.read_images_verified": () => wpsConnectorWppReadImagesVerified(),
+  "wpp.format_image_verified": (input) => wpsConnectorWppFormatImageVerified(input),
   "wpp.read_images": (input) => wpsConnectorWppReadImages(input),
   "wpp.format_image": (input) => wpsConnectorWppFormatImage(input),
   "wpp.delete_image": (input) => wpsConnectorWppDeleteImage(input),
   "wpp.add_comment": (input) => wpsConnectorWppAddComment(input),
   "wpp.add_comment_by_text": (input) => wpsConnectorWppAddCommentByText(input),
   "wpp.add_comments_batch": (input) => wpsConnectorWppAddCommentsBatch(input),
+  "wpp.add_comments_verified": (input) => wpsConnectorWppAddCommentsVerified(input),
   "wpp.read_comments": (input) => wpsConnectorWppReadComments(input),
   "wpp.delete_comment": (input) => wpsConnectorWppDeleteComment(input),
   "wpp.set_track_changes": (input) => wpsConnectorWppSetTrackChanges(input),
@@ -8617,6 +10183,7 @@ const WPS_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
   "wpp.accept_all_revisions": (input) => wpsConnectorWppAcceptAllRevisions(input),
   "wpp.reject_all_revisions": (input) => wpsConnectorWppRejectAllRevisions(input),
   "wpp.list_styles": (input) => wpsConnectorWppListStyles(input),
+  "wpp.apply_style_verified": (input) => wpsConnectorWppApplyStyleVerified(input),
   "wpp.apply_style": (input) => wpsConnectorWppApplyStyle(input),
   "wpp.insert_page_break": (input) => wpsConnectorWppInsertPageBreak(input),
   "wpp.insert_paragraph_break": (input) => wpsConnectorWppInsertParagraphBreak(input),
@@ -8641,10 +10208,13 @@ const WPS_CONNECTOR_ET_SHEET_NAME_REQUIRED_TOOLS = new Set([
   "et.format_range",
   "et.format_range_batch",
   "et.clear_range",
+  "et.merge_cells_verified",
+  "et.unmerge_cells_verified",
   "et.merge_cells",
   "et.unmerge_cells",
   "et.insert_range",
   "et.delete_range",
+  "et.row_outline_verified",
   "et.group_rows",
   "et.ungroup_rows",
   "et.insert_picture",
@@ -8695,10 +10265,34 @@ function wpsConnectorEtSheetNameGate(tool, input) {
     { tool, activeSheetName, availableSheets, missing },
   );
 }
+function wpsConnectorBoundedExternalReadGuard(tool,input){
+  if(input.__externalBoundedRead!==true)return;
+  const fail=(message)=>wpsConnectorFail("READ_BUDGET_EXCEEDED",message,{possiblyApplied:false});
+  if(tool.startsWith("et.")){
+    const sheet=wpsConnectorSheet(input);
+    if(wpsConnectorMember(sheet,"Name")!==input.sheetName)fail("Exact native worksheet identity unavailable.");
+    if(tool==="et.inspect_sheet_overlays"){
+      for(const property of ["Shapes","Comments"]){const c=wpsConnectorMember(sheet,property),n=wpsConnectorMember(c,"Count");if(c&&(!Number.isInteger(n)||n>500))fail("Native overlay collection exceeds bounded read limit.");}
+    }
+    return;
+  }
+  if(!tool.startsWith("wpp."))return;
+  const doc=wpsConnectorApp().ActiveDocument;if(!doc)fail("Native document missing.");
+  if(input.tableIndex!==undefined){
+    const {table}=wpsConnectorWppTable(input),size=wpsConnectorWppTableSize(table);
+    if(!Number.isInteger(size.rowCount)||!Number.isInteger(size.columnCount)||size.rowCount<1||size.columnCount<1||size.rowCount>200||size.columnCount>50||size.rowCount*size.columnCount>1000)fail("Native table exceeds external read budget, use a bounded supported document.");
+    if(["wpp.read_table_format","wpp.read_table_cell_styles","wpp.read_table_format_range"].includes(tool)&&!input.summaryOnly&&!input.cells&&!input.startRow&&size.rowCount*size.columnCount>200)fail("Full format read exceeds 200 cells; specify an explicit sample/rectangle.");
+  }
+  if(tool==="wpp.read_comments"||tool==="wpp.read_revisions"){const name=tool.endsWith("comments")?"Comments":"Revisions",n=wpsConnectorMember(wpsConnectorMember(doc,name),"Count");if(!Number.isInteger(n)||n<0||n>200)fail("Native review collection unavailable or exceeds 200.");}
+  if(tool==="wpp.find_block"||tool==="wpp.compare_paragraph_format"){
+    const count=wpsConnectorMember(doc.Paragraphs,"Count"),raw=wpsConnectorMember(doc.Content,"Text");if(!Number.isInteger(count)||count>2000||typeof raw!=="string"||raw.length>200000)fail("Native document search/compare exceeds external read budget.");
+  }
+}
 async function wpsConnectorExecute(command) {
   const handler = WPS_CONNECTOR_TOOL_HANDLERS[command.toolName];
   const input = command.input || {};
   wpsConnectorEtSheetNameGate(command.toolName, input);
+  wpsConnectorBoundedExternalReadGuard(command.toolName,input);
   if (input.executionMode === "incremental" && command.toolName === "wpp.replace_text_batch") {
     const engine = globalThis.ConnectorIncremental;
     if (!engine) wpsConnectorFail("PLAN_RUNTIME_MISSING", "Incremental runtime not loaded; reopen the add-in.");
@@ -8724,20 +10318,22 @@ async function wpsConnectorExecute(command) {
       if (!target?.documentKey || scope.host !== "et" || scope.documentKey !== target.documentKey) wpsConnectorFail("COMMAND_TARGET_MISMATCH", "Active WPS workbook changed; stopped without switching documents.");
     };
     const normalized = { ...input, forceText: undefined, blocks: wpsConnectorEtNormalizeBlocks(input) };
+    const batchYield=engine.createNativeBatchYield();
     return engine.execute({
-      input: normalized, host: "et", guard, onProgress: p=>{engine.report(p);command.__incrementalProgressReporter?.(p);},
-      preflight: blocks => {
-        const r = wpsConnectorEtWriteBlocksVerified({ ...normalized, blocks, continueOnError:false, overwriteConfirmed:false, treatLeadingEqualsAsFormula:false, verifyAfterBatch: true }, { preflightOnly: true });
+      input: normalized, host: "et", guard, preflightChunked:true, preflightBudgetMs:40000, yieldStep:batchYield, budgetMs:normalized.blocks.every(wpsConnectorEtIsAxisOnly)?40000:undefined, onProgress: p=>{engine.report(p);command.__incrementalProgressReporter?.(p);},
+      preflight: (blocks,stage) => {
+        if(blocks.length===1&&wpsConnectorEtIsAxisOnly(blocks[0]))return wpsConnectorEtAxisCheckpoint(blocks[0],undefined,stage,guard);
+        const r = wpsConnectorEtWriteBlocksVerified({ ...normalized, blocks, continueOnError:false, overwriteConfirmed:false, treatLeadingEqualsAsFormula:false, verifyAfterBatch: true }, { preflightOnly: true, progress:stage });
         return r.ok ? r : { ok: false, failure: r.results?.find(x => x.error && !x.skipped)?.error || r.results?.[0]?.error };
       },
-      apply: (block, snapshot) => wpsConnectorEtWriteBlocksVerified({ ...normalized, blocks: [block], continueOnError:false, overwriteConfirmed:false, treatLeadingEqualsAsFormula:false, verifyAfterBatch: true }, { expectedSnapshots: [snapshot] }),
+      apply: (block, snapshot,stage) => wpsConnectorEtIsAxisOnly(block)?wpsConnectorEtAxisCheckpoint(block,snapshot,stage,guard):wpsConnectorEtWriteBlocksVerified({ ...normalized, blocks: [block], continueOnError:false, overwriteConfirmed:false, treatLeadingEqualsAsFormula:false, verifyAfterBatch: true }, { expectedSnapshots: [snapshot] }),
       finalCheck: async (blocks, assertTarget) => {
         const failures=[];
         await assertTarget();
         let recalculated=0;
         const checkedSheets=new Set();
         for (const b of blocks) {
-          await engine.yieldUI(); await assertTarget();
+          await batchYield(); await assertTarget();
           const scope=wpsConnectorRange({sheetName:b.sheetName,address:b.address});
           if(!checkedSheets.has(b.sheetName)){
             try { if(typeof scope.sheet.Calculate==="function"){scope.sheet.Calculate();checkedSheets.add(b.sheetName);recalculated++;} }catch{}
@@ -8797,10 +10393,10 @@ async function wpsConnectorPollSession(sessionId, waitMs = 0) {
   wpsConnectorPollStats.wakeLatencyMsMax = Math.max(wpsConnectorPollStats.wakeLatencyMsMax, wakeLatencyMs);
   const identity = { sessionId, executionId: json.command.executionId, documentKey: json.command.target?.documentKey || json.command.input?.__wpsConnectorTarget?.documentKey, toolName: json.command.toolName };
   let heartbeatBusy = false;
-  let incrementalProgress = null, lastProgressSent = 0;
+  let incrementalProgress = null, lastProgressSent = 0, progressSequence=0;
   const sendIncrementalProgress = (progress) => {
-    incrementalProgress = progress;
-    if (Date.now() - lastProgressSent < 500 && progress.phase === "writing") return;
+    const previous=incrementalProgress;progress={...progress,sequence:++progressSequence};incrementalProgress = progress;
+    if (Date.now() - lastProgressSent < 500 && progress.phase === "writing" && progress.stage===previous?.stage) return;
     lastProgressSent = Date.now();
     void wpsConnectorRequest("/api/commands/" + json.command.commandId + "/heartbeat", { method: "POST", body: JSON.stringify({ ...identity, activeCommandId: json.command.commandId, progress }) }).catch(() => {});
   };
@@ -8819,7 +10415,8 @@ async function wpsConnectorPollSession(sessionId, waitMs = 0) {
   } catch (error) {
     const details = wpsConnectorErrorDetails(error, json.command.toolName);
     details.details = { ...(details.details || {}), sessionId, toolName: json.command.toolName, requestedArgs: json.command.input || {}, hostMessage: details.details?.hostMessage || error?.message || String(error) };
-    receipt = { ...identity, ok: false, error: details };
+    const redactor=globalThis.ConnectorIncremental?.redactImageDiagnostic;
+    receipt = { ...identity, ok: false, error:typeof redactor==="function"?redactor(details,json.command.input):{code:details.code,phase:details.phase,message:"Native operation failed; diagnostic payload withheld."} };
   } finally {
     clearInterval(heartbeatTimer);
     delete json.command.__incrementalProgressReporter;

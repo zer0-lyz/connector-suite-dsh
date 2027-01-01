@@ -328,6 +328,11 @@ export const tools = [
     },
   },
   {
+    name:"excel.create_named_range_verified",
+    description:"Create one exact hidden workbook anchor named OCSYNC_* for an explicitly authorized local worksheet range <=2,000 cells. No reuse, rename, overwrite, external formula, or delete. Verify native named item range/visibility, target data/formulas, and unchanged bounded workbook and local-name inventory.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},address:{type:"string"},anchorName:{type:"string",pattern:"^OCSYNC_[A-Za-z0-9_]{1,48}$"}},required:["sheetName","address","anchorName"],additionalProperties:false},
+  },
+  {
     name: "excel.ensure_named_range_anchor",
     description: "Create or reuse a hidden workbook name for an Excel range so future syncs use a stable source anchor instead of a raw address.",
     inputSchema: {
@@ -344,13 +349,14 @@ export const tools = [
   },
   {
     name: "excel.select_range",
-    description: "Activate a worksheet and select an Excel range so the user can jump to a registered data source.",
+    description: "Explicit worksheet/range navigation: verifySelection:true requires exact sheetName and reads actual active worksheet and selected range. No content write.",
     inputSchema: {
       type: "object",
       properties: {
         sessionId: { type: "string" },
         sheetName: { type: "string" },
         address: { type: "string" },
+        verifySelection:{type:"boolean"},
       },
       required: ["address"],
       additionalProperties: false,
@@ -430,6 +436,11 @@ export const tools = [
     },
   },
   {
+    name: "excel.save_workbook",
+    description: "Explicitly save the already-saved, writable current Excel workbook (ExcelApi 1.11) and read back native dirty state plus exact document identity. Never Save As an unnamed workbook. Requires confirmSave:true; edit-save authorization for MCP. No automatic replay after an uncertain receipt.",
+    inputSchema: {type:"object",properties:{sessionId:{type:"string"},confirmSave:{type:"boolean",const:true}},required:["confirmSave"],additionalProperties:false},
+  },
+  {
     name: "excel.read_selection",
     description: "Read the current Excel selection from an active Excel session.",
     inputSchema: {
@@ -466,6 +477,41 @@ export const tools = [
       },
       additionalProperties: false,
     },
+  },
+  {
+    name:"excel.freeze_panes_verified",
+    description:"Set exact currently active worksheet freeze rows/columns with real native before/after state. Explicit zeros both clear. Does not auto activate another sheet, no content changes.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},rows:{type:"integer",minimum:0,maximum:200},columns:{type:"integer",minimum:0,maximum:100}},required:["sheetName","rows","columns"],additionalProperties:false},
+  },
+  {
+    name:"excel.set_tab_color_verified",
+    description:"Set exact named worksheet tab color #RRGGBB, or null clears. Real before/after tab inventory of all worksheets, no data/formula changes.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},color:{type:["string","null"]}},required:["sheetName","color"],additionalProperties:false},
+  },
+  {
+    name: "excel.set_gridlines",
+    description: "Show or hide worksheet default gridlines only, not cell borders. Explicit sheetName and boolean showGridlines. Native Worksheet.showGridlines (ExcelApi 1.8), no sheet activation, verifies current and resulting state.",
+    inputSchema: {type:"object",properties:{sessionId:{type:"string"},documentKey:{type:"string"},bindingId:{type:"string"},sheetName:{type:"string"},showGridlines:{type:"boolean"}},required:["sheetName","showGridlines"],additionalProperties:false},
+  },
+  {
+    name: "excel.set_worksheet_visibility",
+    description: "Hide or restore one explicitly named ordinary worksheet without deleting or changing its data/formulas. Requires exact sheetName and boolean visible. Last visible sheet, system and VeryHidden are refused. Native inventory before and after verifies target and all other worksheet states. No implicit activation, no force.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},documentKey:{type:"string"},bindingId:{type:"string"},sheetName:{type:"string"},visible:{type:"boolean"}},required:["sheetName","visible"],additionalProperties:false},
+  },
+  {
+    name:"excel.create_chart_verified",
+    description:"Create one native linked column/bar/line/pie chart from local sourceRange (header row, first column categories, 1–8 numeric data series; pie one). Exact sheetName, unique name, title, chartType, sourceRange and single-cell anchor outside source required. No external references, no deletion, no retry if unverified; actual native linked categories and values checked.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},documentKey:{type:"string"},bindingId:{type:"string"},sheetName:{type:"string"},name:{type:"string"},title:{type:"string"},chartType:{type:"string",enum:["column","bar","line","pie"]},sourceRange:{type:"string"},anchor:{type:"string"},width:{type:"number",minimum:100,maximum:1000},height:{type:"number",minimum:100,maximum:1000}},required:["sheetName","name","title","chartType","sourceRange","anchor"],additionalProperties:false},
+  },
+  {
+    name:"excel.list_charts_verified",
+    description:"List all charts on exact named worksheet with actual native linked series references, chart type and title. Fails closed if inventory unavailable; no write.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},documentKey:{type:"string"},bindingId:{type:"string"},sheetName:{type:"string"}},required:["sheetName"],additionalProperties:false},
+  },
+  {
+    name:"excel.rename_worksheet_verified",
+    description:"Rename exact ordinary sheet to unique explicit name with confirmRename:true, bounded simple workbook and complete native values/cross-sheet formula references verified; complex objects/names/merges/dynamic refs refuse. No delete or activation, no replay if unverified.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},oldName:{type:"string"},newName:{type:"string"},confirmRename:{type:"boolean",const:true}},required:["oldName","newName","confirmRename"],additionalProperties:false},
   },
   {
     name: "excel.rename_worksheet",
@@ -645,6 +691,16 @@ export const tools = [
     },
   },
   {
+    name:"excel.merge_cells_verified",
+    description:"Exact ordinary worksheet and one local rectangle of 2–100 cells. All nonanchor values/formulas must be proven empty; partial existing merge, unknown native geometry/content or unsafe scope refuse. Verify exact merged/unmerged geometry, unchanged contents/formulas and adjacent controls. No force, data loss or automatic replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},address:{type:"string"}},required:["sheetName","address"],additionalProperties:false},
+  },
+  {
+    name:"excel.unmerge_cells_verified",
+    description:"Exact ordinary worksheet and one local rectangle of 2–100 cells. All nonanchor values/formulas must be proven empty; partial existing merge, unknown native geometry/content or unsafe scope refuse. Verify exact merged/unmerged geometry, unchanged contents/formulas and adjacent controls. No force, data loss or automatic replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},address:{type:"string"}},required:["sheetName","address"],additionalProperties:false},
+  },
+  {
     name: "excel.merge_cells",
     description: "Merge an Excel range and verify by native readback (getMergedAreasOrNullObject, ExcelApi 1.13). Fails with MERGE_OVERLAP on partial overlap with an existing merged region; refuses to merge multiple non-empty cells with MERGE_WOULD_DISCARD_VALUES unless allowDataLoss=true. Returns A1 address, bounds (indexBase 1), verified and mergedCells. Default does not change alignment; center=true sets horizontalAlignment=Center after merging and verifies it.",
     inputSchema: {
@@ -695,6 +751,11 @@ export const tools = [
       required: ["address"],
       additionalProperties: false,
     },
+  },
+  {
+    name:"excel.autofit_columns_verified",
+    description:"Deterministic report/compact/content column widths calculated from explicitly selected native display-text sample and columns. No native blind autofit or implicit wrapText changes. Verify whole bounded used-content values/formulas, all used and adjacent column widths/visibility, and sample wrapText; hidden columns or unreadable samples refused.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},sampleAddress:{type:"string"},columns:{type:"array",minItems:1,maxItems:30,items:{type:"string",pattern:"^[A-Z]{1,3}$"}},mode:{type:"string",enum:["report","compact","content"]},roles:{type:"object",additionalProperties:{type:"string",enum:["amount","percent","remark","project","text"]}}},required:["sheetName","sampleAddress","columns"],additionalProperties:false},
   },
   {
     name: "excel.autofit_columns",
@@ -770,6 +831,16 @@ export const tools = [
     },
   },
   {
+    name:"excel.add_table_verified",
+    description:"Native Excel structured table exact worksheet/name/range and complete expected source values/formulas (<=1000 cells), unique headers for creation, explicit built-in style/banding options. Verify actual table range/style, unchanged data/formulas and all other tables; no delete/overwrite or replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},tableName:{type:"string"},address:{type:"string"},expectedValues:matrixSchema,expectedFormulas:matrixSchema,format:{type:"object",properties:{style:{type:"string"},showBandedRows:{type:"boolean"},showBandedColumns:{type:"boolean"},highlightFirstColumn:{type:"boolean"},highlightLastColumn:{type:"boolean"}},additionalProperties:false}},required:["sheetName","tableName","expectedValues","address"],additionalProperties:false},
+  },
+  {
+    name:"excel.format_table_verified",
+    description:"Native Excel structured table exact worksheet/name/range and complete expected source values/formulas (<=1000 cells), unique headers for creation, explicit built-in style/banding options. Verify actual table range/style, unchanged data/formulas and all other tables; no delete/overwrite or replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},tableName:{type:"string"},expectedValues:matrixSchema,expectedFormulas:matrixSchema,format:{type:"object",properties:{style:{type:"string"},showBandedRows:{type:"boolean"},showBandedColumns:{type:"boolean"},highlightFirstColumn:{type:"boolean"},highlightLastColumn:{type:"boolean"}},additionalProperties:false}},required:["sheetName","tableName","expectedValues","format"],additionalProperties:false},
+  },
+  {
     name: "excel.add_table",
     description: "Create an Excel table object for a range.",
     inputSchema: {
@@ -828,6 +899,11 @@ export const tools = [
     },
   },
   {
+    name:"excel.add_comment_verified",
+    description:"Add one plain comment to explicit exact cell with expected value/formula, no existing comment, actual comment address and content/other inventory + original cell verified. No overwrite or replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},address:{type:"string"},expectedValue:{type:["string","number","boolean","null"]},expectedFormula:{type:"string"},text:{type:"string",maxLength:1000}},required:["sheetName","address","expectedValue","text"],additionalProperties:false},
+  },
+  {
     name: "excel.add_comment",
     description: "Add a comment to a single Excel cell.",
     inputSchema: {
@@ -843,6 +919,26 @@ export const tools = [
       required: ["address", "text"],
       additionalProperties: false,
     },
+  },
+  {
+    name:"excel.add_image_verified",
+    description:"Insert a supplied canonical PNG/JPEG as one native embedded image at one explicit worksheet A1 anchor. Exact name and dimensions (points), bounded 10000-cell target-sheet and 100-shape proof, verify actual image type/geometry, unchanged data/formulas and all other shape identities/geometries. No arbitrary path/URL, no replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},name:{type:"string"},address:{type:"string"},imageBase64:{type:"string"},width:{type:"number"},height:{type:"number"}},required:["sheetName","name","address","imageBase64","width","height"],additionalProperties:false},
+  },
+  {
+    name:"excel.format_image_verified",
+    description:"Resize only one exact existing native image on the specified worksheet; supply current expected width/height and target width/height in points. Preserve anchor, aspect-lock state, other shapes and target-sheet data/formulas, bounded 10000 cells and 100 shapes. No replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},name:{type:"string"},expectedWidth:{type:"number"},expectedHeight:{type:"number"},width:{type:"number"},height:{type:"number"}},required:["sheetName","name","expectedWidth","expectedHeight","width","height"],additionalProperties:false},
+  },
+  {
+    name:"excel.read_images_verified",
+    description:"Read complete native image shape inventory (up to 100 total shapes), exact explicit worksheet, actual names and point geometry. No file or linked content reads.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"}},required:["sheetName"],additionalProperties:false},
+  },
+  {
+    name:"excel.insert_shape_verified",
+    description:"Insert one ExcelApi1.9 nonlinked rectangle/oval native shape at exact worksheet A1 anchor, named explicitly and sized in points. Optional #RRGGBB solid fill and line, native actual subtype/geometry/color readback, unchanged other shapes and bounded complete target-sheet data/formulas. No path, URL, text or replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},name:{type:"string"},address:{type:"string"},shapeType:{type:"string",enum:["rectangle","oval"]},width:{type:"number"},height:{type:"number"},fillColor:{type:"string"},lineColor:{type:"string"}},required:["sheetName","name","address","shapeType","width","height"],additionalProperties:false},
   },
   {
     name: "excel.add_image",
@@ -923,6 +1019,11 @@ export const tools = [
     },
   },
   {
+    name:"excel.insert_columns_verified",
+    description:"Explicit whole-column insertion in a bounded ordinary Excel workbook (1–3 columns before uppercase A1 column, confirmInsert:true). Entire native worksheet values and local ordinary A1 formula preflight and after verification. Complex defined names, charts, tables, comments, notes, queries, merged/validation/conditional format, hyperlink or unavailable proof refuse. No arbitrary shift/delete or manual formula rewrite; unknown never replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},documentKey:{type:"string"},bindingId:{type:"string"},sheetName:{type:"string"},column:{type:"string"},count:{type:"integer",minimum:1,maximum:3},confirmInsert:{type:"boolean",const:true}},required:["sheetName","column","confirmInsert"],additionalProperties:false},
+  },
+  {
     name: "excel.insert_range",
     description: "Insert cells at an Excel range and shift existing cells.",
     inputSchema: {
@@ -955,6 +1056,11 @@ export const tools = [
       required: ["address", "shift"],
       additionalProperties: false,
     },
+  },
+  {
+    name:"excel.list_validation_verified",
+    description:"Native literal dropdown data validation, exact sheet and bounded local range <=100 cells. Set only where no rules exist; clear only when every cell is proven to match supplied literal options. No formulas, external ranges or arbitrary overwrite. Verify native per-cell rule and untouched target values/formulas; never replay unknown writes.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},address:{type:"string"},action:{type:"string",enum:["set","clear"]},options:{type:"array",minItems:1,maxItems:30,items:{type:"string",minLength:1,maxLength:255}}},required:["sheetName","address","action","options"],additionalProperties:false},
   },
   {
     name: "excel.set_data_validation",
@@ -1051,7 +1157,7 @@ export const tools = [
   },
   {
     name: "excel.write_blocks",
-    description: "One execution owner per document/range write: delegation is allowed, but disjoint scope only; parent accepts the complete verified receipt and never repeats writes or readback unless a specific failure or coverage gap exists. Use executionMode=incremental for one complete rectangular spreadsheet plan: explicit sheetName, A1 address, values, formulas or formulaTemplate (e.g. =A{row}*B{row}), independent/contained formulaRanges, exact 2D numberFormats or scalar format.numberFormat, and verified formatting. For a complete table prefer tablePlanJson, one JSON object string with sheetName,start,headers,rows,columns (one {format,formulaTemplate?} object per column; null placeholders for formula columns), optional title,titleFormat,headerFormat,extraBlocks; mutually exclusive with blocks. Null numberFormats preserve cells. Prefer rectangular blocks, not one call per cell. ISO dates: @ or no date format for literal text, yyyy-mm-dd for a native date. Overwrite authorization is block-specific. The host preflights every chunk, applies and verifies, and stops on failure; blocksOk=true, verification.ok=true and status=completed mean stop (no repeat readback). Legacy mode is separate for unsupported structural/format tools; do not downgrade or replay partial/unknown writes.",
+    description: "Incremental formula cells must be in formulas/formulasJson/formulaTemplate, never values (zero-write rejection). One execution owner per document/range write: delegation is allowed, but disjoint scope only; parent accepts the complete verified receipt and never repeats writes or readback unless a specific failure or coverage gap exists. Use executionMode=incremental for one complete rectangular spreadsheet plan: explicit sheetName, A1 address, values, formulas or formulaTemplate (e.g. =A{row}*B{row}), independent/contained formulaRanges, exact 2D numberFormats or scalar format.numberFormat, and verified formatting. For a complete table prefer tablePlanJson, one JSON object string with sheetName,start,headers,rows,columns (one {format,formulaTemplate?} object per column; null placeholders for formula columns), optional title,titleFormat,headerFormat,extraBlocks; mutually exclusive with blocks. Null numberFormats preserve cells. Prefer rectangular blocks, not one call per cell. ISO dates: @ or no date format for literal text, yyyy-mm-dd for a native date. Overwrite authorization is block-specific. The host preflights every chunk, applies and verifies, and stops on failure; blocksOk=true, verification.ok=true and status=completed mean stop (no repeat readback). Legacy mode is separate for unsupported structural/format tools; do not downgrade or replay partial/unknown writes.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1172,6 +1278,11 @@ export const tools = [
       required: ["text"],
       additionalProperties: false,
     },
+  },
+  {
+    name:"word.add_comments_verified",
+    description:"Add 1–20 comments to exact unique body texts, native actual range comparison, comment inventory/content and original document verified. No arbitrary selection, overlapping/duplicate targets or retry.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},items:{type:"array",minItems:1,maxItems:20,items:{type:"object",properties:{expectedText:{type:"string",maxLength:500},text:{type:"string",maxLength:1000}},required:["expectedText","text"],additionalProperties:false}}},required:["items"],additionalProperties:false},
   },
   {
     name: "word.add_comment_to_range",
@@ -1321,6 +1432,11 @@ export const tools = [
       },
       additionalProperties: false,
     },
+  },
+  {
+    name:"word.navigate_verified",
+    description:"Select exact native paragraph/table or exact read text range in authorized document; old text or full table values must match, actual native selection and unchanged document verified. Navigation only, never implicit content edit.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},kind:{type:"string",enum:["paragraph","table","uniqueText"]},paragraphIndex:{type:"integer",minimum:0},tableIndex:{type:"integer",minimum:0},expectedText:{type:"string"},expectedValues:matrixSchema,expectedValuesJson:{type:"string"}},required:["kind"],additionalProperties:false},
   },
   {
     name: "word.select_table",
@@ -1595,6 +1711,11 @@ export const tools = [
     },
   },
   {
+    name:"word.ensure_table_sync_anchor_verified",
+    description:"Create a new exact tagged native Word content control around an existing table; explicit oc-sync- tag and full expected matrix. Refuse existing tags/overlapping controls, prove native anchored table position and unchanged document text, other tables and controls. No arbitrary file or cross-document access.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:0,maximum:49},anchorTag:{type:"string"},expectedValues:matrixSchema,expectedValuesJson:{type:"string"}},required:["tableIndex","anchorTag"],anyOf:[{required:["expectedValues"]},{required:["expectedValuesJson"]}],additionalProperties:false},
+  },
+  {
     name: "word.ensure_table_sync_anchor",
     description: "Create or reuse a tagged Word content control around an existing table for stable Excel synchronization.",
     inputSchema: {
@@ -1724,6 +1845,16 @@ export const tools = [
     },
   },
   {
+    name:"word.merge_table_cells_verified",
+    description:"One exact horizontal row span of 2–5 columns in a simple Word table, 0-based native indices, complete expected logical cell matrix with all non-anchor cells empty. Requires independent native/OOXML geometry, unchanged other cells/layout/whole body OOXML, no vertical or other merges, no complex content, no retry.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:0},row:{type:"integer",minimum:0},startColumn:{type:"integer",minimum:0},endColumn:{type:"integer",minimum:0},expectedValues:matrixSchema,expectedValuesJson:{type:"string"}},required:["tableIndex","row","startColumn","endColumn"],anyOf:[{required:["expectedValues"]},{required:["expectedValuesJson"]}],additionalProperties:false},
+  },
+  {
+    name:"word.unmerge_table_cells_verified",
+    description:"One exact horizontal row span of 2–5 columns in a simple Word table, 0-based native indices, complete expected logical cell matrix with all non-anchor cells empty. Requires independent native/OOXML geometry, unchanged other cells/layout/whole body OOXML, no vertical or other merges, no complex content, no retry.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:0},row:{type:"integer",minimum:0},startColumn:{type:"integer",minimum:0},endColumn:{type:"integer",minimum:0},expectedValues:matrixSchema,expectedValuesJson:{type:"string"}},required:["tableIndex","row","startColumn","endColumn"],anyOf:[{required:["expectedValues"]},{required:["expectedValuesJson"]}],additionalProperties:false},
+  },
+  {
     name: "word.merge_table_cells",
     description: "Merge a Word table cell range (tableIndex/startRow/startColumn/endRow/endColumn are 0-based, matching Word table APIs). Fails with MERGE_OVERLAP on partial overlap; verifies the resulting region and that non-empty cell texts were preserved via WordOpenXML readback (verified/complete/readMethod).",
     inputSchema: {
@@ -1785,6 +1916,66 @@ export const tools = [
       },
       additionalProperties: false,
     },
+  },
+  {
+    name:"word.insert_image_verified",
+    description:"Insert only explicit supplied PNG/JPEG base64 image bytes (bounded) at native DocumentEnd. No URL/path/selection, native inline count, position, dimensions and body text/other images verified. Do not replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},location:{type:"string",enum:["DocumentEnd"]},imageBase64:{type:"string"},width:{type:"number",minimum:8,maximum:720},height:{type:"number",minimum:8,maximum:720},lockAspectRatio:{type:"boolean"},altTextTitle:{type:"string",maxLength:100}},required:["location","imageBase64"],additionalProperties:false},
+  },
+  {
+    name:"word.read_images_verified",
+    description:"Read bounded actual native inline picture inventory, including stable target proof fields; no file paths or network retrieval.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"}},additionalProperties:false},
+  },
+  {
+    name:"word.format_image_verified",
+    description:"Resize one exact native inline picture with expected identity/dimensions from complete verified read; no selection, no deletion, native dimension and unrelated document proof.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},expected:{type:"object",properties:{index:{type:"integer",minimum:0},width:{type:"number"},height:{type:"number"},altTextTitle:{type:"string"}},required:["index","width","height","altTextTitle"],additionalProperties:false},width:{type:"number",minimum:8,maximum:720},height:{type:"number",minimum:8,maximum:720},lockAspectRatio:{type:"boolean"}},required:["expected"],additionalProperties:false},
+  },
+  {
+    name: "word.insert_table_verified",
+    description: "Insert a bounded rectangular native table at explicit DocumentEnd, exact cells and original document body/other tables verified. No selection, no replacement, no automatic retry. Values or valuesJson exact matrix.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},location:{type:"string",enum:["DocumentEnd"]},values:matrixSchema,valuesJson:{type:"string"}},required:["location"],anyOf:[{required:["values"]},{required:["valuesJson"]}],additionalProperties:false},
+  },
+  {
+    name:"word.insert_table_at_anchor_verified",
+    description:"Insert exact bounded rectangular table before or after an exact native 0-based plain body paragraphIndex. Full expectedText and matrix required; no existing tables or revisions, no selection. Verify actual table dimensions and values, native location and unchanged document prefix/suffix. No replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},paragraphIndex:{type:"integer",minimum:0},expectedText:{type:"string",minLength:1,maxLength:4000},position:{type:"string",enum:["before","after"]},values:matrixSchema,valuesJson:{type:"string"}},required:["paragraphIndex","expectedText","position"],anyOf:[{required:["values"]},{required:["valuesJson"]}],additionalProperties:false},
+  },
+  {
+    name:"word.insert_table_axes_verified",
+    description:"Insert 1–3 blank rows or columns at exact native tableIndex and insertIndex; complete expectedValues matrix required. Word 0-based insertIndex before existing row/column; current length appends at end. No selection, deletion, content changes or merged/complex target. Verifies native cell matrix, outside body and other table locations; never replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:0},expectedValues:matrixSchema,expectedValuesJson:{type:"string"},axis:{type:"string",enum:["row","column"]},insertIndex:{type:"integer",minimum:0},count:{type:"integer",minimum:1,maximum:3}},required:["tableIndex","axis","insertIndex","count"],anyOf:[{required:["expectedValues"]},{required:["expectedValuesJson"]}],additionalProperties:false},
+  },
+  {
+    name:"word.replace_table_values_verified",
+    description:"Exact native tableIndex and complete expectedValues/new values same rectangular shape (<=200 cells). Change only differing cells and verify original body outside target, all values, other tables. No merge, insert/delete rows, selection, or automatic retry; full per-run style coverage not claimed.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:0},expectedValues:matrixSchema,expectedValuesJson:{type:"string"},values:matrixSchema,valuesJson:{type:"string"}},required:["tableIndex"],additionalProperties:false},
+  },
+  {
+    name:"word.apply_style_verified",
+    description:"Apply one exact existing localized native paragraph style to one zero-based non-table body paragraph, with exact expectedText. Reject tracked revisions and unavailable native style inventory. Verify native target style, other paragraph styles and unchanged body/table contents; does not create or modify a global style definition.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},index:{type:"integer",minimum:0,maximum:1999},expectedText:{type:"string",minLength:1,maxLength:8000},styleName:{type:"string",minLength:1,maxLength:128}},required:["index","expectedText","styleName"],additionalProperties:false},
+  },
+  {
+    name:"word.insert_paragraphs_at_anchor_verified",
+    description:"Insert 1–50 independent nonempty paragraphs (or exactly one blank paragraph via ['']) before/after an exact zero-based native body paragraph index and full expectedText; requires plain body, no tables/revisions, no selection. Complete before/after paragraph sequence proof. No retry on possibly applied.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},index:{type:"integer",minimum:0,maximum:1999},expectedText:{type:"string",minLength:1,maxLength:8000},position:{type:"string",enum:["before","after"]},paragraphs:{type:"array",items:{type:"string"},minItems:1,maxItems:50},paragraphsJson:{type:"string",maxLength:48000}},required:["index","expectedText","position"],anyOf:[{required:["paragraphs"]},{required:["paragraphsJson"]}],additionalProperties:false},
+  },
+  {
+    name:"word.format_table_cells_verified",
+    description:"Exact native table index and complete expected cell matrix, plus 1–100 explicit native row/column targets. Supports fontSize, bold, italic and paragraph alignment only. Native readable single-paragraph unmerged cells; preserve full body text/table structure, untargeted cell OOXML/layout and non-requested targeted font/alignment fields. No selection, content changes, merge or automatic replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:0},expectedValues:matrixSchema,expectedValuesJson:{type:"string"},targets:{type:"array",minItems:1,maxItems:100,items:{type:"object",properties:{row:{type:"integer",minimum:0},column:{type:"integer",minimum:0}},required:["row","column"],additionalProperties:false}},format:{type:"object",properties:{fontSize:{type:"number",minimum:6,maximum:72},bold:{type:"boolean"},italic:{type:"boolean"},alignment:{type:"string",enum:["left","center","right","justify"]}},additionalProperties:false}},required:["tableIndex","targets","format"],anyOf:[{required:["expectedValues"]},{required:["expectedValuesJson"]}],additionalProperties:false},
+  },
+  {
+    name: "word.format_table_verified",
+    description: "Strict table-only formatting by native 0-based table index and full expected cell matrix. Supports headerBold/fontSize, cellAlignment or exact columnAlignments and headerAlignment, explicit columnWidths in points (fixed total), single border/color, headerFillColor, cellPadding, explicit rowHeights (points; atLeast recommended) and repeat headerRowCount. Advanced layout requires native properties and independent table OOXML proof; text/table contents verified. No selection, cell content edits, merge or delete.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:0},expectedValues:matrixSchema,expectedValuesJson:{type:"string"},format:{type:"object",properties:{headerBold:{type:"boolean"},fontSize:{type:"number",minimum:6,maximum:72},cellAlignment:{type:"string",enum:["left","center","right","justify"]},columnWidths:{type:"array",items:{type:"number",minimum:24,maximum:500},minItems:1,maxItems:15},columnAlignments:{type:"array",items:{type:"string",enum:["left","center","right","justify"]},minItems:1,maxItems:15},headerAlignment:{type:"string",enum:["left","center","right","justify"]},border:{type:"object",properties:{color:{type:"string"},width:{type:"number",enum:[0.25,0.5,0.75,1,1.5]}},required:["color","width"],additionalProperties:false},headerFillColor:{type:"string"},rowHeights:{type:"array",minItems:1,maxItems:30,items:{type:"object",properties:{height:{type:"number",minimum:12,maximum:180},rule:{type:"string",enum:["atLeast","exactly"]}},required:["height","rule"],additionalProperties:false}},headerRowCount:{type:"integer",minimum:0,maximum:29},cellPadding:{type:"object",properties:{top:{type:"number",minimum:0,maximum:18},bottom:{type:"number",minimum:0,maximum:18},left:{type:"number",minimum:0,maximum:18},right:{type:"number",minimum:0,maximum:18}},required:["top","bottom","left","right"],additionalProperties:false}},additionalProperties:false}},required:["tableIndex","format"],anyOf:[{required:["expectedValues"]},{required:["expectedValuesJson"]}],additionalProperties:false},
+  },
+  {
+    name:"word.format_paragraphs_verified",
+    description:"Strict verified formatting only on named zero-based Word body paragraphs. Exact full expectedText for every target, native field readback and unchanged document text/table structure. No selection or text mutation. Stop after complete verified receipt.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},documentKey:{type:"string"},bindingId:{type:"string"},targets:{type:"array",items:{type:"object",properties:{index:{type:"integer",minimum:0},expectedText:{type:"string"}},required:["index","expectedText"],additionalProperties:false},minItems:1,maxItems:50},format:{type:"object",properties:{fontSize:{type:"number",minimum:6,maximum:72},bold:{type:"boolean"},alignment:{type:"string",enum:["left","center","right","justify"]},spaceBefore:{type:"number",minimum:0,maximum:120},spaceAfter:{type:"number",minimum:0,maximum:120},firstLineIndent:{type:"number",minimum:0,maximum:120},firstLineIndentChars:{type:"number",minimum:0,maximum:4},italic:{type:"boolean"},leftIndent:{type:"number",minimum:0,maximum:120},rightIndent:{type:"number",minimum:0,maximum:120},keepWithNext:{type:"boolean"}},additionalProperties:false}},required:["targets","format"],additionalProperties:false},
   },
   {
     name: "word.format_paragraphs",

@@ -908,18 +908,27 @@ export async function installWpsAddin({ wpsAddinUrl, home, testHooks, dryRun = f
   } catch {
     return { ok: false, reason: 'authaddin.json 格式无法识别，未修改' };
   }
-  // 仅更新本插件独立名称；原版和其他加载项保持原样。
-  publish = publish.replace(/^[ \t]*<jspluginonline\b[^>]*\/>(?:\r?\n)?/gm, (entry) => {
-    const attr = (name) => { const m = new RegExp(`\\b${name}\\s*=\\s*(["'])(.*?)\\1`).exec(entry); return m ? xmlUnescape(m[2]) : ''; };
-    return isOwnedWpsEntry(attr('name'), attr('url'), base) ? '' : entry;
+  // WPS owns the live enable mode and may switch enable→enable_dev. For the
+  // same trusted local registration preserve its complete existing entry,
+  // including developer authorization, ordering and attributes. Never
+  // normalize enable_dev back to enable during a service upgrade.
+  const entryPattern=/^[ \t]*<jspluginonline\b[^>]*\/>(?:\r?\n)?/gm;
+  const attr=(entry,name)=>{const m=new RegExp(`(?:^|\\s)${name}\\s*=\\s*(["'])(.*?)\\1`).exec(entry);return m?xmlUnescape(m[2]):'';};
+  const kept=new Set(),seen=new Set();
+  let duplicate=false;
+  const ownedWithoutRecognizedLines=publish.replace(entryPattern,entry=>isOwnedWpsEntry(attr(entry,'name'))?'':entry);
+  if(Object.values(WPS_DEFS).some(def=>ownedWithoutRecognizedLines.includes(def.name)))return {ok:false,reason:'publish.xml 存在无法安全更新的同名入口，未修改'};
+  publish=publish.replace(entryPattern,entry=>{
+    const name=attr(entry,'name'),def=Object.values(WPS_DEFS).find(d=>d.name===name);
+    if(!def)return entry;
+    if(seen.has(name)){duplicate=true;return entry;}seen.add(name);
+    if(attr(entry,'type')===def.type&&normalizeWpsUrl(attr(entry,'url'))===base&&['enable','enable_dev'].includes(attr(entry,'enable'))){kept.add(name);return entry;}
+    return '';
   });
-  // 不能安全识别的同名条目（例如行内或非自闭合 XML）拒绝操作，避免重复注册。
-  if (Object.values(WPS_DEFS).some((def) => publish.includes(def.name))) {
-    return { ok: false, reason: 'publish.xml 存在无法安全更新的同名入口，未修改' };
-  }
-  const entries = Object.values(WPS_DEFS).map((d) =>
+  if(duplicate)return {ok:false,reason:'publish.xml 存在重复的本插件入口，未修改'};
+  const entries=Object.values(WPS_DEFS).filter(d=>!kept.has(d.name)).map(d=>
     `    <jspluginonline type="${d.type}" image="${xmlEscape(iconUrl)}" name="${d.name}" debug="" icon="${xmlEscape(iconUrl)}" enable="enable" install="null" imageUrl="${xmlEscape(iconUrl)}" url="${xmlEscape(base)}/"/>`).join('\n');
-  const publishAfter = publish.replace(/<\/jsplugins>\s*$/, `${entries}\n</jsplugins>\n`);
+  const publishAfter=entries?publish.replace(/<\/jsplugins>\s*$/,`${entries}\n</jsplugins>\n`):publish;
   if (!(await validWpsXml(publishAfter))) return { ok: false, reason: '生成的 publish.xml 格式无效，未修改' };
   for (const section of ['et', 'wps']) {
     const sec = data[section] ??= { namelist: '' };
@@ -951,7 +960,7 @@ export async function installWpsAddin({ wpsAddinUrl, home, testHooks, dryRun = f
     const current = String(sec.namelist || '').split(';').filter(Boolean).filter((k) => !removed.has(k) && k !== key);
     sec.namelist = [...current, key].join(';');
   }
-  const authAfter = `${JSON.stringify(data, null, 4)}\n`;
+  const authAfter = authBefore!==null&&JSON.stringify(data)===JSON.stringify(JSON.parse(authBefore))?authBefore:`${JSON.stringify(data, null, 4)}\n`;
   const publishChanged = publishAfter !== publishBefore;
   const authChanged = authAfter !== authBefore;
   if (!publishChanged && !authChanged) return { ok: true, dir, backupDir: null, publishChanged, authChanged };

@@ -181,7 +181,7 @@ function requireThreadId(body) {
  * @param opts.config 插件配置：officeBaseUrl / wpsAddinUrl
  * @param opts.setup  覆盖配置读写实现（测试用）：{ inspectSetup, runSetup, loadManifestText }
  */
-export async function handlePaneFetch(request, { admit, state = {}, config = {}, setup = null, dshContext = null } = {}) {
+export async function handlePaneFetch(request, { admit, state = {}, config = {}, setup = null, dshContext = null, backend = null } = {}) {
   const url = new URL(request.url || '/', 'http://127.0.0.1');
   const path = url.pathname.replace(/^\/api\/connector/, '');
   const method = (request.method || 'GET').toUpperCase();
@@ -199,6 +199,7 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
   }
 
   try {
+    if(backend&&['/pane/bind','/pane/unbind','/pane/setup/run','/pane/setup/trust','/pane/wps-setup/run'].includes(path)&&method==='POST')return fail(403,'STANDALONE_CLIENT_DIALOG_REQUIRED','独立服务模式请通过当前 DSH 对话明确绑定/解绑，安装配置请由本机操作员执行。');
     // 配置读写默认走真实实现；测试时传 setup 进来顶替，避免真的写本机文件。
     const inspect = setup?.inspectSetup || inspectSetup;
     const useSetupCache = !setup?.inspectSetup;
@@ -207,6 +208,7 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
     const trust = setup?.trustRootCert || trustRootCert;
 
     if (path === '/pane/status' && method === 'GET') {
+      const actual=backend?await backend.status(null):null;if(actual){state.fixedPort=actual.fixedPort;state.httpsPort=actual.httpsPort;}
       // 端口是插件自己开的，监听结果由 index.js 写在 state 里；这里只读不探测，
       // 否则每刷一次面板就要对两个端口各发一次请求。字段名沿用 bridges，
       // 面板画绿点/红点那段代码不用改。
@@ -232,7 +234,8 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
       return json(200, {
         ok: true,
         plugin: 'connector-suite-dsh',
-        version: PRODUCT_VERSION,
+        version: actual?.serviceVersion||PRODUCT_VERSION,
+        ...(actual?{clientVersion:actual.clientVersion,serviceVersion:actual.serviceVersion,versionMatch:actual.versionMatch}:{}),
         startedAt: state.startedAt ?? null,
         fixedPort: httpPort,
         fixedPortError: state.fixedPortError ?? null,
@@ -255,11 +258,11 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
       // 对话标题从 DSH 目录补，用来显示"被哪个对话绑定"；目录读不到时只显示对话号。
       const catalog = await readDeepseekCatalog(dshContext, request.signal).catch(() => null);
       const identity = paneIdentity(resolved);
-      const result = await listDocuments({ threadId, identity, claimedProjectId: resolved.projectId, catalog });
+      const result = await (backend?.listDocuments||listDocuments)({ threadId, identity, claimedProjectId: resolved.projectId, catalog });
       // A combined read uses the same already-validated root identity and the
       // same catalog. Legacy callers still get the exact original response.
       const bindingSummary = body.includeBindings === true
-        ? await listThreadBindings({ threadId, identity, catalog }).catch(() => null)
+        ? await (backend?.listThreadBindings||listThreadBindings)({ threadId, identity, catalog }).catch(() => null)
         : null;
       return json(200, { ...result, ...(Array.isArray(bindingSummary?.bindings) ? { bindings: bindingSummary.bindings } : {}), identity: { ...resolved, source: 'pane-request+catalog', trusted: true } });
     }
@@ -271,7 +274,7 @@ export async function handlePaneFetch(request, { admit, state = {}, config = {},
       const threadId = resolved.rootThreadId || declaredThreadId;
       // 对话标题从 DSH 目录补；目录读不到时照样返回绑定，只是对话名显示为对话号。
       const catalog = await readDeepseekCatalog(dshContext, request.signal).catch(() => null);
-      const result = await listThreadBindings({ threadId, identity: paneIdentity(resolved), catalog });
+      const result = await (backend?.listThreadBindings||listThreadBindings)({ threadId, identity: paneIdentity(resolved), catalog });
       return json(200, result);
     }
 

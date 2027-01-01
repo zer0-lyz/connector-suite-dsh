@@ -4,6 +4,7 @@ import { INCREMENTAL_CLIENT_BUILD, INCREMENTAL_TOOLS } from "./capabilities.js";
 //   DSH 调用工具 → 命令入队 → 加载项轮询取走 → 加载项在文档里执行 → 回传结果 → DSH 拿到结果
 // 命令派发要求加载项声明 execution-id-v1 回执协议。
 import { createHash, randomUUID } from 'node:crypto';
+import { prepareVerifiedImagePayload,redactImageMaterial,isImageMaterialTool } from "./imageMaterial.js";
 
 // ── 可调参数（都可用环境变量覆盖，与旧 bridge 同名）──────────────────────
 const num = (value, fallback) => {
@@ -120,6 +121,8 @@ function pushCommandLog(command, entry) {
  */
 function releaseDocumentLockOnSettle(store, command) {
   if (!documentLockProvider || command?.documentLockReleased) return;
+  // External structure transaction retains the shared lock through its native readback. UNKNOWN reconciliation can still release it.
+  if (command?.externalHoldUntilVerified && !command?.reconciled) return;
   if (!DOCUMENT_LOCK_TERMINAL_STATUSES.has(command?.status) && !command?.reconciled) return;
   const effectiveStore = store || command?.documentLockStore || null;
   if (!effectiveStore) return;
@@ -582,7 +585,18 @@ function settledOutcome(command) {
 }
 
 /** 结算全部等待方：同一条命令可能被幂等复用多次，每个调用方都要拿到同一个结论。 */
+function cleanupImageMaterialIfSafe(command){
+  if(!command.imageMaterialCleanup)return;
+  const result=command.reconciled?.result??command.result;
+  const error=command.reconciled?.error??command.error;
+  // Keep the private source if an uncertain native insert could have produced
+  // a link instead of an embedded picture. Only confirmed embedded success,
+  // definitely-not-applied failure or a never-dispatched cancel may remove it.
+  const safe=command.status===COMMAND_STATUS.CANCELLED&&!command.deliveredAt||result?.verification?.ok===true&&result?.verification?.embedded===true||result?.failure?.possiblyApplied===false||error?.details?.possiblyApplied===false;
+  if(safe){command.imageMaterialCleanup();delete command.imageMaterialCleanup;}
+}
 function settleCommand(command) {
+  cleanupImageMaterialIfSafe(command);
   // 先清续期定时器再放锁：终态（含 UNKNOWN 超时）之后不允许任何路径继续续期。
   stopDocumentLockRenewal(command);
   const waiters = Array.isArray(command.waiters) ? command.waiters : [];
@@ -842,13 +856,15 @@ export function enqueueCommand(store, session, toolName, input = {}, options = {
   }
   const commandId = randomUUID();
   const target = commandTarget(session);
+  const material=prepareVerifiedImagePayload(toolName,payload);
   const command = {
     commandId,
     sessionId: session.sessionId,
     toolName,
     authScope,
     // 目标身份放在最后覆盖：调用方不能通过参数把命令指向别的文档。
-    input: { ...commandInputWithScope(session, toolName, payload), __wpsConnectorTarget: target },
+    input: { ...commandInputWithScope(session, toolName, material.payload), __wpsConnectorTarget: target },
+    ...(material.cleanup?{imageMaterialCleanup:material.cleanup}:{}),
     status: COMMAND_STATUS.QUEUED,
     createdAt: nowIso(),
     enqueuedAtMs: Date.now(),
@@ -995,6 +1011,13 @@ export function waitForCommand(command, timeoutMs = config.commandTimeoutMs) {
 }
 
 export function publicCommand(command) {
+  let hostTempMaterial;
+  if(command.toolName==='wpp.insert_image_verified'&&command.input?.materialPresentation==='hostTemp'){
+    const id=command.input.materialMeta?.hostStageId;
+    const receipt=command.reconciled?.result?.diagnostics??command.result?.diagnostics??command.reconciled?.error?.details??command.error?.details;
+    const observed=receipt?.hostTempMaterialId===id&&['cleaned','cleaned_or_not_created','retained_unproven','retained_unknown','cleanup_unverified'].includes(receipt?.hostTempCleanup)?receipt.hostTempCleanup:null;
+    hostTempMaterial={id,state:!command.deliveredAt?'not_dispatched':observed??'possible_retained'};
+  }
   return {
     commandId: command.commandId,
     sessionId: command.sessionId,
@@ -1005,6 +1028,11 @@ export function publicCommand(command) {
     completedAt: command.completedAt || null,
     cancelledAt: command.cancelledAt || null,
     timedOutAt: command.timedOutAt || null,
+    lastHeartbeatAt:command.lastHeartbeatAt||null,
+    progress:command.progress||null,
+    receiptAt:command.receipt?.at||null,
+    ...(command.imageMaterialCleanup?{imageMaterialRetained:true}:{}),
+    ...(hostTempMaterial?{hostTempMaterial}:{}),
     ageMs: Date.now() - Date.parse(command.createdAt || nowIso()),
     idempotencyKey: command.dedupe?.key || null,
     dedupeHits: command.dedupeHits || 0,
@@ -1371,6 +1399,24 @@ export function takeNextCommand(store, session) {
     const command = store.commands.get(commandId);
     // 排队期间可能已超时、取消或被清理，绝不能再交给加载项执行。
     if (!command || command.status !== COMMAND_STATUS.QUEUED || command.cancelRequested) continue;
+    // Optional external authority is process-local. Revoke/expiry/identity
+    // change before delivery cancels this queued command without native writes.
+    // Existing DSH/host commands do not carry this guard and remain unchanged.
+    if(typeof command.externalAuthorizationCheck==='function'){
+      let allowed=false;
+      try{allowed=command.externalAuthorizationCheck(session)===true;}catch{}
+      if(!allowed){
+        command.status=COMMAND_STATUS.CANCELLED;
+        command.cancelledAt=nowIso();
+        command.error={code:'EXTERNAL_GRANT_INVALIDATED',message:'External document grant invalidated before native dispatch.',details:{commandId:command.commandId,replay:false,phase:'queued'}};
+        settleCommand(command);
+        continue;
+      }
+    }
+    if(typeof command.adapterAuthorizationCheck==='function'){
+      let allowed=false;try{allowed=command.adapterAuthorizationCheck(session)===true;}catch{}
+      if(!allowed){command.status=COMMAND_STATUS.CANCELLED;command.cancelledAt=nowIso();command.error={code:'DSH_ADAPTER_AUTH_INVALIDATED',message:'Standalone DSH document authorization invalidated before native dispatch.',details:{commandId:command.commandId,replay:false,phase:'queued'}};settleCommand(command);continue;}
+    }
     // 文档写锁：另一个对话或子智能体正在写这个文档时不派发，命令留在队首等下一轮。
     const lockView = documentLockBlocking(store, command);
     if (lockView.lock) {
@@ -1456,8 +1502,13 @@ export function heartbeatCommand(store, command, body = {}) {
   const p = body.progress;
   if (command.input?.executionMode === "incremental" && p && ["preflight","writing","stopped","done"].includes(p.phase) && ["cells","targets"].includes(p.unit) &&
       Number.isInteger(p.total) && p.total > 0 && p.total <= 20000 && Number.isInteger(p.verified) && p.verified >= 0 && p.verified <= p.total &&
-      (!command.progress || (p.total === command.progress.total && p.unit === command.progress.unit && p.verified >= command.progress.verified))) {
-    command.progress = { phase:p.phase, unit:p.unit, verified:p.verified, total:p.total, updatedAt:command.lastHeartbeatAt };
+      (!command.progress || (p.total === command.progress.total && p.unit === command.progress.unit && p.verified >= command.progress.verified)) &&
+      (command.progress?.sequence===undefined||Number.isInteger(p.sequence)&&p.sequence>command.progress.sequence)) {
+    const stage=["yield","target_guard","snapshot","prepare_write","prepare_format","native_snapshot","apply_verify","axis_snapshot","axis_set","axis_readback","calculation_check"].includes(p.stage)?p.stage:undefined;
+    const bounded=n=>Number.isInteger(n)&&n>=0&&n<=200;
+    const sequence=Number.isInteger(p.sequence)&&p.sequence>0&&p.sequence<100000?p.sequence:undefined;
+    const changed=!command.progress||stage!==command.progress.stage||p.phase!==command.progress.phase||p.currentChunk!==command.progress.currentChunk||p.verified!==command.progress.verified;
+    command.progress = { phase:p.phase, unit:p.unit, verified:p.verified, total:p.total, ...(stage?{stage}:{}), ...(sequence?{sequence}:{}),stageStartedAt:changed?command.lastHeartbeatAt:command.progress.stageStartedAt||command.lastHeartbeatAt, ...(bounded(p.currentChunk)?{currentChunk:p.currentChunk}:{}), ...(bounded(p.preflightChunks)?{preflightChunks:p.preflightChunks}:{}), ...(bounded(p.totalChunks)?{totalChunks:p.totalChunks}:{}), updatedAt:command.lastHeartbeatAt };
   }
   return { commandId: command.commandId, status: command.status, lastHeartbeatAt: command.lastHeartbeatAt };
 }
@@ -1506,6 +1557,10 @@ export function submitReceipt(store, command, body = {}) {
     }
     return { status: previous.status, duplicate: true, late: Boolean(previous.late) };
   }
+  // Receipt digest is computed from the original wire body above: exact duplicate
+  // detection and native execution input stay unchanged. Only retained diagnostics
+  // are sanitized before storage and user-facing result delivery.
+  if(body.ok===false||isImageMaterialTool(command.toolName))body=redactImageMaterial(body,command.input);
   const at = nowIso();
   const status = command.status;
   if (status === COMMAND_STATUS.UNKNOWN || status === COMMAND_STATUS.CANCELLED) {
@@ -1612,6 +1667,7 @@ export function reconcileLateReceipt(store, command, body = {}) {
     command.reconciled = { decision, status: COMMAND_STATUS.UNKNOWN, reason, at, digest: null, userConfirmedStopped: true };
     releaseWriteLock(store, command, at);
     releaseDocumentLockOnSettle(store, command);
+    cleanupImageMaterialIfSafe(command);
     return { status: command.status, decision, reconciled: true, reconciledStatus: COMMAND_STATUS.UNKNOWN, writeLockReleased: true,
       warning: '原命令是否执行仍未知；人工确认后释放锁，不会自动重放。' };
   }
@@ -1648,6 +1704,7 @@ export function reconcileLateReceipt(store, command, body = {}) {
   };
   command.retainedBytes = undefined;
   releaseWriteLock(store, command, at);
+  cleanupImageMaterialIfSafe(command);
   // 对账 accept 同样视为命令终局：对账后释放发起人的文档写锁（abandon 分支同）。
   releaseDocumentLockOnSettle(store, command);
   return { status: command.status, decision, reconciled: true, reconciledStatus, writeLockReleased: true };

@@ -4,7 +4,7 @@
 // 绑定、授权、表格同步、表格格式、Agent 对话全部由 DSH 侧发起，这里不再提供任何入口，
 // 也不保存任何连接配置——接口地址固定取当前页面 origin。
 const OFFICE_CONNECTOR_CLIENT_VERSION = "0.1.0";
-const OFFICE_CONNECTOR_CLIENT_BUILD = "20270101-incremental.6";
+const OFFICE_CONNECTOR_CLIENT_BUILD = "20270101-incremental.26";
 const OFFICE_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS = 10000;
 
 // 面板上只有四个展示节点和一个刷新按钮。
@@ -265,89 +265,35 @@ async function readDocumentIdentity() {
 }
 
 function capabilitiesForHost() {
-  if (host === "Excel") {
-    return [
-      "office.hide_taskpane",
-      "excel.read_selection",
-      "excel.select_range",
-      "excel.list_worksheets",
-      "excel.add_worksheet",
-      "excel.rename_worksheet",
-      "excel.delete_worksheet",
-      "excel.read_range",
-      "excel.ensure_named_range_anchor",
-      "excel.read_named_range",
-      "excel.write_range",
-      "excel.format_range",
-      "excel.format_range_batch",
-      "excel.merge_cells",
-      "excel.unmerge_cells",
-      "excel.read_merged_cells",
-      "excel.get_column_widths",
-      "excel.autofit_columns",
-      "excel.apply_report_table_preset",
-      "excel.list_tables",
-      "excel.add_table",
-      "excel.format_table",
-      "excel.delete_table",
-      "excel.add_comment",
-      "excel.add_image",
-      "excel.format_image",
-      "excel.delete_image",
-      "excel.clear_range",
-      "excel.insert_range",
-      "excel.delete_range",
-      "excel.set_data_validation",
-      "excel.get_data_validation",
-      "excel.list_comments",
-      "excel.read_used_range",
-      "excel.find_cells",
-      "excel.write_blocks",
-    ];
-  }
-  if (host === "Word") {
-    return [
-      "office.hide_taskpane",
-      "word.read_selection",
-      "word.read_document_identity",
-      "word.save_document",
-      "word.insert_text",
-      "word.add_comment",
-      "word.add_comment_to_range",
-      "word.find_text",
-      "word.replace_text_tracked",
-      "word.replace_text_batch",
-      "word.read_comments",
-      "word.read_revisions",
-      "word.read_tables",
-      "word.select_table",
-      "word.read_table_style",
-      "word.apply_table_settings",
-      "word.format_tables",
-      "word.copy_table_style",
-      "word.read_document_structure",
-      "word.insert_table",
-      "word.replace_table_values",
-      "word.ensure_table_sync_anchor",
-      "word.resolve_table_sync_anchor",
-      "word.insert_image",
-      "word.format_image",
-      "word.delete_image",
-      "word.format_table",
-      "word.merge_table_cells",
-      "word.unmerge_table_cells",
-      "word.read_merged_cells",
-      "word.set_paragraph",
-      "word.format_paragraphs",
-      "word.apply_document_preset",
-      "word.format_news_article",
-      "word.apply_style",
-      "word.format_selection",
-    ];
-  }
-  return [];
+  const family=host==="Excel"?"excel":host==="Word"?"word":"";
+  return family?["office.hide_taskpane",...Object.keys(OFFICE_CONNECTOR_TOOL_HANDLERS).filter(name=>name.startsWith(family+"."))]:[];
 }
 
+// Native ExcelApi1.11 Workbook.save; never auto-name or SaveAs an unsaved workbook.
+// Reference: https://learn.microsoft.com/javascript/api/excel/excel.workbook
+async function excelSaveWorkbook(input={}){
+  const fail=(code,message,details={})=>{throw excelBatchError(code,message,{possiblyApplied:false,...details});};
+  if(input.confirmSave!==true)fail("SAVE_CONFIRMATION_REQUIRED","Explicit confirmSave:true required; no save.");
+  if(typeof Office.context?.requirements?.isSetSupported!=="function"||!Office.context.requirements.isSetSupported("ExcelApi","1.11"))fail("SAVE_UNSUPPORTED","ExcelApi 1.11 native save required; no save.");
+  const prior=await readDocumentIdentity(),key=officeDocumentKey(prior);
+  if(!prior.url||key!==prior.url||input.__wpsConnectorTarget?.documentKey!==key||input.__wpsConnectorTarget?.sessionId!==sessionId)fail("SAVE_TARGET_UNVERIFIED","Exact previously saved workbook URL and native target required; no Save As.");
+  let attempted=false,initial=null,final=null;
+  try{
+    await Excel.run(async context=>{
+      const workbook=context.workbook;
+      if(typeof workbook.save!=="function")fail("SAVE_UNSUPPORTED","Workbook.save unavailable; no save.");
+      workbook.load(["name","previouslySaved","readOnly","isDirty"]);await context.sync();
+      if(workbook.previouslySaved!==true||workbook.readOnly!==false||typeof workbook.isDirty!=="boolean"||typeof workbook.name!=="string"||workbook.name!==prior.name||Office.context.document.url!==key)fail("SAVE_TARGET_UNVERIFIED","Workbook must be previously saved, writable, and exactly identified; no Save As.");
+      initial={name:workbook.name,worksheetDirty:workbook.isDirty};
+      attempted=true;workbook.save("Save");await context.sync();
+      workbook.load(["name","previouslySaved","readOnly","isDirty"]);await context.sync();
+      final={name:workbook.name,previouslySaved:workbook.previouslySaved,readOnly:workbook.readOnly,dirty:workbook.isDirty};
+    });
+    const current=await readDocumentIdentity(),identityVerified=officeDocumentKey(current)===key&&current.url===prior.url&&current.name===prior.name&&final?.name===prior.name;
+    const ok=identityVerified&&final?.previouslySaved===true&&final?.readOnly===false&&final?.dirty===false;
+    return {host:"Excel",saved:ok,status:ok?"completed":"stopped",blocksOk:ok,verification:{ok,status:ok?"passed":"mismatch",identityVerified,dirtyBefore:initial?.worksheetDirty,dirtyAfter:final?.dirty,saveInvoked:attempted,verificationScope:"native_saved_state"},...(!ok?{failure:{code:"SAVE_UNVERIFIED",possiblyApplied:attempted,replay:false}}:{})};
+  }catch(e){if(!attempted)throw e;return {host:"Excel",saved:false,status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown",saveInvoked:true},failure:{code:"SAVE_UNVERIFIED",possiblyApplied:true,replay:false}};}
+}
 async function excelReadSelection() {
   return Excel.run(async (context) => {
     const range = context.workbook.getSelectedRange();
@@ -370,6 +316,7 @@ async function excelReadSelection() {
 }
 
 async function excelSelectRange(input = {}) {
+  if(input.verifySelection===true&&(typeof input.sheetName!=="string"||!input.sheetName.trim()||typeof input.address!=="string"||!(/^[A-Z]{1,3}[1-9][0-9]{0,6}(?::[A-Z]{1,3}[1-9][0-9]{0,6})?$/i).test(input.address)))throw wordBatchError("NAVIGATION_TARGET_REQUIRED","Explicit sheetName and local A1 range required.");
   return Excel.run(async (context) => {
     const sheet = input.sheetName
       ? context.workbook.worksheets.getItem(input.sheetName)
@@ -377,9 +324,17 @@ async function excelSelectRange(input = {}) {
     sheet.load("name");
     const range = sheet.getRange(input.address);
     range.load(["address", "rowCount", "columnCount"]);
+    if(input.verifySelection===true){await context.sync();if(sheet.name!==input.sheetName)throw wordBatchError("NAVIGATION_TARGET_MISMATCH","Exact worksheet identity not proven.");}
     sheet.activate();
     range.select();
     await context.sync();
+    if(input.verifySelection===true){
+      const active=context.workbook.worksheets.getActiveWorksheet(),selected=context.workbook.getSelectedRange();
+      active.load("name");selected.load("address");await context.sync();
+      const local=v=>String(v||"").split("!").at(-1).replace(/\$/g,"").toUpperCase().replace(/^([A-Z]+[0-9]+):\1$/,"$1");
+      if(active.name!==input.sheetName||local(selected.address)!==local(input.address))throw wordBatchError("NAVIGATION_UNVERIFIED","Active worksheet or selection did not match; no content changed.");
+      return {host:"Excel",selected:true,sheetName:active.name,address:selected.address,verification:{ok:true,status:"passed",activeSheet:active.name,selectedAddress:selected.address}};
+    }
     return {
       host: "Excel",
       selected: true,
@@ -433,6 +388,116 @@ async function excelAddWorksheet(input) {
   });
 }
 
+// ExcelApi 1.15 required for actual data-source string (not just values).
+async function excelChartInventory(context,sheet){
+  const charts=sheet.charts;charts.load("items/name,items/chartType");await context.sync();
+  if(charts.items.length>100)throw Error("Chart inventory above bounded limit.");
+  for(const chart of charts.items){chart.title.load("text,visible");chart.series.load("items/name");}
+  await context.sync();
+  const entries=charts.items.map(chart=>({chart,name:chart.name,chartType:chart.chartType,title:chart.title.visible?chart.title.text:"",series:chart.series.items.map(series=>({name:series.name,categories:series.getDimensionDataSourceString("Categories"),values:series.getDimensionDataSourceString("Values")}))}));
+  await context.sync();
+  return entries.map(x=>({name:x.name,chartType:x.chartType,title:x.title,series:x.series.map(s=>{if(typeof s.categories.value!=="string"||typeof s.values.value!=="string")throw Error("Chart linked source unavailable.");return {name:s.name,categories:s.categories.value,values:s.values.value};})}));
+}
+function excelRequireChartApi(){if(typeof Office!=="undefined"&&Office.context?.requirements?.isSetSupported&&!Office.context.requirements.isSetSupported("ExcelApi","1.15"))throw wordBatchError("CHART_UNAVAILABLE","ExcelApi 1.15 chart source readback is required; no write.",{possiblyApplied:false});}
+async function excelListChartsVerified(input={}){
+  excelRequireChartApi();if(typeof input.sheetName!=="string"||!input.sheetName.trim())throw wordBatchError("CHART_ARGUMENT","Exact sheetName required.");
+  return Excel.run(async context=>{const sheet=context.workbook.worksheets.getItem(input.sheetName);sheet.load("name");await context.sync();if(sheet.name!==input.sheetName)throw wordBatchError("CHART_ARGUMENT","Exact sheet identity required.");const charts=await excelChartInventory(context,sheet);return {host:"Excel",sheetName:sheet.name,charts,coverage:"complete",verification:{ok:true,status:"passed"}};});
+}
+async function excelCreateChartVerified(input={}){
+  excelRequireChartApi();const core=globalThis.ConnectorIncremental,plan=core.verifiedChartPlan(input);
+  const fail=(code,message,possiblyApplied=false)=>{throw wordBatchError(code,message,{sheetName:plan.sheetName,name:plan.name,possiblyApplied});};
+  const types={column:"ColumnClustered",bar:"BarClustered",line:"Line",pie:"Pie"},type=types[plan.chartType];
+  return Excel.run(async context=>{
+    const sheet=context.workbook.worksheets.getItem(plan.sheetName),source=sheet.getRange(plan.sourceRange),anchor=sheet.getRange(plan.anchor);
+    sheet.load("name");source.load("values,formulas");anchor.load("left,top");await context.sync();
+    if(sheet.name!==plan.sheetName)fail("CHART_ARGUMENT","Exact sheet identity required.");
+    const before=await excelChartInventory(context,sheet);
+    if(before.some(x=>x.name.toLowerCase()===plan.name.toLowerCase()))fail("CHART_NAME_EXISTS","Chart name already exists; nothing inserted.");
+    const names=source.values[0].slice(1),snapshot=core.signature(source.values,source.formulas,{});
+    if(source.values.length!==plan.rows||source.values.some(row=>row.length!==plan.cols)||names.some(x=>typeof x!=="string"||!x.trim())||source.values.slice(1).some(row=>row[0]===null||row[0]===undefined||row[0]===""||row.slice(1).some(x=>typeof x!=="number"||!Number.isFinite(x))))fail("CHART_SOURCE_ARGUMENT","Source must have headers, nonempty categories and numeric data.");
+    if(!Number.isFinite(anchor.left)||!Number.isFinite(anchor.top))fail("CHART_UNAVAILABLE","Native chart anchor unavailable.");
+    try{
+      const chart=sheet.charts.add(type,source,"Columns");chart.name=plan.name;chart.title.visible=true;chart.title.text=plan.title;chart.left=anchor.left;chart.top=anchor.top;chart.width=plan.width;chart.height=plan.height;chart.series.load("items/name");await context.sync();
+      if(chart.series.items.length!==plan.series.length)throw Error("Native series count differs from explicit plan");
+      for(let i=0;i<plan.series.length;i++){const series=chart.series.items[i],s=plan.series[i];series.setXAxisValues(sheet.getRange(s.categoryRange));series.setValues(sheet.getRange(s.valueRange));series.name=names[i];}
+      await context.sync();
+      const after=await excelChartInventory(context,sheet),created=after.find(x=>x.name===plan.name);
+      source.load("values,formulas");await context.sync();
+      if(after.length!==before.length+1||JSON.stringify(after.filter(x=>x.name!==plan.name))!==JSON.stringify(before)||!created||created.chartType!==type||created.title!==plan.title||created.series.length!==plan.series.length||!created.series.every((series,i)=>series.name===names[i]&&core.chartRefMatches(series.categories,plan.sheetName,plan.series[i].categoryRange)&&core.chartRefMatches(series.values,plan.sheetName,plan.series[i].valueRange))||core.signature(source.values,source.formulas,{})!==snapshot)throw Error("Chart/source verification differs");
+      return {host:"Excel",sheetName:plan.sheetName,name:plan.name,chartType:plan.chartType,title:plan.title,sourceRange:plan.sourceRange,linkedSeries:created.series,verification:{ok:true,status:"passed",sourceDataPreserved:true,otherChartsPreserved:true,linkedSeriesVerified:plan.series.length}};
+    }catch(e){fail("CHART_WRITE_UNVERIFIED","Chart may have been inserted, but native verification failed: "+e.message+"; inspect, do not replay.",true);}
+  });
+}
+async function excelFreezePanesVerified(input={}){
+  const plan=globalThis.ConnectorIncremental.verifiedFreezePlan(input),fail=(code,message,possiblyApplied=false)=>{throw wordBatchError(code,message,{sheetName:plan.sheetName,possiblyApplied});};
+  if(typeof Office!=="undefined"&&Office.context?.requirements?.isSetSupported&&!Office.context.requirements.isSetSupported("ExcelApi","1.7"))fail("FREEZE_UNAVAILABLE","ExcelApi1.7 required.");
+  return Excel.run(async context=>{
+    const sheet=context.workbook.worksheets.getItem(plan.sheetName),active=context.workbook.worksheets.getActiveWorksheet();
+    sheet.load("name");active.load("name");await context.sync();
+    if(sheet.name!==plan.sheetName||active.name!==plan.sheetName)fail("FREEZE_ACTIVE_SHEET_REQUIRED","Exact active sheet required; no silent activation.");
+    const panes=sheet.freezePanes;
+    if(!panes||typeof panes.getLocationOrNullObject!=="function")fail("FREEZE_UNAVAILABLE","Native freeze range unavailable.");
+    const read=async()=>{const r=panes.getLocationOrNullObject();r.load("rowIndex,columnIndex,rowCount,columnCount");await context.sync();if(r.isNullObject===true)return {frozen:false,rows:0,columns:0};if(r.isNullObject!==false||r.rowIndex!==0||r.columnIndex!==0||!Number.isInteger(r.rowCount)||!Number.isInteger(r.columnCount))throw Error("Native freeze range not top-left or unreadable.");return {frozen:true,rows:r.rowCount===1048576?0:r.rowCount,columns:r.columnCount===16384?0:r.columnCount};};
+    let before;try{before=await read();}catch{fail("FREEZE_UNAVAILABLE","Native top-left freeze state unavailable.");}
+    const expected={frozen:plan.rows!==0||plan.columns!==0,rows:plan.rows,columns:plan.columns},changed=JSON.stringify(before)!==JSON.stringify(expected);
+    try{if(changed){if(!expected.frozen)panes.unfreeze();else if(plan.rows&&plan.columns)panes.freezeAt(sheet.getRangeByIndexes(0,0,plan.rows,plan.columns));else if(plan.rows)panes.freezeRows(plan.rows);else panes.freezeColumns(plan.columns);await context.sync();}
+      const after=await read(),current=context.workbook.worksheets.getActiveWorksheet();current.load("name");await context.sync();
+      if(current.name!==plan.sheetName||JSON.stringify(after)!==JSON.stringify(expected))throw Error("Native freeze readback differs.");
+      return {host:"Excel",sheetName:plan.sheetName,before,after,changed,verification:{ok:true,status:"passed",scope:"activeWorksheetView"}};
+    }catch(e){fail("FREEZE_WRITE_UNVERIFIED","Native view state differs; inspect before retry.",changed);}
+  });
+}
+async function excelSetTabColorVerified(input={}){
+  const plan=globalThis.ConnectorIncremental.verifiedTabColorPlan(input),fail=(code,message,possiblyApplied=false)=>{throw wordBatchError(code,message,{sheetName:plan.sheetName,possiblyApplied});};
+  if(typeof Office!=="undefined"&&Office.context?.requirements?.isSetSupported&&!Office.context.requirements.isSetSupported("ExcelApi","1.7"))fail("TAB_COLOR_UNAVAILABLE","ExcelApi1.7 required.");
+  return Excel.run(async context=>{
+    const sheets=context.workbook.worksheets;
+    const read=async()=>{sheets.load("items/name,items/tabColor,items/visibility");await context.sync();const items=sheets.items.map(sheet=>{const color=sheet.tabColor;if(typeof sheet.name!=="string"||color!==null&&color!==""&&(typeof color!=="string"||!/^#?[0-9a-f]{6}$/i.test(color)))throw Error("Native tab color unavailable.");return {name:sheet.name,color:color===null?null:color===""?"":("#"+color.replace(/^#/,"")).toUpperCase(),visible:sheet.visibility,sheet};});if(!items.length||items.length>200)throw Error("Worksheet inventory unavailable.");return items;};
+    let before;try{before=await read();}catch{fail("TAB_COLOR_UNAVAILABLE","Exact native color inventory unavailable.");}
+    const target=before.find(x=>x.name===plan.sheetName);if(!target||target.visible!=="Visible"||target.color===null)fail("TAB_COLOR_UNAVAILABLE","Target must be visible with readable native tab color.");
+    const expected=plan.color??"",changed=target.color!==expected;
+    try{if(changed){target.sheet.tabColor=expected;await context.sync();}const after=await read();
+      if(after.length!==before.length||after.some((x,i)=>x.name!==before[i].name||x.visible!==before[i].visible||x.color!==(x.name===plan.sheetName?expected:before[i].color)))throw Error("Tab inventory differs.");
+      return {host:"Excel",sheetName:plan.sheetName,color:plan.color,previousColor:target.color||null,changed,verification:{ok:true,status:"passed",otherTabsVerified:true}};
+    }catch(e){fail("TAB_COLOR_UNVERIFIED","Native tab color differs; inspect before retry.",changed);}
+  });
+}
+async function excelSetWorksheetVisibility(input={}){
+  const fail=(code,message,possiblyApplied=false)=>{throw wordBatchError(code,message,{sheetName:input.sheetName,possiblyApplied});};
+  const system=n=>/^__WPS_.*__$/i.test(n)||/^__DSH_.*__$/i.test(n);
+  if(typeof input.sheetName!=="string"||!input.sheetName.trim()||input.sheetName!==input.sheetName.trim()||typeof input.visible!=="boolean")fail("VISIBILITY_ARGUMENT","Exact sheetName and boolean visible are required.");
+  if(system(input.sheetName))fail("VISIBILITY_REFUSED","System worksheet cannot be changed.");
+  if(typeof Office!=="undefined"&&Office.context?.requirements?.isSetSupported&&!Office.context.requirements.isSetSupported("ExcelApi","1.2"))fail("VISIBILITY_UNAVAILABLE","ExcelApi 1.2 worksheet visibility unavailable.");
+  return Excel.run(async context=>{
+    const sheets=context.workbook.worksheets;
+    const read=async()=>{sheets.load("items/name,items/visibility");await context.sync();const result=sheets.items.map(sheet=>({name:sheet.name,visibility:sheet.visibility,sheet}));if(!result.length||result.length>200||result.some(x=>typeof x.name!=="string"||!x.name||!["Visible","Hidden","VeryHidden"].includes(x.visibility))||new Set(result.map(x=>x.name)).size!==result.length)throw Error("Worksheet inventory incomplete.");return result;};
+    let before;try{before=await read()}catch{fail("VISIBILITY_UNAVAILABLE","Native visibility inventory incomplete; nothing changed.");}
+    const target=before.find(x=>x.name===input.sheetName),desired=input.visible?"Visible":"Hidden";
+    if(!target||target.visibility==="VeryHidden")fail("VISIBILITY_REFUSED","Only an ordinary named worksheet can be changed; VeryHidden is protected.");
+    if(!input.visible&&target.visibility==="Visible"&&!before.some(x=>x.name!==target.name&&!system(x.name)&&x.visibility==="Visible"))fail("VISIBILITY_REFUSED","Cannot hide last visible ordinary worksheet.");
+    const changed=target.visibility!==desired;
+    if(changed)try{target.sheet.visibility=desired;await context.sync();}catch{fail("VISIBILITY_WRITE_UNVERIFIED","Native visibility assignment failed; inspect before any retry.",true);}
+    let after;try{after=await read()}catch{fail("VISIBILITY_WRITE_UNVERIFIED","Native readback unavailable; inspect before any retry.",changed);}
+    if(after.length!==before.length||after.some((x,i)=>x.name!==before[i].name||x.visibility!==(x.name===target.name?desired:before[i].visibility)))fail("VISIBILITY_WRITE_UNVERIFIED","Worksheet inventory differs; inspect before any retry.",changed);
+    return {host:"Excel",sheetName:target.name,visibility:desired,previousVisibility:target.visibility,changed,scope:"Worksheet.visibility",verification:{ok:true,status:"passed",otherWorksheetsVerified:true,worksheetCount:after.length}};
+  });
+}
+async function excelSetGridlines(input={}){
+  if(typeof input.sheetName!=="string"||!input.sheetName.trim()||input.sheetName!==input.sheetName.trim()||typeof input.showGridlines!=="boolean")throw wordBatchError("INVALID_ARGUMENT","Explicit sheetName and boolean showGridlines required.");
+  if(typeof Office!=="undefined"&&Office.context?.requirements?.isSetSupported&&!Office.context.requirements.isSetSupported("ExcelApi","1.8"))throw wordBatchError("GRIDLINES_UNAVAILABLE","ExcelApi 1.8 worksheet gridlines unavailable; no change.");
+  return Excel.run(async context=>{
+    const sheet=context.workbook.worksheets.getItem(input.sheetName);
+    sheet.load(["name","showGridlines"]);
+    await context.sync();
+    const before=sheet.showGridlines;
+    if(sheet.name!==input.sheetName||typeof before!=="boolean")throw wordBatchError("GRIDLINES_UNAVAILABLE","Exact native worksheet gridline state unavailable; no change.");
+    const changed=before!==input.showGridlines;
+    if(changed)sheet.showGridlines=input.showGridlines;
+    sheet.load(["name","showGridlines"]);await context.sync();
+    if(sheet.name!==input.sheetName||sheet.showGridlines!==input.showGridlines)throw wordBatchError("GRIDLINES_WRITE_UNVERIFIED","Native worksheet gridline readback differs; inspect, do not replay.");
+    return {host:"Excel",sheetName:sheet.name,showGridlines:sheet.showGridlines,previousShowGridlines:before,changed,scope:"Worksheet.showGridlines",verification:{ok:true,status:"passed"}};
+  });
+}
 async function excelRenameWorksheet(input) {
   return Excel.run(async (context) => {
     const sheet = context.workbook.worksheets.getItem(input.oldName);
@@ -557,6 +622,26 @@ function normalizeSyncAnchorName(value = "") {
   return `OCSYNC_${suffix}`;
 }
 
+// Explicit create-only hidden local reference: never retarget or reuse an existing name.
+async function excelCreateNamedRangeVerified(input={}) {
+  const {sheetName,address,anchorName}=input;
+  const refuse=m=>{throw wordBatchError("NAMED_RANGE_PREFLIGHT_REFUSED",m,{possiblyApplied:false});};
+  const box=typeof address==="string"&&/^[A-Z]{1,3}[1-9][0-9]{0,6}(?::[A-Z]{1,3}[1-9][0-9]{0,6})?$/i.test(address)?parseExcelA1RangeRect(address):null;
+  if(typeof sheetName!=="string"||!sheetName.trim()||sheetName!==sheetName.trim()||!box||box.endColumn>16384||box.endRow>1048576||box.rowSpan*box.columnSpan>2000||typeof anchorName!=="string"||!/^OCSYNC_[A-Za-z0-9_]{1,48}$/.test(anchorName))refuse("Exact worksheet/local A1 range <=2,000 cells and explicit OCSYNC_ bounded anchor name required.");
+  const sameBox=raw=>{const b=parseExcelA1RangeRect(raw);return !!b&&sheetNameFromRangeAddress(raw)===sheetName&&['startRow','endRow','startColumn','endColumn'].every(k=>b[k]===box[k]);};
+  return Excel.run(async context=>{
+    const wb=context.workbook,sheet=wb.worksheets.getItem(sheetName);sheet.load("name");const range=sheet.getRange(address);range.load("address,rowCount,columnCount,values,formulas");wb.worksheets.load("items/name");await context.sync();
+    if(sheet.name!==sheetName||!sameBox(range.address)||range.rowCount!==box.rowSpan||range.columnCount!==box.columnSpan||[range.values,range.formulas].some(m=>!Array.isArray(m)||m.length!==box.rowSpan||m.some(row=>!Array.isArray(row)||row.length!==box.columnSpan))||!Array.isArray(wb.worksheets.items)||wb.worksheets.items.length>12)refuse("Native target range/content or bounded sheet inventory unavailable.");
+    if(!wb.names||typeof wb.names.add!=="function")refuse("Native workbook name creation unavailable.");
+    const collections=[{scope:"workbook",collection:wb.names},...wb.worksheets.items.map(s=>({scope:"worksheet:"+s.name,collection:s.names}))];
+    if(collections.some(c=>!c.collection||typeof c.collection.load!=="function")||new Set(collections.map(c=>c.scope)).size!==collections.length)refuse("Native name inventory unavailable.");
+    const inventory=async()=>{for(const x of collections)x.collection.load("items/name,items/formula,items/visible,items/type");await context.sync();const entries=[];for(const x of collections){if(!Array.isArray(x.collection.items))refuse("Native name entries unavailable.");for(const n of x.collection.items){if(typeof n.name!=="string"||typeof n.formula!=="string"||typeof n.visible!=="boolean"||typeof n.type!=="string")refuse("Native name metadata unreadable.");entries.push({scope:x.scope,name:n.name,formula:n.formula,visible:n.visible,type:n.type,item:n});if(entries.length>200)refuse("Native names inventory exceeds 200 entries.");}}return entries;};
+    const before=await inventory();if(before.some(n=>n.name.split("!").pop().toLowerCase()===anchorName.toLowerCase()))refuse("Name already exists in workbook or worksheet scope; no reuse/overwrite permitted.");
+    const state=entries=>entries.map(({item,...e})=>e).sort((a,b)=>(a.scope+"!"+a.name).localeCompare(b.scope+"!"+b.name));const original=JSON.stringify({values:range.values,formulas:range.formulas});let attempted=false;
+    try{attempted=true;const created=wb.names.add(anchorName,range,"Connector Suite DSH verified local range anchor");created.visible=false;await context.sync();const after=await inventory(),newItems=after.filter(n=>n.scope==="workbook"&&n.name===anchorName);if(newItems.length!==1)throw Error("Native new workbook name not uniquely present.");const n=newItems[0],target=n.item.getRange();target.load("address,rowCount,columnCount");target.worksheet.load("name");range.load("values,formulas");await context.sync();const targetVerified=n.visible===false&&n.type==="Range"&&!/[\[\]]/.test(n.formula)&&sameBox(target.address)&&target.worksheet.name===sheetName&&target.rowCount===box.rowSpan&&target.columnCount===box.columnSpan,otherNamesPreserved=after.length===before.length+1&&JSON.stringify(state(before))===JSON.stringify(state(after.filter(x=>x!==n))),contentUnchanged=original===JSON.stringify({values:range.values,formulas:range.formulas}),ok=targetVerified&&otherNamesPreserved&&contentUnchanged;return {host:"Excel",sheetName,address:range.address,anchorName,status:ok?"completed":"stopped",blocksOk:ok,verification:{ok,status:ok?"passed":"mismatch",targetVerified,otherNamesPreserved,contentUnchanged,formula:n.formula,visible:n.visible},...(!ok?{failure:{code:"NAMED_RANGE_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};}
+    catch(error){return {host:"Excel",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"NAMED_RANGE_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false}};}
+  });
+}
 async function excelEnsureNamedRangeAnchor(input = {}) {
   return Excel.run(async (context) => {
     const sheet = input.sheetName
@@ -600,9 +685,17 @@ async function excelReadNamedRange(input = {}) {
   return Excel.run(async (context) => {
     const namedItem = context.workbook.names.getItem(input.anchorName);
     namedItem.load(["name", "formula"]);
+    if(input.__externalBoundedRead){
+      await context.sync();
+      if(typeof namedItem.formula!=="string"||/\[[^\]]+\]/.test(namedItem.formula)||/(?:INDIRECT|OFFSET|WEBSERVICE)\s*\(/i.test(namedItem.formula))throw wordBatchError("READ_BUDGET_EXCEEDED","Named range is external or dynamic; no range resolved.");
+    }
     const range = namedItem.getRange();
-    range.load(["address", "values", "formulas", "numberFormat", "text", "rowCount", "columnCount"]);
     const sheet = range.worksheet;
+    if(input.__externalBoundedRead){
+      range.load(["address","rowCount","columnCount"]);sheet.load("name");await context.sync();
+      if(!Number.isInteger(range.rowCount)||!Number.isInteger(range.columnCount)||range.rowCount*range.columnCount>2000)throw wordBatchError("READ_BUDGET_EXCEEDED","Named range is unavailable or exceeds 2,000 cells.");
+    }
+    range.load(["address", "values", "formulas", "numberFormat", "text", "rowCount", "columnCount"]);
     sheet.load("name");
     await context.sync();
     return {
@@ -1568,6 +1661,48 @@ async function excelReadMergedCells(input = {}) {
     };
   });
 }
+async function excelMergeVerified(input={},merge){
+  const core=globalThis.ConnectorIncremental,plan=core.verifiedMergePlan(input);
+  const fail=(code,message,possiblyApplied=false)=>{throw excelBatchError(code,message,{sheetName:plan.sheetName,address:plan.address,possiblyApplied});};
+  return Excel.run(async context=>{
+    const sheet=context.workbook.worksheets.getItem(plan.sheetName);sheet.load("name");
+    const range=sheet.getRange(plan.address);
+    if(typeof range[merge?"merge":"unmerge"]!=="function")fail("MERGE_PREFLIGHT_UNAVAILABLE","Native merge operation unavailable.");
+    const strictAreas=async probe=>{
+      if(typeof probe.getMergedAreasOrNullObject!=="function")throw Error("Native merged areas API unavailable.");
+      const group=probe.getMergedAreasOrNullObject();group.load(["address","areaCount"]);await context.sync();
+      if(group.isNullObject===true)return [];
+      if(group.isNullObject!==false||!Number.isInteger(group.areaCount)||group.areaCount<1||group.areaCount>100||!group.areas||typeof group.areas.load!=="function")throw Error("Native merge inventory unavailable or exceeds 100.");
+      group.areas.load("items/address,items/rowCount,items/columnCount");await context.sync();
+      const items=group.areas.items;if(!Array.isArray(items)||items.length!==group.areaCount)throw Error("Native merge inventory count mismatch.");
+      return items.map(item=>{
+        const r=parseExcelA1RangeRect(item.address);
+        if(sheetNameFromRangeAddress(item.address)!==plan.sheetName||!r||!Number.isInteger(item.rowCount)||!Number.isInteger(item.columnCount)||item.rowCount<1||item.columnCount<1||item.rowCount*item.columnCount<2)throw Error("Native merge geometry unavailable; anchor-only evidence rejected.");
+        if(r.rowSpan===item.rowCount&&r.columnSpan===item.columnCount)return r.address;
+        // Some desktop builds report just the anchor address but independent native
+        // rowCount/columnCount are complete. Only those actual dimensions prove geometry.
+        if(r.rowSpan===1&&r.columnSpan===1&&r.startRow+item.rowCount-1<=1048576&&r.startColumn+item.columnCount-1<=16384)return columnNameFromIndex(r.startColumn-1)+r.startRow+":"+columnNameFromIndex(r.startColumn+item.columnCount-2)+(r.startRow+item.rowCount-1);
+        throw Error("Native merge address and dimensions disagree.");
+      });
+    };
+    const snapshot=async after=>{
+      const halo=sheet.getRange(plan.haloAddress);halo.load(["address","rowCount","columnCount","values","formulas"]);
+      const used=sheet.getUsedRangeOrNullObject();used.load(["address","rowCount","columnCount"]);await context.sync();
+      const h=parseExcelA1RangeRect(halo.address);
+      if(sheet.name!==plan.sheetName||sheetNameFromRangeAddress(halo.address)!==plan.sheetName||!h||!excelRectsEqual(h,{startRow:plan.halo.r1,startColumn:plan.halo.c1,endRow:plan.halo.r2,endColumn:plan.halo.c2})||halo.rowCount!==h.rowSpan||halo.columnCount!==h.columnSpan)throw Error("Exact native content range unavailable.");
+      const areas=new Set([...(used.isNullObject===true?[]:await strictAreas(used)),...await strictAreas(halo)]);
+      return {geometry:core.verifiedMergeGeometry(plan,[...areas],merge,after),content:core.verifiedMergeContents(plan,halo.values,halo.formulas)};
+    };
+    let before;try{before=await snapshot(false);}catch(e){fail(e.code||"MERGE_PREFLIGHT_UNAVAILABLE",String(e.message||e)+" No write.");}
+    if(before.geometry.exact===merge)return {host:"Excel",sheetName:plan.sheetName,address:plan.address,merged:merge,changed:false,blocksOk:true,verification:{ok:true,status:"passed",exactGeometry:true,contentsPreserved:true,neighborControlsPreserved:true}};
+    try{
+      if(merge)range.merge(false);else range.unmerge();
+      await context.sync();const after=await snapshot(true);
+      if(JSON.stringify(before.content)!==JSON.stringify(after.content)||JSON.stringify(before.geometry.outside)!==JSON.stringify(after.geometry.outside))throw Error("Native content, formula, or neighboring merge geometry changed.");
+      return {host:"Excel",sheetName:plan.sheetName,address:plan.address,merged:merge,changed:true,blocksOk:true,verification:{ok:true,status:"passed",exactGeometry:true,contentsPreserved:true,neighborControlsPreserved:true}};
+    }catch(e){fail("MERGE_UNVERIFIED","Native outcome not verified; inspect before retry: "+String(e.message||e),true);}
+  });
+}
 async function excelMergeCells(input = {}) {
   return Excel.run(async (context) => {
     const sheet = excelWorksheetForInput(context, input);
@@ -1896,6 +2031,40 @@ function tableSummary(table, range, sheetName, warnings = []) {
   };
 }
 
+async function excelStructuredTableVerified(input={},create){
+  const core=globalThis.ConnectorIncremental,plan=core.verifiedExcelStructuredTablePlan(input,create);
+  const fail=(code,message,possiblyApplied=false)=>{throw wordBatchError(code,message,{sheetName:plan.sheetName,tableName:plan.tableName,possiblyApplied});};
+  return Excel.run(async context=>{
+    const sheet=context.workbook.worksheets.getItem(plan.sheetName),tables=context.workbook.tables;sheet.load("name");
+    if(!tables||typeof tables.load!=="function")fail("STRUCTURED_TABLE_UNAVAILABLE","Native workbook table inventory unavailable.");
+    const inventory=async()=>{tables.load("items/name,items/style,items/showBandedRows,items/showBandedColumns,items/highlightFirstColumn,items/highlightLastColumn");await context.sync();if(!Array.isArray(tables.items)||tables.items.length>100)throw Error("Native table inventory exceeds 100.");
+      const entries=tables.items.map(t=>{const r=t.getRange();r.load("address");return {t,r}});await context.sync();
+      return entries.map(({t,r})=>{if(typeof t.name!=="string"||typeof r.address!=="string"||typeof t.style!=="string")throw Error("Native table metadata unavailable.");return {name:t.name,address:r.address,style:t.style,showBandedRows:t.showBandedRows,showBandedColumns:t.showBandedColumns,highlightFirstColumn:t.highlightFirstColumn,highlightLastColumn:t.highlightLastColumn,table:t};});};
+    let before;try{before=await inventory();}catch{fail("STRUCTURED_TABLE_UNAVAILABLE","Native table inventory unreadable; no write.");}
+    if(sheet.name!==plan.sheetName)fail("STRUCTURED_TABLE_TARGET_MISMATCH","Exact worksheet identity required.");
+    const existing=before.find(x=>x.name.toLowerCase()===plan.tableName.toLowerCase());
+    if(create&&existing||!create&&(!existing||existing.name!==plan.tableName||sheetNameFromRangeAddress(existing.address)!==plan.sheetName))fail("STRUCTURED_TABLE_TARGET_MISMATCH","New unique table or exact existing table required.");
+    const range=create?sheet.getRange(plan.address):existing.table.getRange();
+    range.load("address,rowCount,columnCount,values,formulas");let merged=null;
+    if(create){if(typeof range.getMergedAreasOrNullObject!=="function")fail("STRUCTURED_TABLE_UNAVAILABLE","Native merge preflight unavailable.");merged=range.getMergedAreasOrNullObject();merged.load("isNullObject");}
+    await context.sync();
+    if(create&&merged.isNullObject!==true)fail("STRUCTURED_TABLE_MERGED","Merged target refused before write.");
+    if(range.rowCount!==plan.expectedValues.length||range.columnCount!==plan.expectedValues[0].length||JSON.stringify(range.values)!==JSON.stringify(plan.expectedValues)||range.formulas.some((row,r)=>row.some((v,c)=>typeof v==="string"&&v.startsWith("=")&&v!==plan.expectedFormulas?.[r]?.[c]))||plan.expectedFormulas&&JSON.stringify(range.formulas)!==JSON.stringify(plan.expectedFormulas))fail("STRUCTURED_TABLE_TARGET_MISMATCH","Exact native cell values/formulas differ.");
+    if(create){const rect=parseExcelA1RangeRect(plan.address);if(!rect)fail("STRUCTURED_TABLE_TARGET_MISMATCH","Local rectangle unavailable.");
+      for(const e of before.filter(x=>sheetNameFromRangeAddress(x.address)===plan.sheetName)){const r=parseExcelA1RangeRect(String(e.address).replace(/^.*!/,""));if(!r||r.startRow<=rect.endRow&&r.endRow>=rect.startRow&&r.startColumn<=rect.endColumn&&r.endColumn>=rect.startColumn)fail("STRUCTURED_TABLE_OVERLAP","Existing native table overlaps requested source range.");}}
+    const comparable=entries=>entries.map(({table,...entry})=>entry),originalValues=JSON.stringify(range.values),originalFormulas=JSON.stringify(range.formulas),address=range.address;
+    let attempted=false;
+    try{
+      attempted=true;const table=create?sheet.tables.add(range,true):existing.table;if(create)table.name=plan.tableName;
+      for(const [key,value] of Object.entries(plan.format))table[key]=value;
+      await context.sync();const after=await inventory(),current=after.find(x=>x.name===plan.tableName);
+      range.load("values,formulas");await context.sync();
+      const otherBefore=create?before:before.filter(x=>x!==existing),otherAfter=after.filter(x=>x.name!==plan.tableName);
+      if(!current||current.address!==address||after.length!==before.length+(create?1:0)||JSON.stringify(comparable(otherBefore))!==JSON.stringify(comparable(otherAfter))||Object.entries(plan.format).some(([k,v])=>current[k]!==v)||JSON.stringify(range.values)!==originalValues||JSON.stringify(range.formulas)!==originalFormulas)throw Error("Native table data/range/style or other inventory differs.");
+      return {host:"Excel",sheetName:plan.sheetName,tableName:plan.tableName,address,created:create,verification:{ok:true,status:"passed",sourceValuesAndFormulasPreserved:true,otherTablesPreserved:true,verifiedFormat:plan.format}};
+    }catch(e){fail("STRUCTURED_TABLE_UNVERIFIED","Native table outcome not verified; inspect before retry.",attempted);}
+  });
+}
 async function excelListTables(input = {}) {
   return Excel.run(async (context) => {
     const warnings = [];
@@ -1908,6 +2077,7 @@ async function excelListTables(input = {}) {
       const tables = sheet.tables;
       tables.load("items");
       await context.sync();
+      if(input.__externalBoundedRead&&(sheet.name!==input.sheetName||(tables.items||[]).length>100))throw wordBatchError("READ_BUDGET_EXCEEDED","Exact worksheet table inventory unavailable or exceeds 100 tables.");
       for (const table of tables.items || []) {
         tableEntries.push({ table, range: loadTableForSummary(table, warnings), sheetName: sheet.name });
       }
@@ -2077,6 +2247,22 @@ function normalizeEnumValue(value, fallback) {
   return value;
 }
 
+async function excelAddCommentVerified(input={}){
+  const fail=(m,possiblyApplied=false)=>{throw wordBatchError("COMMENT_UNVERIFIED",m,{possiblyApplied});};
+  if(typeof input.sheetName!=="string"||!input.sheetName.trim()||!(/^[A-Z]{1,3}[1-9][0-9]{0,6}$/i).test(input.address||"")||!Object.hasOwn(input,"expectedValue")||typeof input.text!=="string"||!input.text.trim()||input.text.length>1000)fail("Exact single cell, expectedValue and comment text required.");
+  return Excel.run(async context=>{
+    const sheet=context.workbook.worksheets.getItem(input.sheetName),range=sheet.getRange(input.address),comments=context.workbook.comments;sheet.load("name");range.load("address,values,formulas,rowCount,columnCount");await context.sync();
+    if(sheet.name!==input.sheetName||range.rowCount!==1||range.columnCount!==1||JSON.stringify(range.values?.[0]?.[0])!==JSON.stringify(input.expectedValue)||typeof range.formulas?.[0]?.[0]==="string"&&range.formulas[0][0].startsWith("=")&&range.formulas[0][0]!==input.expectedFormula||input.expectedFormula!==undefined&&range.formulas[0][0]!==input.expectedFormula)fail("Exact cell value/formula differs; nothing written.");
+    if(!comments||typeof comments.add!=="function")fail("Native comment insertion unavailable.");
+    const inventory=async()=>{comments.load("items/id,items/content");await context.sync();if(!Array.isArray(comments.items)||comments.items.length>200)throw Error("Native comment inventory unavailable.");const items=comments.items.map(c=>{const location=c.getLocation();location.load("address");return {c,location};});await context.sync();return items.map(({c,location})=>{if(typeof c.id!=="string"||typeof c.content!=="string"||typeof location.address!=="string")throw Error("Native comment content/location unavailable.");return {id:c.id,text:c.content,address:location.address};});};
+    const before=await inventory(),address=range.address,values=JSON.stringify(range.values),formulas=JSON.stringify(range.formulas);
+    if(before.some(c=>c.address===address))fail("Existing comment at exact cell; no duplicate or overwrite.");
+    try{comments.add(address,input.text);await context.sync();const after=await inventory(),ids=new Set(before.map(c=>c.id)),added=after.filter(c=>!ids.has(c.id));range.load("values,formulas");await context.sync();
+      if(added.length!==1||after.length!==before.length+1||added[0].address!==address||added[0].text!==input.text||JSON.stringify(after.filter(c=>ids.has(c.id)))!==JSON.stringify(before)||JSON.stringify(range.values)!==values||JSON.stringify(range.formulas)!==formulas)throw Error("Native comment or original cell mismatch.");
+      return {host:"Excel",sheetName:sheet.name,address,commentId:added[0].id,commented:true,verification:{ok:true,status:"passed",previousCommentsPreserved:true,originalCellPreserved:true}};
+    }catch(e){fail("Native comment outcome not verified; inspect before retry.",true);}
+  });
+}
 async function excelAddComment(input) {
   return Excel.run(async (context) => {
     const sheet = input.sheetName
@@ -2101,6 +2287,78 @@ async function excelAddComment(input) {
   });
 }
 
+async function excelPictureInventory(context,sheet){
+  const shapes=sheet.shapes;if(!shapes||typeof shapes.load!=="function")throw Error("Native shape inventory unavailable.");
+  shapes.load("items/name,items/type,items/left,items/top,items/width,items/height");await context.sync();
+  if(!Array.isArray(shapes.items)||shapes.items.length>100)throw Error("Complete native shape inventory must contain <=100 shapes.");
+  const entries=shapes.items.map(shape=>{const {name,type,left,top,width,height}=shape;
+    if(typeof name!=="string"||!name||typeof type!=="string"||!type||![left,top,width,height].every(Number.isFinite))throw Error("Native shape identity or geometry unreadable.");return {name,type,left,top,width,height,shape};});
+  if(new Set(entries.map(x=>x.name.toLowerCase())).size!==entries.length)throw Error("Native shape names are not unique.");
+  return entries.sort((a,b)=>a.name.localeCompare(b.name));
+}
+async function excelPictureSheetContent(context,sheet){
+  if(typeof sheet.getUsedRangeOrNullObject!=="function")throw Error("Native used-range snapshot unavailable.");
+  const range=sheet.getUsedRangeOrNullObject();range.load("isNullObject");await context.sync();
+  if(range.isNullObject===true)return "empty";
+  range.load("address,rowCount,columnCount");await context.sync();const {address,rowCount:r,columnCount:c}=range;
+  if(range.isNullObject!==false||typeof address!=="string"||![r,c].every(v=>Number.isInteger(v)&&v>=1)||r*c>10000)throw Error("Native used-range proof exceeds 10000 cells or is unreadable.");
+  range.load("values,formulas");await context.sync();const valid=v=>v===null||typeof v==="string"||typeof v==="boolean"||Number.isFinite(v);
+  if(![range.values,range.formulas].every(m=>Array.isArray(m)&&m.length===r&&m.every(row=>Array.isArray(row)&&row.length===c&&row.every(valid))))throw Error("Native values/formula matrix incomplete.");
+  return JSON.stringify({address,values:range.values,formulas:range.formulas});
+}
+function excelRequirePictureApi(){if(typeof Office!=="undefined"&&Office.context?.requirements?.isSetSupported&&!Office.context.requirements.isSetSupported("ExcelApi","1.9"))throw wordBatchError("SHEET_IMAGE_UNAVAILABLE","ExcelApi1.9 native shapes required; no write.",{possiblyApplied:false});}
+async function excelReadPicturesVerified(input={}){
+  excelRequirePictureApi();if(typeof input.sheetName!=="string"||!input.sheetName.trim())throw wordBatchError("SHEET_IMAGE_ARGUMENT","Exact sheetName required.");
+  return Excel.run(async context=>{const sheet=context.workbook.worksheets.getItem(input.sheetName);sheet.load("name");await context.sync();if(sheet.name!==input.sheetName)throw wordBatchError("SHEET_IMAGE_ARGUMENT","Exact worksheet identity required.");
+    const images=(await excelPictureInventory(context,sheet)).filter(x=>x.type==="Image").map(({shape,...item})=>item);return {host:"Excel",sheetName:input.sheetName,images,coverage:"completeNativeImageShapes",verification:{ok:true,status:"passed"}};});
+}
+async function excelPictureVerified(input={},insert){
+  excelRequirePictureApi();const core=globalThis.ConnectorIncremental,plan=core.verifiedSheetImagePlan(input,insert),close=core.sheetImageClose;
+  const fail=(code,message,possiblyApplied=false)=>{throw wordBatchError(code,message,{sheetName:plan.sheetName,name:plan.name,possiblyApplied,replay:false});};
+  const plain=x=>x.map(({shape,...item})=>item),readLock=async(context,shape)=>{shape.load("lockAspectRatio");await context.sync();if(typeof shape.lockAspectRatio!=="boolean")throw Error("Native aspect lock unreadable.");return shape.lockAspectRatio;};
+  return Excel.run(async context=>{
+    const sheet=context.workbook.worksheets.getItem(plan.sheetName);sheet.load("name");await context.sync();if(input.operationScope?.mode==="selection"||sheet.name!==plan.sheetName)fail("SHEET_IMAGE_ARGUMENT","Exact worksheet identity required.");
+    let before,content,existing,left,top,priorLock;
+    try{before=await excelPictureInventory(context,sheet);content=await excelPictureSheetContent(context,sheet);existing=before.find(x=>x.name.toLowerCase()===plan.name.toLowerCase());
+      if(insert){if(existing)throw Error("Shape name already exists.");const anchor=sheet.getRange(plan.address);anchor.load("left,top,rowCount,columnCount");await context.sync();left=anchor.left;top=anchor.top;
+        if(!Number.isFinite(left)||!Number.isFinite(top)||anchor.rowCount!==1||anchor.columnCount!==1||typeof sheet.shapes.addImage!=="function"||typeof input.imageBase64!=="string"||!input.imageBase64||!input.materialMeta||!/^([0-9a-f]{64})$/.test(input.materialMeta.sha256))throw Error("Native insertion, validated image bytes or exact anchor unavailable.");
+      }else{if(!existing||existing.name!==plan.name||existing.type!=="Image"||!close(existing.width,plan.expectedWidth)||!close(existing.height,plan.expectedHeight))throw Error("Exact native image or expected dimensions differ.");left=existing.left;top=existing.top;priorLock=await readLock(context,existing.shape);}
+    }catch(e){fail("SHEET_IMAGE_PREFLIGHT_REFUSED",e.message+" Nothing written.");}
+    try{
+      let shape;
+      if(insert){shape=sheet.shapes.addImage(input.imageBase64);if(!shape)throw Error("No native shape returned.");shape.name=plan.name;await context.sync();priorLock=await readLock(context,shape);shape.left=left;shape.top=top;}
+      else shape=existing.shape;
+      shape.lockAspectRatio=false;shape.width=plan.width;shape.height=plan.height;shape.lockAspectRatio=priorLock;await context.sync();
+      const after=await excelPictureInventory(context,sheet),item=after.find(x=>x.name===plan.name),others=before.filter(x=>x.name!==plan.name);
+      if(after.length!==before.length+(insert?1:0)||!item||item.type!=="Image"||!close(item.left,left)||!close(item.top,top)||!close(item.width,plan.width)||!close(item.height,plan.height)||await readLock(context,item.shape)!==priorLock||JSON.stringify(plain(after.filter(x=>x.name!==plan.name)))!==JSON.stringify(plain(others))||await excelPictureSheetContent(context,sheet)!==content)throw Error("Picture geometry/type, unrelated shapes or worksheet data differ.");
+      return {host:"Excel",sheetName:plan.sheetName,image:plain([item])[0],inserted:insert,formatted:!insert,...(insert?{materialDigest:input.materialMeta.sha256}:{}),verification:{ok:true,status:"passed",nativeImageTypeVerified:true,geometryVerified:true,otherShapesPreserved:true,targetSheetValuesAndFormulasPreserved:true,sourceBytesReRead:false}};
+    }catch(e){fail("SHEET_IMAGE_WRITE_UNVERIFIED","Native picture may have changed: "+e.message+" Inspect before retry; no replay.",true);}
+  });
+}
+// ExcelApi1.9 ShapeCollection.addGeometricShape / ShapeFill / ShapeLineFormat.
+async function excelInsertShapeVerified(input={}){
+  excelRequirePictureApi();const core=globalThis.ConnectorIncremental,plan=core.verifiedSheetImagePlan(input,true),close=core.sheetImageClose;
+  const fail=(code,message,possiblyApplied=false)=>{throw wordBatchError(code,message,{sheetName:plan.sheetName,name:plan.name,possiblyApplied,replay:false});};
+  const geometry=input.shapeType==="rectangle"?"Rectangle":input.shapeType==="oval"?"Ellipse":null,colors={};
+  if(!geometry||input.operationScope?.mode==="selection")fail("SHEET_SHAPE_ARGUMENT","Explicit rectangle or oval, exact worksheet only.");
+  for(const k of ["fillColor","lineColor"])if(input[k]!==undefined){if(typeof input[k]!=="string"||!/^#[0-9a-f]{6}$/i.test(input[k]))fail("SHEET_SHAPE_ARGUMENT","Explicit #RRGGBB colors only.");colors[k]=input[k].toUpperCase();}
+  const plain=x=>x.map(({shape,...item})=>item),color=v=>typeof v==="string"&&/^#?[0-9a-f]{6}$/i.test(v)?("#"+v.replace(/^#/,"")).toUpperCase():null;
+  return Excel.run(async context=>{
+    const sheet=context.workbook.worksheets.getItem(plan.sheetName);sheet.load("name");await context.sync();if(sheet.name!==plan.sheetName)fail("SHEET_SHAPE_ARGUMENT","Exact worksheet identity required.");
+    let before,content,left,top;
+    try{before=await excelPictureInventory(context,sheet);content=await excelPictureSheetContent(context,sheet);if(before.some(x=>x.name.toLowerCase()===plan.name.toLowerCase()))throw Error("Shape name already exists.");const anchor=sheet.getRange(plan.address);anchor.load("left,top,rowCount,columnCount");await context.sync();left=anchor.left;top=anchor.top;if(!Number.isFinite(left)||!Number.isFinite(top)||anchor.rowCount!==1||anchor.columnCount!==1||typeof sheet.shapes.addGeometricShape!=="function")throw Error("Exact native geometric shape insertion or anchor unavailable.");}catch(e){fail("SHEET_SHAPE_PREFLIGHT_REFUSED",e.message+" Nothing written.");}
+    try{
+      const shape=sheet.shapes.addGeometricShape(geometry);if(!shape)throw Error("Native shape not returned.");shape.name=plan.name;shape.left=left;shape.top=top;shape.width=plan.width;shape.height=plan.height;
+      if(colors.fillColor){if(typeof shape.fill?.setSolidColor!=="function")throw Error("Native solid fill unavailable.");shape.fill.setSolidColor(colors.fillColor);}
+      if(colors.lineColor){if(!shape.lineFormat)throw Error("Native line format unavailable.");shape.lineFormat.visible=true;shape.lineFormat.color=colors.lineColor;}
+      await context.sync();const after=await excelPictureInventory(context,sheet),item=after.find(x=>x.name===plan.name);
+      if(after.length!==before.length+1||!item||item.type!=="GeometricShape"||!close(item.left,left)||!close(item.top,top)||!close(item.width,plan.width)||!close(item.height,plan.height)||JSON.stringify(plain(after.filter(x=>x.name!==plan.name)))!==JSON.stringify(plain(before))||await excelPictureSheetContent(context,sheet)!==content)throw Error("Native shape geometry/type, unrelated shapes or worksheet data differ.");
+      item.shape.load("geometricShapeType");if(colors.fillColor)item.shape.fill.load("type,foregroundColor");if(colors.lineColor)item.shape.lineFormat.load("visible,color");await context.sync();
+      if(item.shape.geometricShapeType!==geometry||colors.fillColor&&(item.shape.fill.type!=="Solid"||color(item.shape.fill.foregroundColor)!==colors.fillColor)||colors.lineColor&&(item.shape.lineFormat.visible!==true||color(item.shape.lineFormat.color)!==colors.lineColor))throw Error("Native geometric subtype or requested RGB/visibility differs.");
+      return {host:"Excel",sheetName:plan.sheetName,shape:{...plain([item])[0],shapeType:input.shapeType,...colors},inserted:true,verification:{ok:true,status:"passed",nativeAutoShapeTypeVerified:true,geometryVerified:true,otherShapesPreserved:true,targetSheetValuesAndFormulasPreserved:true,verifiedColors:colors}};
+    }catch(e){fail("SHEET_SHAPE_WRITE_UNVERIFIED","Native geometric shape may have been inserted: "+e.message+" Inspect before retry; no replay.",true);}
+  });
+}
 async function excelAddImage(input) {
   return Excel.run(async (context) => {
     const warnings = [];
@@ -2300,6 +2558,62 @@ async function excelClearRange(input) {
   });
 }
 
+async function excelInsertColumnsVerified(input={}){return excelVerifiedStructural(input,false);}
+async function excelRenameWorksheetVerified(input={}){return excelVerifiedStructural(input,true);}
+async function excelVerifiedStructural(input,rename){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=rename?core.verifiedRenameWorksheetPlan(input):core.verifiedInsertColumnPlan(input);
+  const fail=(reason,details={})=>{throw wordBatchError("STRUCTURE_PREFLIGHT_REFUSED","Cannot prove bounded native whole-workbook structural operation safety; nothing written.",{reason,possiblyApplied:false,...details});};
+  if(typeof Office!=="undefined"&&Office.context?.requirements?.isSetSupported&&!Office.context.requirements.isSetSupported("ExcelApi","1.14"))fail("native_requirement_set_unavailable");
+  return Excel.run(async context=>{
+    const book=context.workbook;
+    const snapshot=async preflight=>{
+      const sheets=book.worksheets;sheets.load("items/name");const collections=[];
+      const checkCollection=(owner,property)=>{const c=owner[property];if(!c||typeof c.load!=="function")fail("native_complex_collection_unavailable",{property});c.load("items");collections.push({c,property});};
+      if(preflight)for(const property of ["names","comments","notes","queries"])checkCollection(book,property);
+      await context.sync();
+      if(!Array.isArray(sheets.items)||!sheets.items.length||sheets.items.length>12||sheets.items.some(s=>/^__(WPS|DSH)_.*__$/i.test(s.name))||new Set(sheets.items.map(s=>s.name)).size!==sheets.items.length)fail("worksheet_inventory_unavailable");
+      const entries=[];
+      for(const sheet of sheets.items){
+        const used=sheet.getUsedRange();used.load("rowIndex,columnIndex,rowCount,columnCount");
+        if(preflight)for(const property of ["names","tables","charts","shapes","pivotTables"])checkCollection(sheet,property);
+        entries.push({sheet,used});
+      }
+      await context.sync();
+      if(preflight&&collections.some(({c})=>!Array.isArray(c.items)||c.items.length!==0))fail("complex_workbook_objects_present_or_unreadable");
+      let total=0;
+      for(const {sheet,used} of entries){const r=used.rowCount,c=used.columnCount;
+        if(![used.rowIndex,used.columnIndex,r,c].every(Number.isInteger)||r<1||c<1||total+r*c>10000)fail("native_used_range_budget_or_shape",{sheetName:sheet.name});
+        total+=r*c;if(preflight&&!rename&&sheet.name===plan.sheetName&&used.columnIndex+c+plan.count>16384)fail("used_range_right_edge_overflow");
+        used.load("values,formulas");
+      }
+      const guards=[];
+      if(preflight)for(const {sheet,used} of entries){
+        if(typeof used.getMergedAreasOrNullObject!=="function"||typeof used.getCellProperties!=="function")fail("native_merge_or_hyperlink_proof_unavailable");
+        const merged=used.getMergedAreasOrNullObject();merged.load("isNullObject");
+        const all=sheet.getRange();
+        if(typeof all.getSpecialCellsOrNullObject!=="function")fail("native_validation_proof_unavailable");
+        const validation=all.getSpecialCellsOrNullObject("DataValidations"),cf=all.getSpecialCellsOrNullObject("ConditionalFormats");validation.load("isNullObject");cf.load("isNullObject");
+        const hyperlinks=used.getCellProperties({hyperlink:true});guards.push({sheet,used,merged,validation,cf,hyperlinks});
+      }
+      await context.sync();
+      for(const g of guards){
+        if(g.merged.isNullObject!==true||g.validation.isNullObject!==true||g.cf.isNullObject!==true)fail("merge_validation_conditional_format_present_or_unreadable",{sheetName:g.sheet.name});
+        const v=g.hyperlinks.value;if(!Array.isArray(v)||v.length!==g.used.rowCount||v.some(row=>!Array.isArray(row)||row.length!==g.used.columnCount||row.some(cell=>!cell||!Object.hasOwn(cell,"hyperlink")||cell.hyperlink&&(cell.hyperlink.address||cell.hyperlink.documentReference))))fail("hyperlink_present_or_unreadable",{sheetName:g.sheet.name});
+      }
+      return entries.map(({sheet,used})=>({name:sheet.name,row:used.rowIndex+1,column:used.columnIndex+1,values:used.values,formulas:used.formulas}));
+    };
+    const before=await snapshot(true),expected=core.verifiedStructuralContent(before,plan);
+    if(Date.now()-began>20000)fail("native_preflight_budget_reached");
+    const target=book.worksheets.getItem(plan.sheetName);target.load("name");let range=null;if(!rename){range=target.getRange(plan.range);range.load("rowCount,columnCount");}await context.sync();
+    if(target.name!==plan.sheetName||!rename&&(range.rowCount!==1048576||range.columnCount!==plan.count||typeof range.insert!=="function"))fail("native_full_column_bounds_unproven");
+    if(Date.now()-began>20000)fail("native_preflight_budget_reached");
+    try{
+      if(rename)target.name=plan.renameTo;else range.insert("Right");await context.sync();
+      const after=core.verifiedStructuralContent(await snapshot(false)),verification=core.verifiedStructuralCompare(expected,after);
+      return {host:"Excel",sheetName:plan.sheetName,...(rename?{oldName:plan.sheetName,newName:plan.renameTo}:{column:plan.column,count:plan.count}),status:verification.ok?"completed":"stopped",blocksOk:verification.ok,verification:{...verification,contentsAndCrossSheetFormulaReferences:verification.ok,fullStyleAndExternalDependencyCoverage:false,scope:"boundedSimpleWorkbook"},timings:{totalMs:Date.now()-began},...(!verification.ok?{failure:{code:"STRUCTURE_INSERT_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};
+    }catch(error){return {host:"Excel",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"STRUCTURE_INSERT_UNVERIFIED",message:error.message,possiblyApplied:true,replay:false},timings:{totalMs:Date.now()-began}};}
+  });
+}
 async function excelInsertRange(input) {
   return Excel.run(async (context) => {
     const sheet = input.sheetName
@@ -2345,6 +2659,31 @@ async function excelDeleteRange(input) {
   });
 }
 
+// Literal dropdown rules only. Per-cell native rule confirmation; no cached/input-derived proof.
+async function excelListValidationVerified(input={}) {
+  const {sheetName,address,action,options}=input;
+  const refuse=m=>{throw wordBatchError("VALIDATION_PREFLIGHT_REFUSED",m,{possiblyApplied:false});};
+  const optsValid=Array.isArray(options)&&options.length>=1&&options.length<=30&&options.every(x=>typeof x==="string"&&x.length>0&&x===x.trim()&&!/[=,;\r\n\t\x00-\x1f]/.test(x)&&!/^[-+@]/.test(x))&&new Set(options).size===options.length&&options.join(",").length<=255;
+  const rect=typeof address==="string"&&/^[A-Z]{1,3}[1-9][0-9]{0,6}(?::[A-Z]{1,3}[1-9][0-9]{0,6})?$/i.test(address)?parseExcelA1RangeRect(address):null;
+  if(typeof sheetName!=="string"||!sheetName.trim()||sheetName!==sheetName.trim()||!rect||rect.endRow>1048576||rect.endColumn>16384||rect.rowSpan*rect.columnSpan>100||!optsValid||!["set","clear"].includes(action))refuse("Exact sheet and local range <=100 cells, literal unique options <=255 characters and set/clear required.");
+  const source=options.join(","),match=(type,rule)=>type==="List"&&rule?.list?.source===source&&rule.list.inCellDropDown===true;
+  return Excel.run(async context=>{
+    const sheet=context.workbook.worksheets.getItem(sheetName);sheet.load("name");const target=sheet.getRange(address);target.load("address,rowCount,columnCount,values,formulas");
+    if(!target.dataValidation||typeof target.getCell!=="function")refuse("Native validation API unavailable.");
+    const entries=[];for(let r=0;r<rect.rowSpan;r++)for(let c=0;c<rect.columnSpan;c++){const cell=target.getCell(r,c),v=cell.dataValidation;if(!v||typeof v.load!=="function")refuse("Native per-cell rule unreadable.");v.load("type,rule,prompt,errorAlert");entries.push(v);}
+    await context.sync();
+    if(sheet.name!==sheetName||target.rowCount!==rect.rowSpan||target.columnCount!==rect.columnSpan||!Array.isArray(target.values)||!Array.isArray(target.formulas))refuse("Native range or sheet proof unavailable.");
+    const nativeAddress=String(target.address||""),actual=parseExcelA1RangeRect(nativeAddress);if(!actual||sheetNameFromRangeAddress(nativeAddress)!==sheetName||["startRow","endRow","startColumn","endColumn"].some(k=>actual[k]!==rect[k]))refuse("Native address differs.");
+    if(entries.some(v=>!v.prompt||!v.errorAlert||[v.prompt,v.errorAlert].some(x=>!x||typeof x!=="object"||[x.title,x.message].some(t=>typeof t!=="string"||t!==""))||(action==="set"?v.type!=="None":!match(v.type,v.rule))))refuse(action==="set"?"Existing/mixed validation cannot be overwritten.":"Clear requires exact matching literal dropdown in every cell.");
+    const baseline=JSON.stringify({values:target.values,formulas:target.formulas});
+    if(action==="clear"&&typeof target.dataValidation.clear!=="function")refuse("Native clear unavailable.");
+    let attempted=false;
+    try{attempted=true;if(action==="set")target.dataValidation.rule={list:{source,inCellDropDown:true}};else target.dataValidation.clear();await context.sync();target.load("values,formulas");for(const v of entries)v.load("type,rule");await context.sync();
+      const contentUnchanged=baseline===JSON.stringify({values:target.values,formulas:target.formulas}),verifiedCells=entries.filter(v=>action==="set"?match(v.type,v.rule):v.type==="None").length,ok=contentUnchanged&&verifiedCells===entries.length;
+      return {host:"Excel",sheetName,address:nativeAddress,action,status:ok?"completed":"stopped",blocksOk:ok,verification:{ok,status:ok?"passed":"mismatch",contentUnchanged,verifiedCells,expectedCells:entries.length,source:"native per-cell DataValidation.type and rule",coverage:"target values/formulas and every target validation"},...(!ok?{failure:{code:"VALIDATION_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};
+    }catch(error){return {host:"Excel",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"VALIDATION_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false}};}
+  });
+}
 async function excelSetDataValidation(input) {
   return Excel.run(async (context) => {
     const sheet = input.sheetName
@@ -2485,6 +2824,7 @@ async function excelListComments(input = {}) {
     comments.load("items");
     await context.sync();
     const items = comments.items || [];
+    if(input.__externalBoundedRead&&items.length>200)throw wordBatchError("READ_BUDGET_EXCEEDED","Workbook comment inventory exceeds 200.");
     const locations = new Map();
     for (const comment of items) {
       try {
@@ -2714,6 +3054,40 @@ async function excelGetColumnWidths(input = {}) {
   });
 }
 
+// Deterministic report width recommendation, with exact column scoping and native readback.
+async function excelAutofitColumnsVerified(input={}) {
+  const {sheetName,sampleAddress,columns,mode="report"}=input;
+  const refuse=m=>{throw wordBatchError("AUTOFIT_PREFLIGHT_REFUSED",m,{possiblyApplied:false});};
+  const box=typeof sampleAddress==="string"&&/^[A-Z]{1,3}[1-9][0-9]{0,6}(?::[A-Z]{1,3}[1-9][0-9]{0,6})?$/.test(sampleAddress)?parseExcelA1RangeRect(sampleAddress):null;
+  if(typeof sheetName!=="string"||!sheetName.trim()||sheetName!==sheetName.trim()||!box||box.endRow>1048576||box.endColumn>16384||box.rowSpan>200||box.columnSpan>30||box.rowSpan*box.columnSpan>2000||!Array.isArray(columns)||columns.length<1||columns.length>30||new Set(columns).size!==columns.length||columns.some(c=>typeof c!=="string"||!/^[A-Z]{1,3}$/.test(c)||!Array.from({length:box.columnSpan},(_,i)=>columnNameFromIndex(box.startColumn-1+i)).includes(c))||!['report','compact','content'].includes(mode))refuse("Explicit sheet, local sample <=2,000 cells/200 rows/30 columns and unique columns contained in sample required.");
+  const roles=input.roles??{};if(!roles||typeof roles!=="object"||Array.isArray(roles)||Object.entries(roles).some(([c,r])=>!columns.includes(c)||!['amount','percent','remark','project','text'].includes(r)))refuse("Roles must map specified columns to known role strings.");
+  return Excel.run(async context=>{
+    const sheet=context.workbook.worksheets.getItem(sheetName);sheet.load("name");if(typeof sheet.getUsedRangeOrNullObject!=="function")refuse("Native used-content range unavailable.");
+    const sample=sheet.getRange(sampleAddress);sample.load("address,rowCount,columnCount,text");sample.format.load("wrapText");
+    const used=sheet.getUsedRangeOrNullObject(true);used.load("isNullObject,address,rowCount,columnCount,rowIndex,columnIndex");await context.sync();
+    if(sheet.name!==sheetName||sheetNameFromRangeAddress(sample.address)!==sheetName||sample.rowCount!==box.rowSpan||sample.columnCount!==box.columnSpan||!Array.isArray(sample.text)||sample.text.length!==box.rowSpan||sample.text.some(r=>!Array.isArray(r)||r.length!==box.columnSpan||r.some(t=>typeof t!=="string"))||textMatrixHasHashes(sample.text))refuse("Native sample address/display text unavailable or contains ####; supply readable sample.");
+    const actualBox=parseExcelA1RangeRect(sample.address);if(!actualBox||['startRow','endRow','startColumn','endColumn'].some(k=>actualBox[k]!==box[k]))refuse("Native sample coordinates differ.");
+    if(!used.isNullObject&&(![used.rowCount,used.columnCount].every(n=>Number.isInteger(n)&&n>0)||!Number.isInteger(used.columnIndex)||used.columnIndex<0||used.rowCount*used.columnCount>10000||used.columnCount>96))refuse("Whole native used content proof bounded to 10,000 cells/96 columns.");
+    if(!used.isNullObject)used.load("values,formulas");
+    const controlled=new Set();if(!used.isNullObject)for(let i=used.columnIndex;i<used.columnIndex+used.columnCount;i++)controlled.add(i);
+    for(const col of columns){const n=parseExcelA1RangeRect(col+"1").startColumn-1;for(let i=Math.max(0,n-1);i<=Math.min(16383,n+1);i++)controlled.add(i);}
+    if(controlled.size>128)refuse("Native width proof exceeds 128 columns.");
+    const entries=[...controlled].sort((a,b)=>a-b).map(i=>{const col=columnNameFromIndex(i),r=sheet.getRange(`${col}:${col}`);r.load("rowIndex,columnIndex,rowCount,columnCount,columnHidden");r.format.load("columnWidth");return {i,col,r};});await context.sync();
+    const valid=e=>e.r.columnIndex===e.i&&e.r.rowIndex===0&&e.r.columnCount===1&&e.r.rowCount===1048576&&typeof e.r.columnHidden==="boolean"&&typeof e.r.format.columnWidth==="number"&&Number.isFinite(e.r.format.columnWidth)&&e.r.format.columnWidth>=0;
+    if(entries.some(e=>!valid(e)||columns.includes(e.col)&&e.r.columnHidden))refuse("Exact full column width/visibility unavailable or selected column is hidden.");
+    const baseline=()=>used.isNullObject?"empty":JSON.stringify({address:used.address,values:used.values,formulas:used.formulas});
+    if(!used.isNullObject&&(!Array.isArray(used.values)||!Array.isArray(used.formulas)||[used.values,used.formulas].some(m=>m.length!==used.rowCount||m.some(r=>!Array.isArray(r)||r.length!==used.columnCount))))refuse("Native content matrices unavailable.");
+    const contentBefore=baseline(),wrapBefore=sample.format.wrapText;if(typeof used.isNullObject!=="boolean"||wrapBefore!==null&&typeof wrapBefore!=="boolean")refuse("Native sample wrap or used-content state unavailable.");const states=entries.map(e=>({col:e.col,width:e.r.format.columnWidth,hidden:e.r.columnHidden}));
+    const decisions=columns.map(col=>{const i=parseExcelA1RangeRect(col+"1").startColumn-box.startColumn,values=columnValues(sample.text,i,box.rowSpan),role=detectColumnRole(col,values,roles[col]||(col===columnNameFromIndex(box.startColumn-1)?"project":"")),maxLength=values.reduce((max,v)=>Math.max(max,textVisualLength(v)),0),recommendedWidth=recommendedWidthForColumn(role,maxLength,mode),officeJsWidth=excelUiColumnWidthToOfficeJs(recommendedWidth);return {column:col,role,sampledMaxTextLength:maxLength,recommendedWidth,officeJsWidth};});
+    const targets=new Map(decisions.map(d=>[d.column,d.officeJsWidth]));let attempted=false;
+    try{for(const e of entries)if(targets.has(e.col)){attempted=true;e.r.format.columnWidth=targets.get(e.col);}await context.sync();
+      const afterUsed=sheet.getUsedRangeOrNullObject(true);afterUsed.load("isNullObject,address,rowCount,columnCount");sample.format.load("wrapText");for(const e of entries){e.r.load("columnHidden");e.r.format.load("columnWidth");}await context.sync();
+      let contentAfter="empty";if(!afterUsed.isNullObject){if(afterUsed.rowCount*afterUsed.columnCount>10000)throw Error("After-used-range exceeds budget.");afterUsed.load("values,formulas");await context.sync();contentAfter=JSON.stringify({address:afterUsed.address,values:afterUsed.values,formulas:afterUsed.formulas});}
+      const checks=entries.map((e,i)=>({column:e.col,requested:targets.get(e.col)??null,actual:e.r.format.columnWidth,ok:valid(e)&&e.r.columnHidden===states[i].hidden&&Math.abs(e.r.format.columnWidth-(targets.get(e.col)??states[i].width))<=(targets.has(e.col)?1:0.01)}));
+      const contentUnchanged=contentBefore===contentAfter,wrapUnchanged=wrapBefore===sample.format.wrapText,ok=contentUnchanged&&wrapUnchanged&&checks.every(c=>c.ok);return {host:"Excel",sheetName,sampleAddress,status:ok?"completed":"stopped",blocksOk:ok,decisions,verification:{ok,status:ok?"passed":"mismatch",contentUnchanged,wrapUnchanged,checks,coverage:"whole used-content values/formulas, used/target-adjacent column widths and visibility, sample wrapText"},...(!ok?{failure:{code:"AUTOFIT_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};}
+    catch(error){return {host:"Excel",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"AUTOFIT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false}};}
+  });
+}
 async function excelAutofitColumns(input = {}) {
   return Excel.run(async (context) => {
     const sheet = input.sheetName ? context.workbook.worksheets.getItem(input.sheetName) : context.workbook.worksheets.getActiveWorksheet();
@@ -4203,6 +4577,33 @@ async function wordReadBodyParagraphSequence(context) {
   if(items.length>2000||items.reduce((n,p)=>n+p.text.length,0)>200000)throw wordBatchError("PLAN_PARAGRAPH_VERIFY_LIMIT","Body exceeds verified insertion snapshot limit; no write authorized.");
   return items.map(p=>p.text);
 }
+async function wordAnchorPlainSnapshot(context){
+  if(String(await readWordRevisionMode(context)).toLowerCase()!=="off")throw wordBatchError("PLAN_ANCHOR_UNVERIFIABLE","Change tracking must be off.");
+  const body=context.document.body,paragraphs=body?.paragraphs,tables=body?.tables;
+  if(!paragraphs||typeof paragraphs.load!=="function"||!tables||typeof tables.load!=="function"||typeof body.getOoxml!=="function")throw wordBatchError("PLAN_ANCHOR_UNVERIFIABLE","Native plain body and OOXML proof unavailable.");
+  paragraphs.load("items/text");tables.load("items");const packed=body.getOoxml();await context.sync();
+  const items=paragraphs.items,xml=packed.value;
+  if(!Array.isArray(tables.items)||tables.items.length||!Array.isArray(items)||!items.length||items.length>2000||items.some(p=>typeof p.text!=="string"||/[\x00-\x08\x0a-\x1f]/.test(p.text))||items.reduce((n,p)=>n+p.text.length+1,0)>200000||typeof xml!=="string"||xml.length>2000000)throw wordBatchError("PLAN_ANCHOR_UNVERIFIABLE","Only complete bounded plain paragraph body with no tables is supported.");
+  // Native body OOXML supplies independent proof, including hidden revisions that native visible text can omit.
+  const bodies=xml.match(/<w:body\b[^>]*>[\s\S]*?<\/w:body>/g)||[];
+  if(bodies.length!==1||!/(?:xmlns:w\s*=\s*["']http:\/\/schemas.openxmlformats.org\/wordprocessingml\/2006\/main["'])/.test(xml)||/<w:(?:tbl|ins|del|moveFrom|moveTo|moveFromRangeStart|moveFromRangeEnd|moveToRangeStart|moveToRangeEnd|[A-Za-z]+PrChange|cellIns|cellDel|cellMerge|customXmlInsRangeStart|customXmlDelRangeStart|sdt|customXml|drawing|pict|object|fldSimple|fldChar|instrText|altChunk|hyperlink|commentRangeStart|commentRangeEnd|commentReference|footnoteReference|endnoteReference|br)\b/.test(bodies[0])||(bodies[0].match(/<w:p\b/g)||[]).length!==items.length)throw wordBatchError("PLAN_ANCHOR_UNVERIFIABLE","Native serialized plain body structure/revision proof failed; no write.");
+  return {items,texts:items.map(p=>p.text)};
+}
+async function wordInsertParagraphsAtAnchorVerified(input={}) {
+  const started=Date.now(),plan=globalThis.ConnectorIncremental.verifiedAnchorParagraphPlan(input,"word");
+  return Word.run(async context=>{
+    const before=await wordAnchorPlainSnapshot(context),anchor=before.items[plan.index];
+    if(!anchor||anchor.text!==plan.expectedText||typeof anchor.insertParagraph!=="function")throw wordBatchError("PLAN_ANCHOR_CHANGED","Exact native body paragraph index/text/insert API mismatch; nothing written.");
+    const offset=plan.index+(plan.position==="after"?1:0),expected=before.texts.slice(0,offset).concat(plan.items,before.texts.slice(offset));
+    if(expected.length>2000||expected.reduce((n,t)=>n+t.length+1,0)>200000)throw wordBatchError("PLAN_ANCHOR_UNVERIFIABLE","Expected body exceeds verification budget; nothing written.");
+    try{
+      const after=plan.position==="after",order=after?[...plan.items].reverse():plan.items;
+      for(const text of order)anchor.insertParagraph(text,after?"After":"Before");
+      await context.sync();const actual=await wordAnchorPlainSnapshot(context),ok=actual.texts.length===expected.length&&actual.texts.every((t,i)=>t===expected[i]);
+      return {host:"Word",status:ok?"completed":"stopped",blocksOk:ok,verification:{ok,status:ok?"passed":"mismatch",anchorIndex:plan.index,position:plan.position,paragraphsBefore:before.texts.length,paragraphsAfter:actual.texts.length,expectedInsertedParagraphs:plan.items.length,positionVerified:ok,originalParagraphSequencePreserved:ok,plainBodyNoTablesOrRevisions:true},timings:{totalMs:Date.now()-started},...(!ok?{failure:{code:"INSERT_POSITION_OR_PARAGRAPH_MISMATCH",possiblyApplied:true,replay:false,message:"Native paragraph sequence differs; inspect, never replay."}}:{})};
+    }catch(e){return {host:"Word",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown",positionVerified:false},failure:{code:"INSERT_VERIFY_UNAVAILABLE",possiblyApplied:true,replay:false,message:e.message},timings:{totalMs:Date.now()-started}};}
+  });
+}
 async function wordInsertText(input) {
   const started=Date.now();
   if (input.executionMode === "incremental") return Word.run(async context => {
@@ -4335,6 +4736,85 @@ async function getWordInlinePictureTarget(context, target = "Selection", warning
   return { picture: null, source: "First", pictureCount: bodyPictures.items?.length || 0, reason: "no inline picture in document" };
 }
 
+async function wordStrictInlinePictures(context,includeLock=false){
+  const collection=context.document.body.inlinePictures;
+  if(!collection||typeof collection.load!=="function")throw wordBatchError("PLAN_IMAGE_VERIFY_UNAVAILABLE","Native inline picture collection unavailable.");
+  collection.load("items");await context.sync();
+  const pictures=collection.items;if(!Array.isArray(pictures)||pictures.length>100)throw wordBatchError("PLAN_IMAGE_VERIFY_UNAVAILABLE","Native inline picture inventory unavailable or exceeds limit.");
+  for(const p of pictures)p.load(["width","height","altTextTitle",...(includeLock?["lockAspectRatio"]:[])]);
+  if(pictures.length)await context.sync();
+  const images=pictures.map((p,index)=>{
+    if(typeof p.width!=="number"||typeof p.height!=="number"||!Number.isFinite(p.width)||!Number.isFinite(p.height)||p.width<=0||p.height<=0||typeof p.altTextTitle!=="string")throw wordBatchError("PLAN_IMAGE_VERIFY_UNAVAILABLE","Native picture dimensions or alt title unavailable.");
+    if(includeLock&&typeof p.lockAspectRatio!=="boolean")throw wordBatchError("PLAN_IMAGE_VERIFY_UNAVAILABLE","Native aspect lock unavailable.");
+    return {index,width:p.width,height:p.height,altTextTitle:p.altTextTitle,...(includeLock?{lockAspectRatio:p.lockAspectRatio}:{})};
+  });
+  return {pictures,images};
+}
+async function wordReadImagesVerified(){
+  return Word.run(async context=>{
+    const {images}=await wordStrictInlinePictures(context);
+    return {host:"Word",indexBase:0,scope:"inlineOnly",images,verification:{ok:true,status:"passed",count:images.length}};
+  });
+}
+function wordSetStrictImageDimensions(picture,format){
+  if(format.lockAspectRatio!==undefined)picture.lockAspectRatio=format.lockAspectRatio;
+  if(format.width!==undefined)picture.width=format.width;
+  if(format.height!==undefined)picture.height=format.height;
+}
+async function wordInsertImageVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,format=core.verifiedImageDimensions(input);
+  if(input.location!=="DocumentEnd"||input.operationScope?.mode==="selection"||typeof input.imageBase64!=="string"||!/^[a-f0-9]{64}$/.test(input.materialMeta?.sha256||""))throw wordBatchError("PLAN_IMAGE_MATERIAL_INVALID","Explicit supplied image bytes and DocumentEnd required.");
+  return Word.run(async context=>{
+    if(String(await readWordRevisionMode(context)).toLowerCase()!=="off")throw wordBatchError("PLAN_IMAGE_VERIFY_UNAVAILABLE","Change tracking must be off.");
+    const before=await wordStrictDocumentSnapshot(context),old=await wordStrictInlinePictures(context,format.lockAspectRatio!==undefined);
+    const body=context.document.body,anchorIndex=before.texts.findLastIndex(x=>x!=="");
+    if(typeof body.insertInlinePictureFromBase64!=="function")throw wordBatchError("PLAN_IMAGE_VERIFY_UNAVAILABLE","Native body picture insertion unavailable; nothing written.");
+    if(anchorIndex>=0&&typeof before.items[anchorIndex].getRange()?.compareLocationWith!=="function")throw wordBatchError("PLAN_IMAGE_VERIFY_UNAVAILABLE","Native range position proof unavailable.");
+    if(input.altTextTitle!==undefined&&old.images.some(x=>x.altTextTitle===input.altTextTitle))throw wordBatchError("PLAN_IMAGE_TARGET_INVALID","Use a unique explicit image alt title.");
+    let attempted=false;
+    try{
+      attempted=true;const picture=body.insertInlinePictureFromBase64(input.imageBase64,"End");
+      wordSetStrictImageDimensions(picture,format);
+      if(input.altTextTitle!==undefined)picture.altTextTitle=input.altTextTitle;
+      await context.sync();
+      const after=await wordStrictDocumentSnapshot(context),now=await wordStrictInlinePictures(context,format.lockAspectRatio!==undefined);
+      const image=now.images.at(-1),otherImagesPreserved=now.images.length===old.images.length+1&&JSON.stringify(old.images)===JSON.stringify(now.images.slice(0,-1)),otherTablesPreserved=JSON.stringify(before.tables)===JSON.stringify(after.tables);
+      // Word may represent the inserted inline object as a U+FFFC marker in
+      // the last paragraph or create one trailing paragraph. No other text difference.
+      const candidate=[...after.texts];if(candidate.length&&candidate.at(-1).endsWith("\ufffc"))candidate[candidate.length-1]=candidate.at(-1).slice(0,-1);
+      const originalTextPreserved=JSON.stringify(candidate)===JSON.stringify(before.texts)||candidate.at(-1)===""&&JSON.stringify(candidate.slice(0,-1))===JSON.stringify(before.texts);
+      let positionVerified=anchorIndex<0&&originalTextPreserved;
+      if(anchorIndex>=0&&originalTextPreserved){
+        const p=now.pictures.at(-1),native=p?.getRange?.(),anchor=after.items[anchorIndex]?.getRange();
+        if(native&&anchor&&typeof native.compareLocationWith==="function"){
+          const relation=native.compareLocationWith(anchor);await context.sync();
+          positionVerified=["after","adjacentafter","insideend"].includes(String(relation.value||"").toLowerCase());
+        }
+      }
+      const dimensionsVerified=!!image&&core.verifiedImageDimensionsMatch(format,image)&&(input.altTextTitle===undefined||image.altTextTitle===input.altTextTitle);
+      const ok=otherImagesPreserved&&otherTablesPreserved&&originalTextPreserved&&positionVerified&&dimensionsVerified;
+      return {host:"Word",status:ok?"completed":"stopped",blocksOk:ok,image,materialDigest:input.materialMeta.sha256,scope:"inlineOnly",verification:{ok,status:ok?"passed":"mismatch",positionVerified,dimensionsVerified,originalTextPreserved,otherImagesPreserved,floatingImagesNotCovered:true,otherTablesPreserved},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"IMAGE_INSERT_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};
+    }catch(error){return {host:"Word",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:error.code||"IMAGE_INSERT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+  });
+}
+async function wordFormatImageVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,format=core.verifiedImageDimensions(input),expected=input.expected;
+  if(input.operationScope?.mode==="selection"||!Object.keys(format).length||!expected||!Number.isInteger(expected.index)||expected.index<0||typeof expected.altTextTitle!=="string"||!Number.isFinite(expected.width)||!Number.isFinite(expected.height))throw wordBatchError("PLAN_IMAGE_TARGET_INVALID","Exact inventory index, alt title and dimensions required.");
+  return Word.run(async context=>{
+    if(String(await readWordRevisionMode(context)).toLowerCase()!=="off")throw wordBatchError("PLAN_IMAGE_VERIFY_UNAVAILABLE","Change tracking must be off.");
+    const before=await wordStrictDocumentSnapshot(context),old=await wordStrictInlinePictures(context,format.lockAspectRatio!==undefined),target=old.images[expected.index];
+    if(!target||target.altTextTitle!==expected.altTextTitle||old.images.length>1&&(!target.altTextTitle||old.images.filter(x=>x.altTextTitle===target.altTextTitle).length!==1)||!core.verifiedImageDimensionsMatch({width:expected.width,height:expected.height},target))throw wordBatchError("PLAN_IMAGE_TARGET_CHANGED","Exact unique native picture identity not proven; nothing written.");
+    let attempted=false;
+    try{
+      attempted=true;wordSetStrictImageDimensions(old.pictures[expected.index],format);await context.sync();
+      const after=await wordStrictDocumentSnapshot(context),now=await wordStrictInlinePictures(context,format.lockAspectRatio!==undefined),image=now.images[expected.index];
+      const otherImagesPreserved=now.images.length===old.images.length&&JSON.stringify(now.images.filter(x=>x.index!==expected.index))===JSON.stringify(old.images.filter(x=>x.index!==expected.index));
+      const unchanged=JSON.stringify(before.texts)===JSON.stringify(after.texts)&&JSON.stringify(before.tables)===JSON.stringify(after.tables),dimensionsVerified=!!image&&image.altTextTitle===target.altTextTitle&&core.verifiedImageDimensionsMatch(format,image);
+      const ok=otherImagesPreserved&&unchanged&&dimensionsVerified;
+      return {host:"Word",status:ok?"completed":"stopped",blocksOk:ok,image,scope:"inlineOnly",verification:{ok,status:ok?"passed":"mismatch",dimensionsVerified,originalTextAndTablesPreserved:unchanged,otherImagesPreserved,floatingImagesNotCovered:true},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"IMAGE_FORMAT_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};
+    }catch(error){return {host:"Word",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:error.code||"IMAGE_FORMAT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+  });
+}
 async function wordInsertImage(input) {
   return Word.run(async (context) => {
     const warnings = [];
@@ -5298,6 +5778,346 @@ function applyWordParagraphEdit(paragraph, range, input = {}, warnings = [], ind
   return actions;
 }
 
+async function wordStrictDocumentSnapshot(context){
+  const body=context.document.body,paragraphs=body.paragraphs,tables=body.tables;
+  if(!paragraphs||!tables||typeof paragraphs.load!=="function"||typeof tables.load!=="function")throw wordBatchError("PLAN_DOCUMENT_FORMAT_UNVERIFIABLE","Native body paragraph/table collections unavailable.");
+  paragraphs.load("items/text");tables.load("items");await context.sync();
+  const items=paragraphs.items,tableItems=tables.items;
+  if(!Array.isArray(items)||items.length>2000||items.some(p=>typeof p.text!=="string")||items.reduce((n,p)=>n+p.text.length,0)>200000||!Array.isArray(tableItems)||tableItems.length>50)throw wordBatchError("PLAN_DOCUMENT_FORMAT_UNVERIFIABLE","Complete bounded body snapshot unavailable.");
+  for(const table of tableItems)table.load(["rowCount","values"]);
+  if(tableItems.length)await context.sync();
+  const tableValues=tableItems.map(t=>{
+    if(!Number.isInteger(t.rowCount)||!Array.isArray(t.values)||t.values.length!==t.rowCount||t.values.some(r=>!Array.isArray(r)||r.some(v=>typeof v!=="string")))throw wordBatchError("PLAN_DOCUMENT_FORMAT_UNVERIFIABLE","Existing table value snapshot unavailable.");
+    return {rowCount:t.rowCount,values:t.values.map(r=>r.slice())};
+  });
+  if(tableValues.reduce((n,t)=>n+t.values.reduce((m,r)=>m+r.length,0),0)>5000)throw wordBatchError("PLAN_DOCUMENT_FORMAT_UNVERIFIABLE","Existing tables exceed verification budget.");
+  return {items,texts:items.map(p=>p.text),tables:tableValues,tableItems};
+}
+async function wordStrictFormatTargets(context,snapshot,plan){
+  const prepared=[];
+  for(const target of plan.targets){
+    const paragraph=snapshot.items[target.index];
+    if(!paragraph||paragraph.text!==target.expectedText)throw wordBatchError("PLAN_PARAGRAPH_TARGET_CHANGED","Body paragraph index/exact text changed; nothing written.",{index:target.index,possiblyApplied:false});
+    let container=null;
+    if(snapshot.tables.length){
+      container=paragraph.parentTableOrNullObject;
+      if(!container||typeof container.load!=="function")throw wordBatchError("PLAN_DOCUMENT_FORMAT_UNVERIFIABLE","Cannot prove paragraph outside existing tables.");
+      container.load("isNullObject");
+    }
+    const pf=[...new Set(Object.keys(plan.format).filter(k=>!["fontSize","bold","italic"].includes(k)).map(k=>k==="firstLineIndentChars"?"firstLineIndent":k))];if(pf.length)paragraph.load(pf);
+    const fontFields=Object.keys(plan.format).filter(k=>["fontSize","bold","italic"].includes(k)).map(k=>k==="fontSize"?"size":k);if(plan.format.firstLineIndentChars!==undefined&&!fontFields.includes("size"))fontFields.push("size");
+    const font=fontFields.length?paragraph.getRange()?.font:null;
+    if(fontFields.length&&(!font||typeof font.load!=="function"))throw wordBatchError("PLAN_PARAGRAPH_FORMAT_UNVERIFIABLE","Native paragraph font API unavailable.");
+    if(font)font.load(fontFields);
+    prepared.push({target,paragraph,font,container});
+  }
+  await context.sync();
+  const align={left:"left",centered:"center",center:"center",right:"right",justified:"justify",justify:"justify"};
+  for(const p of prepared){
+    if(p.container&&p.container.isNullObject!==true)throw wordBatchError("PLAN_PARAGRAPH_TARGET_CHANGED","Paragraph container is inside a table or unavailable; no write.",{index:p.target.index,possiblyApplied:false});
+    const actual={},expected={...plan.format};let indentVerification=null;
+    if(expected.firstLineIndentChars!==undefined){const size=expected.fontSize??p.font.size;if(typeof size!=="number"||!Number.isFinite(size)||size<6||size>72)throw wordBatchError("PLAN_PARAGRAPH_FORMAT_UNVERIFIABLE","Actual font size unavailable for equivalent points.");indentVerification={unit:"equivalentPoints",requestedChars:expected.firstLineIndentChars,fontSize:size,requestedPoints:expected.firstLineIndentChars*size};expected.firstLineIndent=indentVerification.requestedPoints;delete expected.firstLineIndentChars;}
+    for(const [key,value] of Object.entries(expected)){
+      let v=key==="fontSize"?p.font.size:["bold","italic"].includes(key)?p.font[key]:p.paragraph[key];
+      if(key==="alignment")v=align[String(v??"").toLowerCase()];
+      if(v===undefined||v===null||v===""||typeof v!==typeof value||typeof v==="number"&&!Number.isFinite(v))throw wordBatchError("PLAN_PARAGRAPH_FORMAT_UNVERIFIABLE","Requested native format field unavailable.",{index:p.target.index,field:key});
+      actual[key]=v;
+    }p.actual=actual;p.expected=expected;p.indentVerification=indentVerification;
+  }
+  return prepared;
+}
+async function wordInsertTableVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,values=core.verifiedTableMatrix(input.values,input.valuesJson);
+  if(input.location!=="DocumentEnd"||input.operationScope?.mode==="selection")throw wordBatchError("PLAN_TABLE_LOCATION_INVALID","Strict native insertion requires explicit DocumentEnd.");
+  return Word.run(async context=>{
+    if(String(await readWordRevisionMode(context)).toLowerCase()!=="off")throw wordBatchError("PLAN_TABLE_VERIFY_UNAVAILABLE","Change tracking must be off.");
+    const before=await wordStrictDocumentSnapshot(context),body=context.document.body;
+    if(typeof body.insertTable!=="function")throw wordBatchError("PLAN_TABLE_VERIFY_UNAVAILABLE","Native body insertion unavailable; no write.");
+    const anchorIndex=before.texts.findLastIndex(x=>x!=="");
+    const anchor=anchorIndex>=0?before.items[anchorIndex].getRange():null;
+    if(anchor&&typeof anchor.compareLocationWith!=="function")throw wordBatchError("PLAN_TABLE_VERIFY_UNAVAILABLE","Native range location comparison unavailable; no write.");
+    let attempted=false;
+    try{
+      attempted=true;body.insertTable(values.length,values[0].length,"End",values);
+      await context.sync();
+      const after=await wordStrictDocumentSnapshot(context),count=after.tables.length,actual=after.tables.at(-1);
+      const otherTablesPreserved=count===before.tables.length+1&&JSON.stringify(after.tables.slice(0,-1))===JSON.stringify(before.tables);
+      const valuesVerified=actual?.rowCount===values.length&&JSON.stringify(actual.values)===JSON.stringify(values);
+      // Some Office builds include inserted cell paragraphs in Body.paragraphs,
+      // others omit them. Accept the exact original prefix plus only table
+      // values and optional final empty paragraph; never arbitrary new text.
+      const prefix=after.texts.slice(0,before.texts.length),tail=after.texts.slice(before.texts.length);
+      const expectedTail=values.flat();
+      const tailOk=tail.length===0||JSON.stringify(tail)===JSON.stringify(expectedTail)||JSON.stringify(tail)===JSON.stringify([...expectedTail,""])||JSON.stringify(tail)===JSON.stringify([""]);
+      const originalTextPreserved=JSON.stringify(prefix)===JSON.stringify(before.texts)&&tailOk;
+      let positionVerified=false;
+      if(anchorIndex<0)positionVerified=originalTextPreserved&&count===1;
+      else if(originalTextPreserved){
+        const last=after.tableItems.at(-1)?.getRange(),oldAnchor=after.items[anchorIndex]?.getRange();
+        if(last&&oldAnchor&&typeof last.compareLocationWith==="function"){
+          const relation=last.compareLocationWith(oldAnchor);await context.sync();
+          positionVerified=["after","adjacentafter"].includes(String(relation.value||"").toLowerCase());
+        }
+      }
+      const ok=otherTablesPreserved&&valuesVerified&&originalTextPreserved&&positionVerified;
+      return {host:"Word",status:ok?"completed":"stopped",blocksOk:ok,insertedTable:ok,tableIndex:count-1,indexBase:0,verification:{ok,status:ok?"passed":"mismatch",previousTables:before.tables.length,tableCount:count,rowCount:actual?.rowCount,columnCount:actual?.values?.[0]?.length,verifiedCells:valuesVerified?values.length*values[0].length:0,valuesVerified,positionVerified,originalTextPreserved,otherTablesPreserved},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"TABLE_INSERT_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};
+    }catch(error){return {host:"Word",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:error.code||"TABLE_INSERT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+  });
+}
+async function wordInsertTableAtAnchorVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=core.verifiedAnchorTablePlan(input,"word");
+  if(typeof Office.context?.requirements?.isSetSupported==="function"&&!Office.context.requirements.isSetSupported("WordApi","1.3"))throw wordBatchError("PLAN_ANCHOR_UNVERIFIABLE","WordApi 1.3 required; no write.");
+  return Word.run(async context=>{
+    const before=await wordAnchorPlainSnapshot(context),anchor=before.items[plan.index],range=anchor?.getRange?.();
+    if(!anchor||anchor.text!==plan.expectedText||typeof range?.insertTable!=="function"||typeof range.compareLocationWith!=="function")throw wordBatchError("PLAN_ANCHOR_CHANGED","Exact native anchor index/text/insert API mismatch; no write.");
+    const offset=plan.index+(plan.position==="after"?1:0),prefix=before.texts.slice(0,offset),suffix=before.texts.slice(offset),flat=plan.values.flat();
+    if(before.texts.length+flat.length+1>2000||before.texts.concat(flat).reduce((n,v)=>n+v.length+1,0)>200000)throw wordBatchError("PLAN_ANCHOR_UNVERIFIABLE","Expected body exceeds verification budget; no write.");
+    let attempted=false;
+    try{
+      attempted=true;range.insertTable(plan.values.length,plan.values[0].length,plan.position==="before"?"Before":"After",plan.values);await context.sync();
+      const after=await wordStrictDocumentSnapshot(context),actual=after.tables[0],native=after.tableItems[0]?.getRange?.();
+      const valuesVerified=after.tables.length===1&&actual?.rowCount===plan.values.length&&JSON.stringify(actual.values)===JSON.stringify(plan.values);
+      if(!native||typeof native.compareLocationWith!=="function")throw Error("Inserted native table position proof unavailable.");
+      const relations=after.items.map(p=>{const r=p.getRange?.();if(typeof r?.compareLocationWith!=="function")throw Error("Native paragraph position proof unavailable.");return r.compareLocationWith(native);});await context.sync();
+      const classify=result=>{const v=String(result?.value??"").toLowerCase();return ["before","adjacentbefore"].includes(v)?"before":["after","adjacentafter"].includes(v)?"after":["inside","insidestart","insideend","equal"].includes(v)?"inside":null;};
+      const types=relations.map(classify),order={before:0,inside:1,after:2},nativeOrder=types.every((c,i)=>c&&(!i||order[c]>=order[types[i-1]]));
+      const p=after.texts.filter((_,i)=>types[i]==="before"),q=after.texts.filter((_,i)=>types[i]==="after"),inner=after.texts.filter((_,i)=>types[i]==="inside");
+      const prefixOk=JSON.stringify(p)===JSON.stringify(prefix),suffixOk=JSON.stringify(q)===JSON.stringify(suffix)||suffix.length===0&&JSON.stringify(q)===JSON.stringify([""]);
+      const insideOk=inner.length===0||JSON.stringify(inner)===JSON.stringify(flat),originalTextPreserved=prefixOk&&suffixOk&&insideOk,positionVerified=nativeOrder&&originalTextPreserved;
+      const ok=valuesVerified&&positionVerified;
+      return {host:"Word",status:ok?"completed":"stopped",blocksOk:ok,tableIndex:0,indexBase:0,verification:{ok,status:ok?"passed":"mismatch",anchorIndex:plan.index,position:plan.position,tableCount:after.tables.length,rowCount:actual?.rowCount,columnCount:actual?.values?.[0]?.length,verifiedCells:valuesVerified?flat.length:0,valuesVerified,positionVerified,originalTextPreserved,otherTablesPreserved:after.tables.length===1,boundaryProof:"native_range_relations"},...(!ok?{failure:{code:"TABLE_ANCHOR_INSERT_UNVERIFIED",possiblyApplied:true,replay:false}}:{}),timings:{totalMs:Date.now()-began}};
+    }catch(error){return {host:"Word",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"TABLE_ANCHOR_INSERT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+  });
+}
+async function wordStrictTableStyleCells(context,table,plan){
+  const cells=[],alignment={left:"left",centered:"center",center:"center",right:"right",justified:"justify",justify:"justify"};
+  for(let r=0;r<plan.expectedValues.length;r++)for(let c=0;c<plan.expectedValues[0].length;c++){
+    const cell=getWordTableCell(table,r,c),range=getWordTableCellRange(cell);
+    if(!cell||!range)throw wordBatchError("PLAN_TABLE_FORMAT_UNVERIFIABLE","Native cell range unavailable.");
+    const expected=globalThis.ConnectorIncremental.verifiedTableCellStyle(plan.format,r,c);
+    const fontFields=[];if(expected.fontSize!==undefined)fontFields.push("size");if(expected.headerBold!==undefined)fontFields.push("bold");
+    const font=fontFields.length?range.font:null;
+    if(fontFields.length){if(!font||typeof font.load!=="function")throw wordBatchError("PLAN_TABLE_FORMAT_UNVERIFIABLE","Native cell font unavailable.");font.load(fontFields);}
+    const paras=expected.cellAlignment!==undefined?range.paragraphs:null;
+    if(expected.cellAlignment!==undefined){if(!paras||typeof paras.load!=="function")throw wordBatchError("PLAN_TABLE_FORMAT_UNVERIFIABLE","Native cell paragraph alignment unavailable.");paras.load("items/alignment");}
+    cells.push({r,c,font,paras,expected});
+  }
+  await context.sync();
+  for(const cell of cells){
+    const actual={};
+    if(cell.expected.fontSize!==undefined){if(typeof cell.font.size!=="number"||!Number.isFinite(cell.font.size))throw wordBatchError("PLAN_TABLE_FORMAT_UNVERIFIABLE","Native font size unreadable.");actual.fontSize=cell.font.size;}
+    if(cell.expected.headerBold!==undefined){if(typeof cell.font.bold!=="boolean")throw wordBatchError("PLAN_TABLE_FORMAT_UNVERIFIABLE","Native bold unreadable.");actual.headerBold=cell.font.bold;}
+    if(cell.expected.cellAlignment!==undefined){
+      if(!Array.isArray(cell.paras.items)||cell.paras.items.length!==1)throw wordBatchError("PLAN_TABLE_FORMAT_UNVERIFIABLE","Only single-paragraph cells are eligible for alignment.");
+      const v=alignment[String(cell.paras.items[0].alignment??"").toLowerCase()];if(!v)throw wordBatchError("PLAN_TABLE_FORMAT_UNVERIFIABLE","Native alignment unreadable.");actual.cellAlignment=v;
+    }cell.actual=actual;
+  }
+  return cells;
+}
+async function wordReplaceTableValuesVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=core.verifiedTableReplacePlan(input,"word");
+  if(input.operationScope?.mode==="selection")throw wordBatchError("PLAN_SCOPE_MISMATCH","Exact table scope required.");
+  return Word.run(async context=>{
+    if(String(await readWordRevisionMode(context)).toLowerCase()!=="off")throw wordBatchError("PLAN_TABLE_VERIFY_UNAVAILABLE","Change tracking must be off.");
+    const before=await wordStrictDocumentSnapshot(context),table=before.tableItems[plan.index];
+    if(!table||JSON.stringify(before.tables[plan.index].values)!==JSON.stringify(plan.before))throw wordBatchError("PLAN_TABLE_TARGET_CHANGED","Exact table baselines differ; no write.");
+    const original=plan.before.flat(),desired=plan.after.flat(),starts=[];
+    for(let i=0;i+original.length<=before.texts.length;i++)if(original.every((v,j)=>before.texts[i+j]===v))starts.push(i);
+    if(starts.length>1)throw wordBatchError("PLAN_TABLE_VERIFY_UNAVAILABLE","Ambiguous original body paragraph sequence; no write.");
+    const expectedTexts=starts.length?[...before.texts.slice(0,starts[0]),...desired,...before.texts.slice(starts[0]+original.length)]:before.texts;
+    const prepared=[];
+    for(const c of plan.changes){const cell=table.getCell(c.r,c.c);if(!cell||typeof cell.load!=="function")throw wordBatchError("PLAN_TABLE_VERIFY_UNAVAILABLE","Native table cell unavailable.");cell.load("value");prepared.push({cell,c});}
+    await context.sync();
+    if(prepared.some(({cell,c})=>cell.value!==c.expected))throw wordBatchError("PLAN_TABLE_TARGET_CHANGED","Exact native cell values differ; no write.");
+    let attempted=false;
+    try{
+      for(const {cell,c} of prepared){attempted=true;cell.value=c.value;}await context.sync();
+      const after=await wordStrictDocumentSnapshot(context),expectedTables=before.tables.map((t,i)=>i===plan.index?{...t,values:plan.after}:t);
+      const valuesVerified=JSON.stringify(after.tables)===JSON.stringify(expectedTables),bodyPreserved=JSON.stringify(after.texts)===JSON.stringify(expectedTexts),ok=valuesVerified&&bodyPreserved;
+      return {host:"Word",tableIndex:plan.index,status:ok?"completed":"stopped",blocksOk:ok,verification:{ok,status:ok?"passed":"mismatch",changedCells:plan.changes.length,verifiedChangedCells:valuesVerified?plan.changes.length:0,allCellsAndOtherTablesVerified:valuesVerified,originalTextOutsideTablePreserved:bodyPreserved,fullRunStyleCoverage:false},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"TABLE_VALUE_WRITE_UNVERIFIED",possiblyApplied:attempted,replay:false}}:{})};
+    }catch(error){return {host:"Word",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"TABLE_VALUE_WRITE_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+  });
+}
+// Exact native table-axis insertion. A full body inventory and native range
+// relations independently prove the original text and other table locations.
+async function wordInsertTableAxesVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=core.verifiedTableInsertAxesPlan(input,"word");
+  if(input.operationScope?.mode==="selection")throw wordBatchError("PLAN_SCOPE_MISMATCH","Exact table scope required.");
+  if(typeof Office.context?.requirements?.isSetSupported==="function"&&!Office.context.requirements.isSetSupported("WordApi","1.3"))throw wordBatchError("PLAN_TABLE_VERIFY_UNAVAILABLE","WordApi 1.3 native axis insertion required; no write.");
+  return Word.run(async context=>{
+    if(String(await readWordRevisionMode(context)).toLowerCase()!=="off")throw wordBatchError("PLAN_TABLE_VERIFY_UNAVAILABLE","Change tracking must be off.");
+    const before=await wordStrictDocumentSnapshot(context),table=before.tableItems[plan.index];
+    if(!table||JSON.stringify(before.tables[plan.index].values)!==JSON.stringify(plan.before))throw wordBatchError("PLAN_TABLE_TARGET_CHANGED","Exact table baseline differs; no write.");
+    const snapshotProof=async(snapshot,values)=>{
+      const t=snapshot.tableItems[plan.index],range=t?.getRange?.();
+      if(!range||typeof range.getOoxml!=="function"||typeof range.compareLocationWith!=="function")throw Error("Native table range/XML unavailable.");
+      const xml=range.getOoxml();
+      const relations=snapshot.items.map(p=>{const r=p.getRange?.();if(typeof r?.compareLocationWith!=="function")throw Error("Native paragraph position unavailable.");return r.compareLocationWith(range);});
+      const otherRelations=snapshot.tableItems.map((item,i)=>{if(i===plan.index)return null;const r=item.getRange?.();if(typeof r?.compareLocationWith!=="function")throw Error("Native other-table position unavailable.");return r.compareLocationWith(range);});
+      await context.sync();
+      if(!core.verifiedTableAxisXml(xml.value,values))throw Error("Single plain unmerged native table XML required.");
+      const classify=result=>{const v=String(result?.value??"").toLowerCase();return ["before","adjacentbefore"].includes(v)?"before":["after","adjacentafter"].includes(v)?"after":["inside","insidestart","insideend","equal"].includes(v)?"inside":null;};
+      const classes=relations.map(classify),others=otherRelations.map((r,i)=>i===plan.index?"target":classify(r));
+      if(classes.some(c=>!c)||others.some((c,i)=>i!==plan.index&&c!==(i<plan.index?"before":"after")))throw Error("Overlapping, nested or unrelated native ranges unavailable for exact proof.");
+      const order={before:0,inside:1,after:2};if(classes.some((c,i)=>i&&order[c]<order[classes[i-1]]))throw Error("Body paragraph order could not be proven.");
+      const inner=snapshot.texts.filter((_,i)=>classes[i]==="inside");
+      if(inner.length&&JSON.stringify(inner)!==JSON.stringify(values.flat()))throw Error("Native table paragraph sequence differs from full cell matrix.");
+      return {prefix:snapshot.texts.filter((_,i)=>classes[i]==="before"),suffix:snapshot.texts.filter((_,i)=>classes[i]==="after"),otherRelations:others,bodyIncludesCells:inner.length>0};
+    };
+    let original;try{original=await snapshotProof(before,plan.before);}catch(error){throw wordBatchError("PLAN_TABLE_VERIFY_UNAVAILABLE",error.message+" No write.");}
+    const axisLength=plan.axis==="row"?plan.before.length:plan.before[0].length,append=plan.slot===axisLength;
+    const method=plan.axis==="row"?append?"addRows":"insertRows":append?"addColumns":"insertColumns";
+    const owner=append?table:table.getCell(plan.axis==="row"?plan.slot:0,plan.axis==="column"?plan.slot:0);
+    if(!owner||typeof owner[method]!=="function")throw wordBatchError("PLAN_TABLE_VERIFY_UNAVAILABLE","Native table axis insertion unavailable; no write.");
+    const blank=Array.from({length:plan.axis==="row"?plan.count:plan.before.length},()=>Array(plan.axis==="row"?plan.before[0].length:plan.count).fill(""));
+    let attempted=false;
+    try{
+      attempted=true;owner[method](append?"End":"Before",plan.count,blank);await context.sync();
+      const after=await wordStrictDocumentSnapshot(context),expected=before.tables.map((t,i)=>i===plan.index?{...t,rowCount:plan.after.length,values:plan.after}:t);
+      const valuesOk=JSON.stringify(after.tables)===JSON.stringify(expected),now=await snapshotProof(after,plan.after);
+      const outsideOk=JSON.stringify(original.prefix)===JSON.stringify(now.prefix)&&JSON.stringify(original.suffix)===JSON.stringify(now.suffix)&&original.bodyIncludesCells===now.bodyIncludesCells;
+      const positions=JSON.stringify(original.otherRelations)===JSON.stringify(now.otherRelations),ok=valuesOk&&outsideOk&&positions;
+      return {host:"Word",tableIndex:plan.index,status:ok?"completed":"stopped",blocksOk:ok,verification:{ok,status:ok?"passed":"mismatch",axis:plan.axis,insertIndex:plan.slot,insertedCount:ok?plan.count:0,rowCount:plan.after.length,columnCount:plan.after[0].length,blankCellsVerified:ok?plan.count*(plan.axis==="row"?plan.after[0].length:plan.after.length):0,allCellsAndOtherTablesVerified:valuesOk,originalTextOutsideTablePreserved:outsideOk,tableLocationsVerified:positions,rectangularXmlVerified:true,boundaryProof:"native_range_relations",fullRunStyleCoverage:false},...(!ok?{failure:{code:"TABLE_AXIS_INSERT_UNVERIFIED",possiblyApplied:true,replay:false}}:{}),timings:{totalMs:Date.now()-began}};
+    }catch(error){return {host:"Word",tableIndex:plan.index,status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown",insertedCount:0},failure:{code:"TABLE_AXIS_INSERT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+  });
+}
+async function wordStrictReportLayout(context,table,plan,preflight=true){
+  const core=globalThis.ConnectorIncremental,f=plan.format,checks=[],actions=[];
+  const range=table.getRange();if(!range||typeof range.getOoxml!=="function")throw wordBatchError("PLAN_TABLE_LAYOUT_UNVERIFIABLE","Native table OOXML unavailable; no advanced write.");
+  const xmlResult=range.getOoxml();
+  const prop=(owner,key,value,compare=(a,b)=>a===b)=>{if(!owner||typeof owner.load!=="function")throw wordBatchError("PLAN_TABLE_LAYOUT_UNVERIFIABLE","Native table property unavailable: "+key);owner.load(key);actions.push(()=>{owner[key]=value;});checks.push({field:key,read:()=>owner[key],expected:value,compare});};
+  const num=(a,b)=>typeof a==="number"&&Number.isFinite(a)&&Math.abs(a-b)<=1;
+  const color=(a,b)=>typeof a==="string"&&a.toUpperCase()===b.toUpperCase();
+  const rows=plan.expectedValues.length,cols=plan.expectedValues[0].length;
+  if(f.columnWidths){
+    if(typeof table.autoFitBehavior!=="function")throw wordBatchError("PLAN_TABLE_LAYOUT_UNVERIFIABLE","Fixed native table layout unavailable.");
+    actions.push(()=>table.autoFitBehavior("FixedSize"));prop(table,"width",f.columnWidths.reduce((a,b)=>a+b,0),num);
+    for(let c=0;c<cols;c++)prop(table.getCell(0,c),"columnWidth",f.columnWidths[c],num);
+    for(let r=1;r<rows;r++)for(let c=0;c<cols;c++){
+      const cell=table.getCell(r,c);cell.load("columnWidth");checks.push({field:"columnWidth",row:r,column:c,read:()=>cell.columnWidth,expected:f.columnWidths[c],compare:num});
+    }
+  }
+  if(f.border)for(const edge of ["Top","Left","Bottom","Right",...(rows>1?["InsideHorizontal"]:[]),...(cols>1?["InsideVertical"]:[])]){
+    const border=table.getBorder(edge);prop(border,"type","Single",(a,b)=>String(a).toLowerCase()===b.toLowerCase());prop(border,"width",f.border.width,num);prop(border,"color",f.border.color,color);
+  }
+  if(f.headerFillColor)for(let c=0;c<cols;c++)prop(table.getCell(0,c),"shadingColor",f.headerFillColor,color);
+  if(f.cellPadding)for(const [edge,value] of Object.entries(f.cellPadding)){
+    const location=edge[0].toUpperCase()+edge.slice(1);
+    for(const owner of [table,...Array.from({length:rows*cols},(_,i)=>table.getCell(Math.floor(i/cols),i%cols))]){
+      if(typeof owner.getCellPadding!=="function"||typeof owner.setCellPadding!=="function")throw wordBatchError("PLAN_TABLE_LAYOUT_UNVERIFIABLE","Native cell padding unavailable.");
+      const result=owner.getCellPadding(location);actions.push(()=>owner.setCellPadding(location,value));checks.push({field:"padding."+edge,read:()=>result.value,expected:value,compare:num});
+    }
+  }
+  if(f.rowHeights){
+    if(Office.context?.requirements?.isSetSupported?.("WordApiDesktop","1.4")!==true||typeof table.rows?.getFirst!=="function")throw wordBatchError("PLAN_TABLE_LAYOUT_UNVERIFIABLE","Native WordApiDesktop 1.4 TableRow.setHeight unavailable; no write.");
+    let row=table.rows.getFirst();
+    for(let r=0;r<rows;r++){
+      const nativeRow=row,item=f.rowHeights[r];if(!nativeRow||typeof nativeRow.setHeight!=="function"||typeof nativeRow.load!=="function")throw wordBatchError("PLAN_TABLE_LAYOUT_UNVERIFIABLE","Native row setter unavailable.");
+      nativeRow.load("preferredHeight,rowIndex");
+      actions.push(()=>nativeRow.setHeight(item.height,item.rule==="exactly"?"Exactly":"AtLeast"));
+      checks.push({field:"rowHeight",row:r,read:()=>nativeRow.preferredHeight,expected:item.height,compare:num});
+      checks.push({field:"rowIndex",row:r,read:()=>nativeRow.rowIndex,expected:r,compare:(a,b)=>a===b});
+      if(r<rows-1){if(typeof nativeRow.getNext!=="function")throw wordBatchError("PLAN_TABLE_LAYOUT_UNVERIFIABLE","Native next row unavailable.");row=nativeRow.getNext();}
+    }
+  }
+  if(f.headerRowCount!==undefined)prop(table,"headerRowCount",f.headerRowCount);
+  await context.sync();
+  const xml=core.verifiedTableLayoutXml(xmlResult.value,plan,preflight);
+  if(preflight&&!xml.ok)throw wordBatchError("PLAN_TABLE_LAYOUT_UNVERIFIABLE","Native single rectangular table OOXML baseline unavailable or merged.",{xml});
+  const native=checks.map(c=>{const actual=c.read();if(actual===undefined||actual===null||actual===""||typeof c.expected==="number"&&(typeof actual!=="number"||!Number.isFinite(actual)))throw wordBatchError("PLAN_TABLE_LAYOUT_UNVERIFIABLE","Native table layout field unreadable: "+c.field);return {field:c.field,expected:c.expected,actual,ok:c.compare(actual,c.expected)};});
+  if(preflight&&native.some(c=>c.field==="rowIndex"&&!c.ok))throw wordBatchError("PLAN_TABLE_LAYOUT_UNVERIFIABLE","Native row index mismatch; no write.");
+  return {apply:()=>{for(const action of actions)action();},verification:{ok:xml.ok&&native.every(c=>c.ok),native,xml}};
+}
+async function wordFormatTableCellsVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=core.verifiedTableTargetStylePlan(input,"word");
+  return Word.run(async context=>{
+    if(String(await readWordRevisionMode(context)).toLowerCase()!=="off")throw wordBatchError("PLAN_TABLE_VERIFY_UNAVAILABLE","Change tracking must be off.");
+    const inspect=async()=>{
+      const snapshot=await wordStrictDocumentSnapshot(context),table=snapshot.tableItems[plan.index];
+      if(!table||JSON.stringify(snapshot.tables[plan.index].values)!==JSON.stringify(plan.expectedValues))throw wordBatchError("PLAN_TABLE_TARGET_CHANGED","Exact full table baseline differs; no write.");
+      const tableRange=table.getRange();if(typeof tableRange?.getOoxml!=="function")throw wordBatchError("PLAN_TABLE_FORMAT_UNVERIFIABLE","Native table OOXML unavailable.");
+      const xmlResult=tableRange.getOoxml(),prepared=plan.positions.map(({r,c})=>{
+        const cell=getWordTableCell(table,r,c),range=getWordTableCellRange(cell),font=range?.font,paras=range?.paragraphs;
+        if(!font||typeof font.load!=="function"||!paras||typeof paras.load!=="function")throw wordBatchError("PLAN_TABLE_FORMAT_UNVERIFIABLE","Native exact cell range/font/paragraph unavailable.");
+        font.load(["size","bold","italic"]);paras.load("items/alignment");return {r,c,font,paras};
+      });
+      await context.sync();const xml=core.verifiedTableTargetXml(xmlResult.value,plan),align={left:"left",centered:"center",center:"center",right:"right",justified:"justify",justify:"justify"};
+      for(const p of prepared){
+        if(!Array.isArray(p.paras.items)||p.paras.items.length!==1||!Number.isFinite(p.font.size)||typeof p.font.bold!=="boolean"||typeof p.font.italic!=="boolean"||!align[String(p.paras.items[0].alignment).toLowerCase()])throw wordBatchError("PLAN_TABLE_FORMAT_UNVERIFIABLE","Only single-paragraph cells with native uniform/readable font and alignment supported.");
+        p.actual={fontSize:p.font.size,bold:p.font.bold,italic:p.font.italic,alignment:align[String(p.paras.items[0].alignment).toLowerCase()]};
+      }
+      return {snapshot,xml,prepared};
+    };
+    const before=await inspect();let attempted=false;
+    try{
+      const align={left:"Left",center:"Centered",right:"Right",justify:"Justified"};
+      for(const p of before.prepared){
+        if(core.verifiedParagraphFormatsMatch(plan.format,p.actual))continue;
+        attempted=true;if(plan.format.fontSize!==undefined)p.font.size=plan.format.fontSize;if(plan.format.bold!==undefined)p.font.bold=plan.format.bold;if(plan.format.italic!==undefined)p.font.italic=plan.format.italic;if(plan.format.alignment!==undefined)p.paras.items[0].alignment=align[plan.format.alignment];
+      }
+      if(attempted)await context.sync();
+      const after=await inspect(),results=after.prepared.map((p,i)=>({row:p.r,column:p.c,actual:p.actual,ok:core.verifiedParagraphFormatsMatch({...before.prepared[i].actual,...plan.format},p.actual)}));
+      const originalTextAndTableStructurePreserved=JSON.stringify(before.snapshot.texts)===JSON.stringify(after.snapshot.texts)&&JSON.stringify(before.snapshot.tables)===JSON.stringify(after.snapshot.tables);
+      const otherCellsAndLayoutPreserved=JSON.stringify(before.xml)===JSON.stringify(after.xml);
+      const ok=results.every(x=>x.ok)&&originalTextAndTableStructurePreserved&&otherCellsAndLayoutPreserved;
+      return {host:"Word",tableIndex:plan.index,status:ok?"completed":"stopped",blocksOk:ok,changed:attempted,results,verification:{ok,status:ok?"passed":"mismatch",verifiedCells:results.filter(x=>x.ok).length,originalTextAndTableStructurePreserved,otherCellsAndLayoutPreserved},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"TABLE_CELL_FORMAT_UNVERIFIED",possiblyApplied:attempted,replay:false}}:{})};
+    }catch(error){return {host:"Word",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"TABLE_CELL_FORMAT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+  });
+}
+async function wordFormatTableVerified(input={}){
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=core.verifiedTableStylePlan(input,"word");
+  if(input.operationScope?.mode==="selection")throw wordBatchError("PLAN_SCOPE_MISMATCH","Strict native table formatting requires document scope.");
+  return Word.run(async context=>{
+    if(String(await readWordRevisionMode(context)).toLowerCase()!=="off")throw wordBatchError("PLAN_TABLE_VERIFY_UNAVAILABLE","Change tracking must be off.");
+    const before=await wordStrictDocumentSnapshot(context),table=before.tableItems[plan.index];
+    if(!table||JSON.stringify(before.tables[plan.index].values)!==JSON.stringify(plan.expectedValues))throw wordBatchError("PLAN_TABLE_TARGET_CHANGED","Exact full table values mismatch; nothing written.");
+    const cells=await wordStrictTableStyleCells(context,table,plan);
+    const layout=plan.advanced?await wordStrictReportLayout(context,table,plan,true):null;
+    let attempted=false;
+    try{
+      const alignment={left:"Left",center:"Centered",right:"Right",justify:"Justified"};
+      if(layout){attempted=true;layout.apply();}
+      for(const c of cells){
+        attempted=true;if(c.expected.fontSize!==undefined)c.font.size=c.expected.fontSize;if(c.expected.headerBold!==undefined)c.font.bold=c.expected.headerBold;
+        if(c.expected.cellAlignment!==undefined)c.paras.items[0].alignment=alignment[c.expected.cellAlignment];
+      }
+      await context.sync();
+      const after=await wordStrictDocumentSnapshot(context),fresh=await wordStrictTableStyleCells(context,after.tableItems[plan.index],plan);
+      const originalTextAndOtherTablesPreserved=JSON.stringify(before.texts)===JSON.stringify(after.texts)&&JSON.stringify(before.tables)===JSON.stringify(after.tables);
+      const results=fresh.map(c=>({row:c.r,column:c.c,actual:c.actual,ok:core.verifiedParagraphFormatsMatch(c.expected,c.actual)}));
+      const layoutVerification=layout?(await wordStrictReportLayout(context,after.tableItems[plan.index],plan,false)).verification:null;
+      const ok=originalTextAndOtherTablesPreserved&&results.every(x=>x.ok)&&(!layout||layoutVerification.ok);
+      return {host:"Word",status:ok?"completed":"stopped",blocksOk:ok,tableIndex:plan.index,results,verification:{ok,status:ok?"passed":"mismatch",verifiedCells:results.filter(x=>x.ok).length,originalTextAndOtherTablesPreserved,...(layout?{layout:layoutVerification}:{})},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"TABLE_FORMAT_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};
+    }catch(error){return {host:"Word",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:error.code||"TABLE_FORMAT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+  });
+}
+async function wordFormatParagraphsVerified(input={}){
+  if(input.operationScope?.mode==="selection")throw wordBatchError("PLAN_SCOPE_MISMATCH","Exact body formatting requires document scope.");
+  const began=Date.now(),core=globalThis.ConnectorIncremental,plan=core.verifiedParagraphFormatPlan(input,"word");
+  return Word.run(async context=>{
+    const mode=await readWordRevisionMode(context);
+    if(String(mode).toLowerCase()!=="off")throw wordBatchError("PLAN_DOCUMENT_FORMAT_UNVERIFIABLE","Verified format requires change tracking off.");
+    const before=await wordStrictDocumentSnapshot(context),prepared=await wordStrictFormatTargets(context,before,plan);
+    // All target text, containers, requested native properties are validated before any write.
+    let attempted=false;
+    try{
+      const alignment={left:"Left",center:"Centered",right:"Right",justify:"Justified"};
+      for(const p of prepared){
+        const pf={};for(const [k,v] of Object.entries(p.expected))if(!["fontSize","bold","italic"].includes(k))pf[k]=k==="alignment"?alignment[v]:v;
+        attempted=true;applyWordParagraphProperties(p.paragraph,pf);
+        if(plan.format.fontSize!==undefined)p.font.size=plan.format.fontSize;
+        if(plan.format.bold!==undefined)p.font.bold=plan.format.bold;
+        if(plan.format.italic!==undefined)p.font.italic=plan.format.italic;
+      }
+      await context.sync();
+      const after=await wordStrictDocumentSnapshot(context),actual=await wordStrictFormatTargets(context,after,plan);
+      const unchanged=JSON.stringify(before.texts)===JSON.stringify(after.texts),tableUnchanged=JSON.stringify(before.tables)===JSON.stringify(after.tables);
+      const results=actual.map(p=>({index:p.target.index,actual:p.actual,ok:core.verifiedParagraphFormatsMatch(p.expected,p.actual),...(p.indentVerification?{indentVerification:p.indentVerification}:{})}));
+      const ok=results.every(r=>r.ok)&&unchanged&&tableUnchanged;
+      return {host:"Word",status:ok?"completed":"stopped",blocksOk:ok,results,verification:{ok,status:ok?"passed":"mismatch",expectedTargets:plan.targets.length,verifiedTargets:results.filter(x=>x.ok).length,originalTextPreserved:unchanged,tableStructurePreserved:tableUnchanged},timings:{totalMs:Date.now()-began},...(!ok?{failure:{code:"PARAGRAPH_FORMAT_UNVERIFIED",possiblyApplied:attempted,replay:false}}:{})};
+    }catch(error){return {host:"Word",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:error.code||"PARAGRAPH_FORMAT_UNVERIFIED",message:error.message,possiblyApplied:attempted,replay:false},timings:{totalMs:Date.now()-began}};}
+  });
+}
 async function wordFormatParagraphs(input) {
   return Word.run(async (context) => {
     const options = { target: "Document", includeText: true, detectHeadings: true, ...(input || {}) };
@@ -6263,6 +7083,38 @@ async function wordApplyTableSettings(input = {}) {
   });
 }
 
+async function wordApplyStyleVerified(input={}) {
+  const started=Date.now(),plan=globalThis.ConnectorIncremental.verifiedApplyStylePlan(input,"word");
+  return Word.run(async context=>{
+    const snapshot=async()=>{
+      if(String(await readWordRevisionMode(context)).toLowerCase()!=="off")throw wordBatchError("PLAN_STYLE_UNVERIFIABLE","Change tracking must be off.");
+      const doc=context.document,body=doc.body;
+      if(typeof doc.getStyles!=="function"||typeof body?.getOoxml!=="function")throw wordBatchError("PLAN_STYLE_UNVERIFIABLE","Native style inventory and body OOXML proof unavailable.");
+      const styles=doc.getStyles();if(typeof styles?.load!=="function"||typeof styles.getByNameOrNullObject!=="function")throw wordBatchError("PLAN_STYLE_UNVERIFIABLE","WordApi 1.5 style inventory unavailable.");
+      const chosen=styles.getByNameOrNullObject(plan.styleName);if(!chosen||typeof chosen.load!=="function")throw wordBatchError("PLAN_STYLE_UNVERIFIABLE","Native style lookup unavailable.");
+      chosen.load("isNullObject,nameLocal,type");styles.load("items/nameLocal,items/type");const packed=body.getOoxml();
+      const state=await wordStrictDocumentSnapshot(context);
+      if(state.items.length>500||state.items.some(p=>typeof p.load!=="function"))throw wordBatchError("PLAN_STYLE_UNVERIFIABLE","Complete body style proof exceeds 500 paragraphs or is unavailable.");
+      for(const p of state.items)p.load("style");
+      const anchor=state.items[plan.index];if(!anchor||anchor.text!==plan.expectedText)throw wordBatchError("PLAN_STYLE_TARGET_CHANGED","Exact native paragraph index/text changed; nothing written.");
+      let container=null;if(state.tables.length){container=anchor.parentTableOrNullObject;if(!container||typeof container.load!=="function")throw wordBatchError("PLAN_STYLE_UNVERIFIABLE","Native target paragraph container unavailable.");container.load("isNullObject");}
+      await context.sync();
+      if(container&&container.isNullObject!==true)throw wordBatchError("PLAN_STYLE_TARGET_CHANGED","Target must be outside a table.");
+      const xml=packed.value,bodies=typeof xml==="string"&&xml.length<=2000000?xml.match(/<w:body\b[^>]*>[\s\S]*?<\/w:body>/g)||[]:[];
+      if(bodies.length!==1||!/(?:xmlns:w\s*=\s*["']http:\/\/schemas.openxmlformats.org\/wordprocessingml\/2006\/main["'])/.test(xml)||/<w:(?:ins|del|moveFrom|moveTo|moveFromRangeStart|moveFromRangeEnd|moveToRangeStart|moveToRangeEnd|[A-Za-z]+PrChange|cellIns|cellDel|cellMerge|customXmlInsRangeStart|customXmlDelRangeStart)\b/.test(bodies[0]))throw wordBatchError("PLAN_STYLE_UNVERIFIABLE","Native body revision proof unavailable or tracked revisions present.");
+      const inventory=styles.items;if(chosen.isNullObject!==false||chosen.nameLocal!==plan.styleName||chosen.type!=="Paragraph"||!Array.isArray(inventory)||!inventory.length||inventory.length>1000||inventory.some(s=>typeof s.nameLocal!=="string"||!s.nameLocal.length||typeof s.type!=="string"||!s.type.length)||inventory.filter(s=>s.nameLocal===plan.styleName&&s.type==="Paragraph").length!==1)throw wordBatchError("PLAN_STYLE_UNVERIFIABLE","Only one exact existing localized paragraph style supported.");
+      const identities=state.items.map(p=>p.style);if(identities.some(s=>typeof s!=="string"||!s.length))throw wordBatchError("PLAN_STYLE_UNVERIFIABLE","Native style identity unreadable.");
+      return {...state,anchor,identities,inventory:inventory.map(s=>[s.nameLocal,s.type]).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))};
+    };
+    const before=await snapshot();let attempted=false;
+    try{
+      if(before.identities[plan.offset]!==plan.styleName){attempted=true;before.anchor.style=plan.styleName;await context.sync();}
+      const after=await snapshot(),targetStyle=after.identities[plan.offset],otherStyles=before.identities.every((s,i)=>i===plan.offset||s===after.identities[i]);
+      const unchanged=JSON.stringify(before.texts)===JSON.stringify(after.texts)&&JSON.stringify(before.tables)===JSON.stringify(after.tables),inventoryPreserved=JSON.stringify(before.inventory)===JSON.stringify(after.inventory),ok=targetStyle===plan.styleName&&otherStyles&&unchanged&&inventoryPreserved;
+      return {host:"Word",status:ok?"completed":"stopped",blocksOk:ok,index:plan.index,styleName:targetStyle,verification:{ok,status:ok?"passed":"mismatch",styleIdentityVerified:targetStyle===plan.styleName,otherParagraphStylesPreserved:otherStyles,originalTextAndTablesPreserved:unchanged,nativeStyleInventoryPreserved:inventoryPreserved,globalStyleDefinitionSetterCalled:false},timings:{totalMs:Date.now()-started},...(!ok?{failure:{code:"STYLE_VERIFY_MISMATCH",possiblyApplied:attempted,replay:false,message:"Native style or control snapshot differs; inspect before further action."}}:{})};
+    }catch(e){return {host:"Word",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"STYLE_VERIFY_UNAVAILABLE",possiblyApplied:attempted,replay:false,message:e.message},timings:{totalMs:Date.now()-started}};}
+  });
+}
 async function wordApplyStyle(input) {
   return Word.run(async (context) => {
     const range = context.document.getSelection();
@@ -6791,6 +7643,27 @@ async function wordFindText(input) {
   });
 }
 
+async function wordAddCommentsVerified(input={}){
+  const fail=(m,possiblyApplied=false)=>{throw wordBatchError("COMMENT_UNVERIFIED",m,{possiblyApplied});},items=input.items;
+  if(!Array.isArray(items)||!items.length||items.length>20||items.some(x=>!x||typeof x.expectedText!=="string"||!x.expectedText.length||x.expectedText.length>500||typeof x.text!=="string"||!x.text.trim()||x.text.length>1000||Object.keys(x).some(k=>!["expectedText","text"].includes(k)))||new Set(items.map(x=>x.expectedText)).size!==items.length)fail("1–20 exact unique body anchor texts and comments required.");
+  return Word.run(async context=>{
+    const before=await wordStrictDocumentSnapshot(context),body=context.document.body,comments=context.document.comments;
+    if(!comments||typeof comments.load!=="function"||typeof body.search!=="function")fail("Native comment inventory or search unavailable.");
+    const inventory=async()=>{comments.load("items/id,items/content");await context.sync();if(!Array.isArray(comments.items)||comments.items.length>200)throw Error("Native comment inventory unavailable.");const out=comments.items.map(c=>{const range=c.getRange();range.load("text");return {c,range}});await context.sync();return out.map(({c,range})=>{if(typeof c.id!=="string"||typeof c.content!=="string"||typeof range.text!=="string")throw Error("Native comment content/anchor unavailable.");return {id:c.id,text:c.content,anchor:range.text,range};});};
+    let prior=await inventory();const targets=[];
+    for(const x of items){const matches=body.search(x.expectedText,{matchCase:true,matchWholeWord:false,matchWildcards:false});matches.load("items/text");await context.sync();const exact=matches.items.filter(r=>r.text===x.expectedText);if(exact.length!==1||typeof exact[0].insertComment!=="function"||typeof exact[0].compareLocationWith!=="function")fail("Native exact unique comment anchor unavailable.");if(prior.some(c=>c.anchor===x.expectedText&&c.text===x.text))fail("Identical existing comment; no duplicate.");targets.push({x,range:exact[0]});}
+    const relations=[];for(let i=0;i<targets.length;i++)for(let j=i+1;j<targets.length;j++)relations.push(targets[i].range.compareLocationWith(targets[j].range));if(relations.length)await context.sync();
+    if(relations.some(r=>!["before","after","adjacentbefore","adjacentafter"].includes(String(r.value).toLowerCase())))fail("Native comment targets overlap or relation unproven.");
+    const serial=entries=>entries.map(({id,text,anchor})=>({id,text,anchor})),results=[];
+    try{for(const {x,range} of targets){range.insertComment(x.text);await context.sync();const after=await inventory(),ids=new Set(prior.map(c=>c.id)),added=after.filter(c=>!ids.has(c.id));
+      if(added.length!==1||after.length!==prior.length+1||added[0].text!==x.text||added[0].anchor!==x.expectedText||JSON.stringify(serial(after.filter(c=>ids.has(c.id))))!==JSON.stringify(serial(prior)))throw Error("Native comment contents/previous inventory differ.");
+      const relation=added[0].range.compareLocationWith(range);await context.sync();if(String(relation.value).toLowerCase()!=="equal")throw Error("Native comment anchor location differs.");
+      prior=after;results.push({commentId:added[0].id,verified:true});
+    }const final=await wordStrictDocumentSnapshot(context),ok=JSON.stringify(before.texts)===JSON.stringify(final.texts)&&JSON.stringify(before.tables)===JSON.stringify(final.tables);
+    return {host:"Word",status:ok?"completed":"stopped",blocksOk:ok,results,verification:{ok,status:ok?"passed":"mismatch",verifiedComments:results.length,originalTextAndTablesPreserved:ok,previousCommentsPreserved:true},...(!ok?{failure:{code:"COMMENT_UNVERIFIED",possiblyApplied:true,replay:false}}:{})};
+    }catch(e){return {host:"Word",status:"stopped",blocksOk:false,results,verification:{ok:false,status:"unknown",verifiedComments:results.length},failure:{code:"COMMENT_UNVERIFIED",message:e.message,possiblyApplied:true,replay:false}};}
+  });
+}
 async function wordAddCommentToRange(input) {
   return Word.run(async (context) => {
     const ranges = await findWordTextRanges(context, input || {});
@@ -7147,7 +8020,7 @@ async function wordReplaceTextBatch(input = {}, control = null) {
   });
 }
 
-async function wordReadComments() {
+async function wordReadComments(input={}) {
   return Word.run(async (context) => {
     if (!context.document.comments || typeof context.document.comments.load !== "function") {
       return { host: "Word", comments: [], count: 0, warnings: ["Word comments API is unavailable in this Office host."] };
@@ -7156,6 +8029,7 @@ async function wordReadComments() {
     comments.load("items");
     await context.sync();
     const items = comments.items || [];
+    if(input.__externalBoundedRead&&items.length>200)throw wordBatchError("READ_BUDGET_EXCEEDED","Word comment inventory exceeds 200.");
     for (const comment of items) {
       try {
         comment.load(["content", "authorName", "creationDate"]);
@@ -7178,7 +8052,7 @@ async function wordReadComments() {
   });
 }
 
-async function wordReadRevisions() {
+async function wordReadRevisions(input={}) {
   return Word.run(async (context) => {
     if (!context.document.revisions || typeof context.document.revisions.load !== "function") {
       return { host: "Word", revisions: [], count: 0, warnings: ["Word revisions API is unavailable in this Office host."] };
@@ -7186,6 +8060,7 @@ async function wordReadRevisions() {
     const revisions = context.document.revisions;
     revisions.load("items");
     await context.sync();
+    if(input.__externalBoundedRead&&(revisions.items||[]).length>200)throw wordBatchError("READ_BUDGET_EXCEEDED","Word revision inventory exceeds 200.");
     return {
       host: "Word",
       count: revisions.items?.length || 0,
@@ -8378,6 +9253,38 @@ async function resolveWordTableSyncAnchor(context, anchorTag, warnings = []) {
   return { table: tables.items[0], control };
 }
 
+async function wordEnsureTableSyncAnchorVerified(input={}){
+  const {tableIndex,anchorTag}=input,core=globalThis.ConnectorIncremental,values=core.verifiedTableMatrix(input.expectedValues,input.expectedValuesJson);
+  if(!Number.isInteger(tableIndex)||tableIndex<0||tableIndex>49||typeof anchorTag!=="string"||!/^oc-sync-[A-Za-z0-9_-]{1,96}$/.test(anchorTag))throw wordBatchError("ANCHOR_ARGUMENT","Exact native table index, current full expected values, and explicit oc-sync- tag required.");
+  return Word.run(async context=>{
+    if(String(await readWordRevisionMode(context)).toLowerCase()!=="off")throw wordBatchError("ANCHOR_UNAVAILABLE","Change tracking must be off.");
+    const before=await wordStrictDocumentSnapshot(context),table=before.tableItems[tableIndex],controls=context.document.contentControls;
+    if(!table||JSON.stringify(before.tables[tableIndex].values)!==JSON.stringify(values)||typeof table.getRange!=="function"||!controls||typeof controls.load!=="function")throw wordBatchError("ANCHOR_TARGET_CHANGED","Exact table values/identity or native controls inventory unavailable.");
+    const target=table.getRange();
+    if(typeof target.compareLocationWith!=="function"||typeof target.insertContentControl!=="function")throw wordBatchError("ANCHOR_UNAVAILABLE","Native range control/position unavailable.");
+    const inventory=async()=>{
+      controls.load("items/tag,items/title,items/id");await context.sync();
+      if(!Array.isArray(controls.items)||controls.items.length>100)throw Error("Native content-control inventory unavailable.");
+      const out=controls.items.map(c=>{if(typeof c.tag!=="string"||typeof c.title!=="string"||(typeof c.id!=="number"&&typeof c.id!=="string")||typeof c.getRange!=="function")throw Error("Native content control identity unavailable.");return {id:c.id,tag:c.tag,title:c.title,control:c};});
+      return out;
+    };
+    let baseline;try{baseline=await inventory();}catch{throw wordBatchError("ANCHOR_UNAVAILABLE","Complete content-control inventory unavailable; no write.");}
+    if(baseline.some(c=>c.tag===anchorTag))throw wordBatchError("ANCHOR_DUPLICATE","Existing tag refused; resolve existing anchor instead.");
+    const relations=baseline.map(c=>target.compareLocationWith(c.control.getRange()));await context.sync();
+    if(relations.some(r=>!["before","after"].includes(String(r.value||"").toLowerCase())))throw wordBatchError("ANCHOR_OVERLAP","Target overlaps or cannot distinguish an existing native content control.");
+    const plain=arr=>arr.map(({control,...c})=>c);let attempted=false;
+    try{
+      attempted=true;const control=target.insertContentControl("RichText");control.tag=anchorTag;control.title="Connector Suite DSH sync "+anchorTag;await context.sync();
+      const after=await wordStrictDocumentSnapshot(context),actual=await inventory(),fresh=actual.filter(c=>c.tag===anchorTag);
+      if(fresh.length!==1||actual.length!==baseline.length+1||JSON.stringify(plain(baseline))!==JSON.stringify(plain(actual.filter(c=>c!==fresh[0])))||JSON.stringify(before.texts)!==JSON.stringify(after.texts)||JSON.stringify(before.tables)!==JSON.stringify(after.tables))throw Error("Native contents or control identity inventory changed.");
+      const contained=fresh[0].control.getRange().tables;contained.load("items");await context.sync();
+      if(contained.items?.length!==1)throw Error("Native new tag does not contain exactly one table.");
+      const relation=contained.items[0].getRange().compareLocationWith(after.tableItems[tableIndex].getRange());await context.sync();
+      if(String(relation.value).toLowerCase()!=="equal")throw Error("Native content control wraps a different table.");
+      return {host:"Word",tableIndex,anchorTag,anchorId:fresh[0].id,status:"completed",blocksOk:true,verification:{ok:true,status:"passed",originalTextAndTablesPreserved:true,otherControlsPreserved:true,actualNativeTablePosition:true}};
+    }catch(e){return {host:"Word",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"ANCHOR_CREATE_UNVERIFIED",message:e.message,possiblyApplied:attempted,replay:false}};}
+  });
+}
 async function wordEnsureTableSyncAnchor(input = {}) {
   return Word.run(async (context) => {
     const warnings = [];
@@ -8429,6 +9336,21 @@ async function wordEnsureTableSyncAnchor(input = {}) {
 
 async function wordResolveTableSyncAnchor(input = {}) {
   return Word.run(async (context) => {
+    if(input.__externalBoundedRead){
+      const tag=input.anchorTag;
+      if(typeof tag!=="string"||tag!==tag.trim()||!tag||tag.length>128)throw wordBatchError("ANCHOR_READ_ARGUMENT","Explicit existing content-control tag required.");
+      const controls=context.document.contentControls.getByTag(tag);controls.load("items/tag,items/title,items/id");await context.sync();
+      if(controls.items?.length!==1||controls.items[0].tag!==tag)throw wordBatchError("ANCHOR_READ_UNAVAILABLE","Exact unique native content control unavailable.");
+      const control=controls.items[0],contained=control.getRange().tables,bodyTables=context.document.body.tables;
+      contained.load("items");bodyTables.load("items");await context.sync();
+      if(contained.items?.length!==1||!Array.isArray(bodyTables.items)||bodyTables.items.length>50)throw wordBatchError("ANCHOR_READ_UNAVAILABLE","Unique anchored table and bounded native body inventory required.");
+      const table=contained.items[0],range=table.getRange();table.load("rowCount,columnCount");
+      if(typeof range.compareLocationWith!=="function")throw wordBatchError("ANCHOR_READ_UNAVAILABLE","Native table position cannot be proven.");
+      const locations=bodyTables.items.map(t=>range.compareLocationWith(t.getRange()));await context.sync();
+      const matches=locations.map((x,i)=>String(x.value).toLowerCase()==="equal"?i:-1).filter(i=>i>=0);
+      if(matches.length!==1||!Number.isInteger(table.rowCount)||!Number.isInteger(table.columnCount))throw wordBatchError("ANCHOR_READ_UNAVAILABLE","Anchored table native position/shape unavailable.");
+      return {host:"Word",found:true,anchorTag:control.tag,anchorTitle:control.title,anchorId:control.id,tableIndex:matches[0],rowCount:table.rowCount,columnCount:table.columnCount,coverage:{metadataOnly:true,exactNativePosition:true}};
+    }
     const warnings = [];
     const { table, control } = await resolveWordTableSyncAnchor(context, input.anchorTag, warnings);
     await loadWordTableForRead(context, table, 0, false, warnings);
@@ -8832,6 +9754,33 @@ async function wordInsertTable(input) {
   throw error;
 }
 
+async function wordNavigateVerified(input={}){
+  const fail=(message,possiblyApplied=false)=>{throw wordBatchError("NAVIGATION_UNVERIFIED",message,{possiblyApplied});};
+  const core=globalThis.ConnectorIncremental;
+  return Word.run(async context=>{
+    const before=await wordStrictDocumentSnapshot(context),body=context.document.body;let range;
+    if(input.kind==="paragraph"){
+      if(!Number.isInteger(input.paragraphIndex)||input.paragraphIndex<0||typeof input.expectedText!=="string"||!input.expectedText.length||before.texts[input.paragraphIndex]!==input.expectedText)fail("Exact paragraph index/text differs.");
+      range=before.items[input.paragraphIndex].getRange();
+    }else if(input.kind==="table"){
+      if(!Number.isInteger(input.tableIndex)||input.tableIndex<0)fail("Exact table index required.");
+      const values=core.verifiedTableMatrix(input.expectedValues,input.expectedValuesJson),table=before.tableItems[input.tableIndex];
+      if(!table||JSON.stringify(before.tables[input.tableIndex].values)!==JSON.stringify(values))fail("Exact table old values differ.");
+      range=table.getRange();
+    }else if(input.kind==="uniqueText"){
+      if(typeof input.expectedText!=="string"||!input.expectedText.length||input.expectedText.length>500||typeof body.search!=="function")fail("Exact unique body text <=500 required.");
+      const matches=body.search(input.expectedText,{matchCase:true,matchWholeWord:false,matchWildcards:false});matches.load("items/text");await context.sync();
+      const found=matches.items.filter(r=>r.text===input.expectedText);if(found.length!==1)fail("Body text is not an exact unique match; no selection.");
+      range=found[0];
+    }else fail("kind must be paragraph, table or uniqueText.");
+    if(!range||typeof range.select!=="function"||typeof range.compareLocationWith!=="function")fail("Native selection/location comparison unavailable.");
+    try{range.select();await context.sync();const selection=context.document.getSelection(),relation=selection.compareLocationWith(range);await context.sync();
+      const after=await wordStrictDocumentSnapshot(context);
+      if(String(relation.value).toLowerCase()!=="equal"||JSON.stringify(before.texts)!==JSON.stringify(after.texts)||JSON.stringify(before.tables)!==JSON.stringify(after.tables))throw Error("Native selection relation or document control differs.");
+      return {host:"Word",kind:input.kind,selected:true,verification:{ok:true,status:"passed",actualRangeRelation:relation.value,documentTextAndTablesPreserved:true}};
+    }catch(e){fail("Native selection not verified; no text write performed.",true);}
+  });
+}
 async function wordSelectTable(input = {}) {
   return Word.run(async (context) => {
     const warnings = [];
@@ -9047,6 +9996,7 @@ async function wordReadMergedCells(input = {}) {
         verified: false, readMethod: null, warnings,
       };
     }
+    if(input.__externalBoundedRead){target.table.load(["rowCount","values"]);await context.sync();if(!Array.isArray(target.table.values)||target.table.values.reduce((n,row)=>n+row.length,0)>1000)throw wordBatchError("READ_BUDGET_EXCEEDED","Native merged-table inventory exceeds 1,000 cells.");}
     const state = await getWordTableOoxmlState(context, target.table, target.tableIndex, warnings);
     warnings.push(...(state.warnings || []));
     return {
@@ -9075,6 +10025,43 @@ async function wordReadTableCellsForMerge(context, table, rect, warnings, label)
     row: entry.row, column: entry.column, cell: entry.cell,
     text: String(entry.range?.text ?? ""),
   }));
+}
+async function wordMergeTableVerified(input={},merge){
+  const core=globalThis.ConnectorIncremental,plan=core.verifiedTableHorizontalMergePlan(input,"word");
+  return Word.run(async context=>{
+    if(String(await readWordRevisionMode(context)).toLowerCase()!=="off")throw wordBatchError("PLAN_TABLE_MERGE_UNVERIFIABLE","Change tracking must be off.");
+    const body=context.document.body;
+    const inspect=async()=>{
+      const tables=body.tables;if(!tables||typeof tables.load!=="function"||typeof body.getOoxml!=="function")throw wordBatchError("PLAN_TABLE_MERGE_UNVERIFIABLE","Native table inventory and whole body OOXML required.");
+      tables.load("items");const bodyResult=body.getOoxml();await context.sync();
+      const items=tables.items,table=items?.[plan.index];if(!Array.isArray(items)||items.length>50||!table)throw wordBatchError("PLAN_TABLE_TARGET_INVALID","Exact native table index missing.");
+      const nativeTable=table.getRange();if(typeof nativeTable?.getOoxml!=="function")throw wordBatchError("PLAN_TABLE_MERGE_UNVERIFIABLE","Native table OOXML unavailable.");
+      const targetXml=nativeTable.getOoxml(),anchor=getWordTableCell(table,plan.row,plan.start),range=getWordTableCellRange(anchor);
+      if(!range||typeof range.load!=="function")throw wordBatchError("PLAN_TABLE_MERGE_UNVERIFIABLE","Native anchor text unavailable.");
+      range.load("text");await context.sync();
+      const xml=core.verifiedTableHorizontalMergeXml(targetXml.value,plan);
+      if(typeof range.text!=="string"||range.text.replace(/\r?\x07$/,"").replace(/\r+$/,"")!==plan.expectedValues[plan.row][plan.start])throw wordBatchError("PLAN_TABLE_TARGET_CHANGED","Native anchor text differs.");
+      if(!xml.merged){table.load(["rowCount","values"]);await context.sync();if(table.rowCount!==plan.expectedValues.length||JSON.stringify(table.values)!==JSON.stringify(plan.expectedValues))throw wordBatchError("PLAN_TABLE_TARGET_CHANGED","Native complete rectangular matrix differs.");}
+      const raw=bodyResult.value;
+      if(typeof raw!=="string"||raw.length>2000000)throw wordBatchError("PLAN_TABLE_MERGE_UNVERIFIABLE","Bounded body OOXML unavailable.");
+      const packed=raw.match(/<w:body\b[^>]*>[\s\S]*?<\/w:body>/g);
+      if(!packed||packed.length!==1)throw wordBatchError("PLAN_TABLE_MERGE_UNVERIFIABLE","Exact body OOXML unavailable.");
+      const bodyXml=packed[0],nativeTables=bodyXml.match(/<w:tbl\b[^>]*>[\s\S]*?<\/w:tbl>/g)||[];
+      if(nativeTables.length!==items.length||(bodyXml.match(/<w:tbl\b/g)||[]).length!==items.length||JSON.stringify(core.verifiedTableHorizontalMergeXml(nativeTables[plan.index],plan))!==JSON.stringify(xml))throw wordBatchError("PLAN_TABLE_MERGE_UNVERIFIABLE","Body table geometry and native table OOXML disagree.");
+      let i=0;const outside=bodyXml.replace(/<w:tbl\b[^>]*>[\s\S]*?<\/w:tbl>/g,t=>i++===plan.index?"<TARGET_TABLE/>":t);
+      return {table,anchor,xml,outside};
+    };
+    const before=await inspect();if(before.xml.merged===merge)return {host:"Word",tableIndex:plan.index,merged:merge,changed:false,blocksOk:true,verification:{ok:true,status:"passed",nativeAndXmlGeometry:true,contentsPreserved:true,otherCellsAndBodyPreserved:true}};
+    const last=merge?getWordTableCell(before.table,plan.row,plan.end):null;
+    if(typeof before.anchor?.[merge?"merge":"split"]!=="function"||merge&&!last)throw wordBatchError("PLAN_TABLE_MERGE_UNVERIFIABLE","Native exact merge/split unavailable; no write.");
+    try{
+      if(merge)before.anchor.merge(last);else before.anchor.split(1,plan.span);
+      await context.sync();const after=await inspect();
+      const other=before.outside===after.outside&&JSON.stringify(before.xml.untouched)===JSON.stringify(after.xml.untouched)&&JSON.stringify(before.xml.layout)===JSON.stringify(after.xml.layout)&&before.xml.tableEnvelope===after.xml.tableEnvelope;
+      if(after.xml.merged!==merge||!other)throw Error("Native geometry, original body, other cells or table layout did not verify.");
+      return {host:"Word",tableIndex:plan.index,merged:merge,changed:true,blocksOk:true,verification:{ok:true,status:"passed",nativeAndXmlGeometry:true,contentsPreserved:true,otherCellsAndBodyPreserved:true}};
+    }catch(e){return {host:"Word",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"TABLE_MERGE_UNVERIFIED",message:e.message,possiblyApplied:true,replay:false}};}
+  });
 }
 async function wordMergeTableCells(input = {}) {
   return Word.run(async (context) => {
@@ -9374,7 +10361,7 @@ async function registerSession() {
   if (sessionNode) sessionNode.textContent = sessionId;
   const buildNode=document.getElementById("clientBuild"),versionNode=document.getElementById("pluginVersion");
   if(buildNode)buildNode.textContent=json.session.clientBuild||"未确认";
-  if(versionNode)void fetchOfficeWithTimeout(bridgeUrl+"/api/update/check",{cache:"no-store"}).then(r=>r.ok?r.json():null).then(data=>{versionNode.textContent=data?.current?.version?"v"+data.current.version:"未确认";}).catch(()=>{versionNode.textContent="未确认";});
+  if(versionNode)void fetchOfficeWithTimeout(bridgeUrl+"/api/update/check",{cache:"no-store"}).then(r=>r.ok?r.json():null).then(data=>{versionNode.textContent=data?.current?.version?"v"+data.current.version:"未确认";const hint=document.getElementById("serviceHint");if(hint)hint.textContent=data?.channel==="standalone-local"?"在本机连接器中授权当前文档后即可使用。":"在 DSH 中绑定当前文档后即可使用。";}).catch(()=>{versionNode.textContent="未确认";});
   if (documentNode) documentNode.textContent = documentName;
   setStatus("已连接 DSH，等待指令");
 }
@@ -9412,35 +10399,56 @@ async function heartbeat() {
 }
 
 const OFFICE_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
+  "excel.save_workbook": (input) => excelSaveWorkbook(input),
   "excel.read_selection": (input) => excelReadSelection(input),
   "excel.select_range": (input) => excelSelectRange(input),
   "excel.list_worksheets": (input) => excelListWorksheets(input),
   "excel.add_worksheet": (input) => excelAddWorksheet(input),
+  "excel.set_gridlines": (input) => excelSetGridlines(input),
+  "excel.set_worksheet_visibility": (input) => excelSetWorksheetVisibility(input),
+  "excel.freeze_panes_verified": (input) => excelFreezePanesVerified(input),
+  "excel.set_tab_color_verified": (input) => excelSetTabColorVerified(input),
+  "excel.create_chart_verified": (input) => excelCreateChartVerified(input),
+  "excel.list_charts_verified": (input) => excelListChartsVerified(input),
   "excel.rename_worksheet": (input) => excelRenameWorksheet(input),
+  "excel.rename_worksheet_verified": (input) => excelRenameWorksheetVerified(input),
   "excel.delete_worksheet": (input) => excelDeleteWorksheet(input),
   "excel.read_range": (input) => excelReadRange(input),
+  "excel.create_named_range_verified": (input) => excelCreateNamedRangeVerified(input),
   "excel.ensure_named_range_anchor": (input) => excelEnsureNamedRangeAnchor(input),
   "excel.read_named_range": (input) => excelReadNamedRange(input),
   "excel.write_range": (input) => excelWriteRange(input),
   "excel.format_range": (input) => excelFormatRange(input),
   "excel.format_range_batch": (input) => excelFormatRangeBatch(input),
+  "excel.merge_cells_verified": (input) => excelMergeVerified(input,true),
+  "excel.unmerge_cells_verified": (input) => excelMergeVerified(input,false),
   "excel.merge_cells": (input) => excelMergeCells(input),
   "excel.unmerge_cells": (input) => excelUnmergeCells(input),
   "excel.read_merged_cells": (input) => excelReadMergedCells(input),
   "excel.get_column_widths": (input) => excelGetColumnWidths(input),
+  "excel.autofit_columns_verified": (input) => excelAutofitColumnsVerified(input),
   "excel.autofit_columns": (input) => excelAutofitColumns(input),
   "excel.apply_report_table_preset": (input) => excelApplyReportTablePreset(input),
   "excel.list_tables": (input) => excelListTables(input),
   "excel.add_table": (input) => excelAddTable(input),
+  "excel.add_table_verified": (input) => excelStructuredTableVerified(input,true),
+  "excel.format_table_verified": (input) => excelStructuredTableVerified(input,false),
   "excel.format_table": (input) => excelFormatTable(input),
   "excel.delete_table": (input) => excelDeleteTable(input),
   "excel.add_comment": (input) => excelAddComment(input),
+  "excel.add_comment_verified": (input) => excelAddCommentVerified(input),
+  "excel.insert_shape_verified": (input) => excelInsertShapeVerified(input),
+  "excel.add_image_verified": (input) => excelPictureVerified(input,true),
+  "excel.format_image_verified": (input) => excelPictureVerified(input,false),
+  "excel.read_images_verified": (input) => excelReadPicturesVerified(input),
   "excel.add_image": (input) => excelAddImage(input),
   "excel.format_image": (input) => excelFormatImage(input),
   "excel.delete_image": (input) => excelDeleteImage(input),
   "excel.clear_range": (input) => excelClearRange(input),
   "excel.insert_range": (input) => excelInsertRange(input),
+  "excel.insert_columns_verified": (input) => excelInsertColumnsVerified(input),
   "excel.delete_range": (input) => excelDeleteRange(input),
+  "excel.list_validation_verified": (input) => excelListValidationVerified(input),
   "excel.set_data_validation": (input) => excelSetDataValidation(input),
   "excel.get_data_validation": (input) => excelGetDataValidation(input),
   "excel.list_comments": (input) => excelListComments(input),
@@ -9450,9 +10458,11 @@ const OFFICE_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
   "word.read_selection": (input) => wordReadSelection(input),
   "word.read_document_identity": (input) => wordReadDocumentIdentity(input),
   "word.save_document": (input) => wordSaveDocument(input),
+  "word.insert_paragraphs_at_anchor_verified": (input) => wordInsertParagraphsAtAnchorVerified(input),
   "word.insert_text": (input) => wordInsertText(input),
   "word.add_comment": (input) => wordAddComment(input),
   "word.add_comment_to_range": (input) => wordAddCommentToRange(input),
+  "word.add_comments_verified": (input) => wordAddCommentsVerified(input),
   "word.find_text": (input) => wordFindText(input),
   "word.replace_text_tracked": (input) => wordReplaceTextTracked(input),
   "word.replace_text_batch": (input) => wordReplaceTextBatch(input),
@@ -9461,25 +10471,40 @@ const OFFICE_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
   "word.read_tables": (input) => wordReadTables(input),
   "word.apply_table_settings": (input) => wordApplyTableSettings(input),
   "word.select_table": (input) => wordSelectTable(input),
+  "word.navigate_verified": (input) => wordNavigateVerified(input),
   "word.read_table_style": (input) => wordReadTableStyle(input),
   "word.format_tables": (input) => wordFormatTables(input),
   "word.copy_table_style": (input) => wordCopyTableStyle(input),
   "word.read_document_structure": (input) => wordReadDocumentStructure(input),
   "word.insert_table": (input) => wordInsertTable(input),
   "word.replace_table_values": (input) => wordReplaceTableValues(input),
+  "word.replace_table_values_verified": (input) => wordReplaceTableValuesVerified(input),
+  "word.insert_table_axes_verified": (input) => wordInsertTableAxesVerified(input),
+  "word.insert_table_at_anchor_verified": (input) => wordInsertTableAtAnchorVerified(input),
+  "word.ensure_table_sync_anchor_verified": (input) => wordEnsureTableSyncAnchorVerified(input),
   "word.ensure_table_sync_anchor": (input) => wordEnsureTableSyncAnchor(input),
   "word.resolve_table_sync_anchor": (input) => wordResolveTableSyncAnchor(input),
   "word.insert_image": (input) => wordInsertImage(input),
+  "word.insert_image_verified": (input) => wordInsertImageVerified(input),
+  "word.read_images_verified": () => wordReadImagesVerified(),
+  "word.format_image_verified": (input) => wordFormatImageVerified(input),
   "word.format_image": (input) => wordFormatImage(input),
   "word.delete_image": (input) => wordDeleteImage(input),
   "word.format_table": (input) => wordFormatTable(input),
+  "word.merge_table_cells_verified": (input) => wordMergeTableVerified(input,true),
+  "word.unmerge_table_cells_verified": (input) => wordMergeTableVerified(input,false),
   "word.merge_table_cells": (input) => wordMergeTableCells(input),
   "word.unmerge_table_cells": (input) => wordUnmergeTableCells(input),
   "word.read_merged_cells": (input) => wordReadMergedCells(input),
   "word.set_paragraph": (input) => wordSetParagraph(input),
   "word.format_paragraphs": (input) => wordFormatParagraphs(input),
+  "word.format_paragraphs_verified": (input) => wordFormatParagraphsVerified(input),
+  "word.insert_table_verified": (input) => wordInsertTableVerified(input),
+  "word.format_table_cells_verified": (input) => wordFormatTableCellsVerified(input),
+  "word.format_table_verified": (input) => wordFormatTableVerified(input),
   "word.apply_document_preset": (input) => wordApplyDocumentPreset(input),
   "word.format_news_article": (input) => wordFormatNewsArticle(input),
+  "word.apply_style_verified": (input) => wordApplyStyleVerified(input),
   "word.apply_style": (input) => wordApplyStyle(input),
   "word.format_selection": (input) => wordFormatSelection(input),
 });
@@ -9580,16 +10605,10 @@ async function pollOnce(waitMs = 0) {
     const result = await executeCommand(json.command);
     receipt = { ...identity, ok: true, result };
   } catch (error) {
-    receipt = {
-        ...identity,
-        ok: false,
-        error: {
-          code: error.code || "ADDIN_ERROR",
-          message: error.message,
-          details: error.details || null,
-        },
-      };
-    log("command failed", { message: error.message });
+    const detail={code:error.code||"ADDIN_ERROR",message:error.message,details:error.details||null},redactor=globalThis.ConnectorIncremental?.redactImageDiagnostic;
+    const safeDetail=typeof redactor==="function"?redactor(detail,json.command.input):{code:detail.code,message:"Native operation failed; diagnostic payload withheld."};
+    receipt = { ...identity, ok: false, error:safeDetail };
+    log("command failed", { message:safeDetail.message });
   } finally {
     clearInterval(heartbeatTimer);
     delete json.command.__incrementalProgressReporter;

@@ -20,7 +20,7 @@ function defaultRuntimeRoot() {
 
 const runtimeRoot = process.env.WPS_CONNECTOR_RUNTIME_ROOT || defaultRuntimeRoot();
 export const bindingsPath = process.env.WPS_CONNECTOR_BINDINGS_PATH || join(runtimeRoot, 'project-bindings.local.json');
-const agentProviderStatePath = process.env.WPS_CONNECTOR_AGENT_PROVIDER_STATE_PATH || join(runtimeRoot, 'agent-provider-state.local.json');
+export const agentProviderStatePath = process.env.WPS_CONNECTOR_AGENT_PROVIDER_STATE_PATH || join(runtimeRoot, 'agent-provider-state.local.json');
 
 // 绑定里允许出现的字段。存文件时只留这些，避免把杂项写进去。
 const bindingKeys = ['projectName', 'projectPath', 'projectId', 'threadId', 'threadTitle', 'threadCwd', 'conversationId', 'documentRole', 'bindingId', 'documentKey', 'host', 'documentName', 'createdAt', 'updatedAt'];

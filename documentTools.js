@@ -19,48 +19,12 @@ import { structuredToolFailure, withStructuredFailure } from './toolFailure.js';
 // Unsupported command，所以这里不登记。
 //
 // 独立命名始终优先登记；原有未加前缀的名称仅在未被占用时作为兼容别名登记。
-const ALLOWED = new Set([
-  // —— WPS 表格（32 个）——
-  'et.add_worksheet', 'et.clear_range', 'et.create_chart', 'et.delete_range', 'et.delete_sheet_overlays', 'et.delete_worksheet', 'et.find_cells', 'et.freeze_panes', 'et.format_range', 'et.format_range_batch', 'et.merge_cells', 'et.unmerge_cells', 'et.read_merged_cells', 'et.group_rows', 'et.insert_picture', 'et.insert_range', 'et.insert_shape', 'et.inspect_sheet_overlays', 'et.list_worksheets', 'et.read_format_sample', 'et.read_range', 'et.read_row_outline', 'et.read_selection', 'et.read_used_range', 'et.rename_worksheet', 'et.save_workbook', 'et.select_range', 'et.set_tab_color', 'et.ungroup_rows', 'et.verify_range', 'et.write_blocks', 'et.write_range',
-  // —— WPS 文字（92 个）——
-  'wpp.accept_all_revisions', 'wpp.accept_revision', 'wpp.add_comment', 'wpp.add_comment_by_text', 'wpp.add_comments_batch', 'wpp.apply_cell_format', 'wpp.apply_merged_cells', 'wpp.unmerge_table_cells', 'wpp.apply_paragraph_format_by_indexes', 'wpp.apply_style', 'wpp.apply_table_format', 'wpp.apply_text_format', 'wpp.capture_table_format', 'wpp.compare_paragraph_format', 'wpp.copy_paragraph_format', 'wpp.copy_selected_paragraph_format_to_indexes', 'wpp.copy_table_style', 'wpp.delete_comment', 'wpp.delete_extra_blank_paragraphs', 'wpp.delete_image', 'wpp.delete_table_columns', 'wpp.delete_table_rows', 'wpp.duplicate_table_appearance', 'wpp.ensure_table_sync_anchor', 'wpp.find_block', 'wpp.find_text', 'wpp.format_image', 'wpp.format_selection', 'wpp.format_table', 'wpp.format_table_columns', 'wpp.format_table_range', 'wpp.format_table_rows', 'wpp.get_paragraph_range', 'wpp.get_selection_range', 'wpp.insert_after_paragraph', 'wpp.insert_before_paragraph', 'wpp.insert_image', 'wpp.insert_news_article', 'wpp.insert_page_break', 'wpp.insert_paragraph_break', 'wpp.insert_table', 'wpp.insert_table_after_paragraph', 'wpp.insert_table_before_paragraph', 'wpp.insert_table_columns', 'wpp.insert_table_rows', 'wpp.insert_table_with_layout', 'wpp.insert_text', 'wpp.list_paragraphs', 'wpp.list_styles', 'wpp.list_tables', 'wpp.merge_table_cells', 'wpp.read_cell_format', 'wpp.read_column_widths', 'wpp.read_comments', 'wpp.read_document_identity', 'wpp.read_document_text', 'wpp.read_format', 'wpp.read_images', 'wpp.read_merged_cells', 'wpp.read_paragraph_format', 'wpp.read_revisions', 'wpp.read_row_heights', 'wpp.read_selection', 'wpp.read_table', 'wpp.read_table_cell', 'wpp.read_table_cell_styles', 'wpp.read_table_format', 'wpp.read_table_format_range', 'wpp.read_table_format_sample', 'wpp.read_table_structure', 'wpp.read_text_format', 'wpp.reject_all_revisions', 'wpp.reject_revision', 'wpp.replace_between_anchors', 'wpp.replace_block', 'wpp.replace_current_paragraph', 'wpp.replace_paragraph', 'wpp.replace_table_values', 'wpp.replace_text', 'wpp.replace_text_batch', 'wpp.reset_table_layout', 'wpp.resolve_table_sync_anchor', 'wpp.save_document', 'wpp.select_current_paragraph', 'wpp.select_paragraph', 'wpp.select_range', 'wpp.select_table', 'wpp.set_column_widths', 'wpp.set_paragraph', 'wpp.set_row_heights', 'wpp.set_track_changes', 'wpp.write_table_cell',
-  // —— Office 表格（35 个）——
-  'excel.add_comment', 'excel.add_image', 'excel.add_table', 'excel.add_worksheet', 'excel.apply_report_table_preset', 'excel.autofit_columns', 'excel.clear_range', 'excel.delete_image', 'excel.delete_range', 'excel.delete_table', 'excel.delete_worksheet', 'excel.ensure_named_range_anchor', 'excel.find_cells', 'excel.format_image', 'excel.format_range', 'excel.format_range_batch', 'excel.format_table', 'excel.merge_cells', 'excel.unmerge_cells', 'excel.read_merged_cells', 'excel.get_column_widths', 'excel.get_data_validation', 'excel.insert_range', 'excel.list_comments', 'excel.list_tables', 'excel.list_worksheets', 'excel.read_named_range', 'excel.read_range', 'excel.read_selection', 'excel.read_used_range', 'excel.rename_worksheet', 'excel.select_range', 'excel.set_data_validation', 'excel.write_blocks', 'excel.write_range',
-  // —— Office 文字（35 个）——
-  'word.add_comment', 'word.add_comment_to_range', 'word.apply_document_preset', 'word.apply_style', 'word.apply_table_settings', 'word.copy_table_style', 'word.delete_image', 'word.ensure_table_sync_anchor', 'word.find_text', 'word.format_image', 'word.format_news_article', 'word.format_paragraphs', 'word.format_selection', 'word.format_table', 'word.format_tables', 'word.merge_table_cells', 'word.unmerge_table_cells', 'word.read_merged_cells', 'word.insert_image', 'word.insert_table', 'word.insert_text', 'word.read_comments', 'word.read_document_identity', 'word.read_document_structure', 'word.read_revisions', 'word.read_selection', 'word.read_table_style', 'word.read_tables', 'word.replace_table_values', 'word.replace_text_batch', 'word.replace_text_tracked', 'word.resolve_table_sync_anchor', 'word.save_document', 'word.select_table', 'word.set_paragraph',
-]);
+import { dshToolNames, schemaFor } from './capabilityRegistry.js';
+const ALLOWED = new Set(dshToolNames());
 
 // 工具描述和参数直接用随插件打包的那份清单，装插件后就能用，不依赖本机有没有装原版。
 // WPS 和 Office 的清单是两份文件（工具名不同、参数不同），这里按族分开加载。
-const SCHEMA_SOURCES = [
-  { pattern: /^(et|wpp)\./, url: './assets/shared/toolSchemas.js' },
-  { pattern: /^(excel|word)\./, url: './assets/shared/officeToolSchemas.js' },
-];
-
-let schemaCache = null;
-async function loadSchemas() {
-  if (schemaCache) return schemaCache;
-  const byName = new Map();
-  const loaded = await Promise.all(
-    SCHEMA_SOURCES.map(async (source) => {
-      try {
-        const mod = await import(new URL(source.url, import.meta.url).href);
-        return { source, tools: mod.tools || [] };
-      } catch (error) {
-        // 一份清单坏了不影响另一份，对应的工具只是登记不上。
-        console.warn(`connector-suite: 读取工具清单 ${source.url} 失败：${error?.message || error}`);
-        return { source, tools: [] };
-      }
-    }),
-  );
-  for (const { source, tools } of loaded) {
-    for (const tool of tools) {
-      if (source.pattern.test(tool.name) && !byName.has(tool.name)) byName.set(tool.name, tool);
-    }
-  }
-  schemaCache = byName;
-  return byName;
-}
+async function loadSchemas() { return new Map(dshToolNames().map(name=>[name,schemaFor(name)])); }
 
 const DESCRIPTION_PREFIX = {
   et: 'WPS 表格',
@@ -130,7 +94,7 @@ function decodeMatrixFields(input, fields, label) {
   if (Array.isArray(normalized.formulaRanges)) normalized.formulaRanges = normalized.formulaRanges.map((range, i) => decodeMatrixFields(range, ['formulas'], `${label}.formulaRanges[${i}]`));
   return normalized;
 }
-function normalizeDocumentMatrixInput(toolName, input) {
+export function normalizeDocumentMatrixInput(toolName, input) {
   if (toolName === 'excel.write_range' || toolName === 'et.write_range') return decodeMatrixFields(input, ['values','formulas','numberFormats'], toolName);
   if ((toolName === 'excel.write_blocks' || toolName === 'et.write_blocks') && input.tablePlanJson !== undefined) {
     if((input.executionMode!==undefined&&input.executionMode!=='incremental')||input.blocks!==undefined)throw new Error('Use tablePlanJson only in incremental mode, mutually exclusive with blocks.');

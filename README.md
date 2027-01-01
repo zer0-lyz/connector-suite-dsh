@@ -1,8 +1,6 @@
+> 独立 MCP 本机服务候选：不需要运行 DSH，先阅读 [STANDALONE.md](STANDALONE.md)。旧 DSH 适配器文档保留在下方；两入口共用原生能力注册表、执行引擎和核验策略。
+
 # Connector Suite · DSH 插件形态
-
-> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.4.12**，自 v0.2.6 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
-
-> 下载安装包：[v0.4.12](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.12) · [v0.4.11](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.11) · [v0.4.10](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.10) · [v0.4.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.9) · [v0.4.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.8) · [v0.4.7](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.7) · [v0.4.6](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.6) · [v0.4.5](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.5) · [v0.4.4](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.4) · [v0.4.3](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.3) · [v0.4.2](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.2) · [v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.1) · [v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
 
 ## 许可 / License
 

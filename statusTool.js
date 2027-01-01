@@ -64,7 +64,7 @@ export function buildCommandChannel(store, identity) {
   };
 }
 
-export function registerStatusTool(ctx, state) {
+export function registerStatusTool(ctx, state, {backend=null}={}) {
   let tools = null;
   try { tools = typeof ctx.get === 'function' ? ctx.get('tools') : null; } catch { tools = null; }
   if (!tools || typeof tools.register !== 'function') return () => {};
@@ -78,6 +78,10 @@ export function registerStatusTool(ctx, state) {
     async execute(_args, exec) {
       // 端口是插件自己开的，就绪与否 index.js 说了算，这里只读不探测：
       // 探测要发一次网络请求，插件没起来时既慢又会把"端口被占"和"进程没跑"混成一件事。
+      if(backend){
+        const identity=exec?.agent?.session?.id?await resolveThreadIdentity(ctx,String(exec.agent.session.id),undefined,lineageHintOf(exec)):null;
+        return backend.status(identity);
+      }
       const httpPort = state.fixedPort ?? null;
       const httpsPort = state.httpsPort ?? null;
       const ports = { wps: httpPort, office: httpsPort };

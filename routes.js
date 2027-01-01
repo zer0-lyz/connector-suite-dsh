@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { readFileSync } from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { redactImageMaterial } from './imageMaterial.js';
 
 import {
   createStore, nowIso, queryBool, normalizeHost, documentKeyFor, publicSession,
@@ -51,14 +52,9 @@ function isLoopbackHostHeader(value, port) {
 
 // 插件自己的版本号。加载项的"检查更新"面板要显示它，
 // 取 package.json 的 version，改版本号时不用再来这里改一遍。
-export const PRODUCT_VERSION = (() => {
-  try {
-    const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
-    return String(pkg.version || '0.0.0');
-  } catch {
-    return '0.0.0';
-  }
-})();
+import { PRODUCT_VERSION } from './releaseVersion.js';
+import { INCREMENTAL_CLIENT_BUILD } from './capabilities.js';
+export { PRODUCT_VERSION };
 
 // 每次启动生成一个随机标识。加载项先从固定端口取到它，再带着它访问。
 // 只做基本防护，不替代系统权限。
@@ -79,7 +75,7 @@ const json = (status, body) => new Response(JSON.stringify(body), {
 
 const sendError = (error) => json(statusForError(error), {
   ok: false,
-  error: { code: error?.code || 'INTERNAL_ERROR', message: error?.message || String(error), details: error?.details || {} },
+  error: redactImageMaterial({ code: error?.code || 'INTERNAL_ERROR', message: error?.message || String(error), details: error?.details || {} }),
 });
 
 const notFound = (method, path) => json(404, { ok: false, error: { code: 'NOT_FOUND', message: `Route not found: ${method} ${path}`, details: {} } });
@@ -283,7 +279,7 @@ function setPaneView(sessionId, view) {
  *                    校验在路由分发前已完成，这里不重复验证凭据。
  * @param opts.origin 可选。当前 DSH 的访问地址，用于告诉加载项。
  */
-export async function handleConnectorFetch(request, { admit, origin, dshContext } = {}) {
+export async function handleConnectorFetch(request, { admit, origin, dshContext, standalone = false } = {}) {
   const url = new URL(request.url || '/', 'http://127.0.0.1');
   const rawPath = url.pathname;
   const path = normalizePath(rawPath);
@@ -310,7 +306,7 @@ export async function handleConnectorFetch(request, { admit, origin, dshContext 
 
   // 健康检查和握手：不需要标识，任何本机程序都能用
   if (path === '/api/health' && method === 'GET') {
-    return json(200, { ok: true, name: 'connector-suite-dsh', time: nowIso(), origin: origin ?? null });
+    return json(200, { ok: true, name: 'connector-suite-dsh', serviceMode:standalone?'standalone':'dsh-hosted',version:PRODUCT_VERSION,requiredHostBuild:INCREMENTAL_CLIENT_BUILD, time: nowIso(), origin: origin ?? null });
   }
   // 轮询测量：只有计数和唤醒延迟，不含任何会话或文档内容。
   if (path === '/api/metrics/commands' && method === 'GET') {
@@ -327,11 +323,11 @@ export async function handleConnectorFetch(request, { admit, origin, dshContext 
   if (path === '/api/update/check' && method === 'GET') {
     return json(200, {
       ok: true,
-      current: { version: PRODUCT_VERSION, build: '' },
+      current: { version: PRODUCT_VERSION, build: INCREMENTAL_CLIENT_BUILD },
       latest: null,
       updateAvailable: false,
       versionState: 'unknown',
-      channel: 'dsh-plugin',
+      channel: standalone?'standalone-local':'dsh-plugin',
       checkedAt: nowIso(),
       source: { kind: 'dsh-plugin', url: '', remoteConfigured: false },
       warning: null,
@@ -344,7 +340,7 @@ export async function handleConnectorFetch(request, { admit, origin, dshContext 
       ok: false,
       error: {
         code: 'UPDATE_NOT_SUPPORTED',
-        message: '插件形态没有独立更新通道，请到 DeepSeek Harness 的插件页更新本插件。',
+        message: standalone?'独立服务由本机操作员停止并升级已校验安装包。':'插件形态没有独立更新通道，请到 DeepSeek Harness 的插件页更新本插件。',
         details: {},
       },
     });
@@ -375,14 +371,14 @@ export async function handleConnectorFetch(request, { admit, origin, dshContext 
 
   try {
     await ensureLoaded();
-    return await dispatch(request, url, path, method, dshContext);
+    return await dispatch(request, url, path, method, dshContext, standalone);
   } catch (error) {
     return sendError(error);
   }
 }
 
 /** 真正的路由分发表。 */
-async function dispatch(request, url, path, method, dshContext) {
+async function dispatch(request, url, path, method, dshContext, standalone = false) {
   // ── 通用转发：DSH 端口上没法登记带会话号/命令号的路径，用这一条代转 ──
   // 用法：POST /api/connector/call  {"method":"POST","path":"/api/sessions/S1/heartbeat","body":{}}
   if (path === '/api/call' && method === 'POST') {
@@ -459,7 +455,7 @@ async function dispatch(request, url, path, method, dshContext) {
   if (path === '/api/sessions/reconcile' && method === 'POST') {
     const body = await readJson(request);
     const result = reconcileSessions(store, body);
-    if (Array.isArray(result.carriedBindings) && result.carriedBindings.length) {
+    if (!standalone && Array.isArray(result.carriedBindings) && result.carriedBindings.length) {
       // 另存为改名后把旧文档键上的绑定迁到新文档键，落盘后才能跨重启保留。
       await Promise.all([persistBindings(store), persistAgentProviderState(store)]);
     }
@@ -802,17 +798,17 @@ async function dispatch(request, url, path, method, dshContext) {
 }
 
 /** 供插件内部直接调用工具（不经过 HTTP），跳过来源和标识检查。 */
-export async function runTool(toolName, input = {}, { identity } = {}) {
+export async function runTool(toolName, input = {}, { identity, authorizeSession } = {}) {
   await ensureLoaded();
   if (!(await toolExists(toolName))) throw { code: 'TOOL_NOT_FOUND', message: `Unknown tool: ${toolName}` };
-  return dispatchToAgentSession(store, toolName, input, identity);
+  return dispatchToAgentSession(store, toolName, input, identity, {authorizeSession});
 }
 
 /**
  * 两条监听共用的请求处理：把 node 的 req/res 包成 WHATWG Request 交给同一套逻辑，
  * 再把 Response 写回去。http 和 https 只有"怎么建 server"不同，路由、静态、标识检查完全一样。
  */
-function createRequestListener(host, port, paneHandler = null, dshContext = null) {
+function createRequestListener(host, port, paneHandler = null, dshContext = null, requestHandler = null) {
   return async (req, res) => {
     try {
       if (!isLoopbackHostHeader(req.headers.host, port)) {
@@ -845,14 +841,14 @@ function createRequestListener(host, port, paneHandler = null, dshContext = null
       const isPane = paneHandler && url.pathname.startsWith(`${ROUTE_PREFIX}/pane/`);
       const response = isPane
         ? await paneHandler(request)
-        : await handleConnectorFetch(request, { origin: null, dshContext });
+        : await (requestHandler ? requestHandler(request) : handleConnectorFetch(request, { origin: null, dshContext }));
       if (res.destroyed) return;
       res.writeHead(response.status, Object.fromEntries(response.headers));
       res.end(Buffer.from(await response.arrayBuffer()));
     } catch (error) {
       if (res.destroyed) return;
       if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: false, error: { code: 'INTERNAL_ERROR', message: String(error?.message || error), details: {} } }));
+      res.end(JSON.stringify({ ok: false, error: redactImageMaterial({ code: 'INTERNAL_ERROR', message: String(error?.message || error), details: {} }) }));
     }
   };
 }
@@ -863,8 +859,8 @@ function createRequestListener(host, port, paneHandler = null, dshContext = null
  * @param paneHandler 可选。面板接口的处理函数，传了才响应 /api/connector/pane/…
  * @returns 关闭函数
  */
-export async function listenFixedPort(port, host = '127.0.0.1', paneHandler = null, dshContext = null) {
-  const server = createServer(createRequestListener(host, port, paneHandler, dshContext));
+export async function listenFixedPort(port, host = '127.0.0.1', paneHandler = null, dshContext = null, requestHandler = null) {
+  const server = createServer(createRequestListener(host, port, paneHandler, dshContext, requestHandler));
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
   return () => new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections?.(); });
 }
@@ -887,19 +883,19 @@ export async function listenFixedPort(port, host = '127.0.0.1', paneHandler = nu
  *          现有调用方只把它当 close 用，行为不变。
  */
 export async function listenFixedPortHttps(port, {
-  host = '127.0.0.1', certPath, keyPath, pfx, passphrase, paneHandler = null, dshContext = null,
+  host = '127.0.0.1', certPath, keyPath, pfx, passphrase, paneHandler = null, dshContext = null, requestHandler = null,
 } = {}) {
   const tls = pfx
     ? { pfx, ...(passphrase ? { passphrase } : {}) }
     : { cert: readFileSync(certPath), key: readFileSync(keyPath) };
-  const server = createHttpsServer(tls, createRequestListener(host, port, paneHandler, dshContext));
+  const server = createHttpsServer(tls, createRequestListener(host, port, paneHandler, dshContext, requestHandler));
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
 
   // 主监听已就绪；::1 只是为了让 localhost 两种解析结果都能连上，起不来不算失败。
   const loopbackServers = [];
   let loopbackNote = '';
   try {
-    const ipv6 = createHttpsServer(tls, createRequestListener('::1', port, paneHandler, dshContext));
+    const ipv6 = createHttpsServer(tls, createRequestListener('::1', port, paneHandler, dshContext, requestHandler));
     await new Promise((resolve, reject) => { ipv6.once('error', reject); ipv6.listen(port, '::1', resolve); });
     loopbackServers.push(ipv6);
   } catch (error) {

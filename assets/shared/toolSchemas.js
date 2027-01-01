@@ -118,8 +118,8 @@ export const tools = [
   },
   {
     name: "et.select_range",
-    description: "Select and reveal a WPS Spreadsheet range for table sync source navigation.",
-    inputSchema: { type: "object", properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, address: { type: "string" } }, required: ["address"], additionalProperties: false },
+    description: "Select/reveal a WPS Spreadsheet range for explicit navigation. verifySelection:true requires sheetName and verifies actual active sheet and selection. Background writes do not activate sheets.",
+    inputSchema: { type: "object", properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, address: { type: "string" }, verifySelection:{type:"boolean"} }, required: ["address"], additionalProperties: false },
   },
   {
     name: "et.inspect_sheet_overlays",
@@ -146,6 +146,41 @@ export const tools = [
     },
   },
   {
+    name:"et.freeze_panes_verified",
+    description:"Set exact currently active worksheet freeze rows/columns with real native before/after state. Explicit zeros both clear. Does not auto activate another sheet, no content changes.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},rows:{type:"integer",minimum:0,maximum:200},columns:{type:"integer",minimum:0,maximum:100}},required:["sheetName","rows","columns"],additionalProperties:false},
+  },
+  {
+    name:"et.set_tab_color_verified",
+    description:"Set exact named worksheet tab color #RRGGBB, or null clears. Real before/after tab inventory of all worksheets, no data/formula changes.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},color:{type:["string","null"]}},required:["sheetName","color"],additionalProperties:false},
+  },
+  {
+    name: "et.set_gridlines",
+    description: "Show or hide default worksheet gridlines (view only, never cell borders). Explicit sheetName and true/false; uses native worksheet view when identifiable, or current active sheet window only, fails closed if unavailable. No activation of other sheets, native readback required.",
+    inputSchema: {type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},showGridlines:{type:"boolean"}},required:["sheetName","showGridlines"],additionalProperties:false},
+  },
+  {
+    name: "et.set_worksheet_visibility",
+    description: "Hide or restore one explicitly named ordinary worksheet without deleting or changing its data/formulas. Requires exact sheetName and boolean visible. Last visible sheet, system and VeryHidden are refused. Native inventory before and after verifies target and all other worksheet states. No implicit activation, no force.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},visible:{type:"boolean"}},required:["sheetName","visible"],additionalProperties:false},
+  },
+  {
+    name:"et.create_chart_verified",
+    description:"Create one native linked column/bar/line/pie chart from local sourceRange (header row, first column categories, 1–8 numeric data series; pie one). Exact sheetName, unique name, title, chartType, sourceRange and single-cell anchor outside source required. No external references, no deletion, no retry if unverified; actual native linked categories and values checked.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},name:{type:"string"},title:{type:"string"},chartType:{type:"string",enum:["column","bar","line","pie"]},sourceRange:{type:"string"},anchor:{type:"string"},width:{type:"number",minimum:100,maximum:1000},height:{type:"number",minimum:100,maximum:1000}},required:["sheetName","name","title","chartType","sourceRange","anchor"],additionalProperties:false},
+  },
+  {
+    name:"et.list_charts_verified",
+    description:"List all charts on exact named worksheet with actual native linked series references, chart type and title. Fails closed if inventory unavailable; no write.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"}},required:["sheetName"],additionalProperties:false},
+  },
+  {
+    name:"et.rename_worksheet_verified",
+    description:"Rename exact ordinary sheet to unique explicit name with confirmRename:true, bounded simple workbook and complete native values/cross-sheet formula references verified; complex objects/names/merges/dynamic refs refuse. No delete or activation, no replay if unverified.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},oldName:{type:"string"},newName:{type:"string"},confirmRename:{type:"boolean",const:true}},required:["oldName","newName","confirmRename"],additionalProperties:false},
+  },
+  {
     name: "et.rename_worksheet",
     description: "Rename a worksheet in the active WPS Spreadsheet workbook.",
     inputSchema: {
@@ -157,10 +192,10 @@ export const tools = [
   },
   {
     name: "et.delete_worksheet",
-    description: "Delete a worksheet from the active WPS Spreadsheet workbook.",
+    description: "Delete a worksheet from the active WPS Spreadsheet workbook. For safe default empty Sheet1 deletion, explicitly use sheetName=Sheet1, confirmBlank=true and no force: native proof before mutation; any missing evidence refuses. Legacy force is not part of this restricted mode.",
     inputSchema: {
       type: "object",
-      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, force: { type: "boolean" } },
+      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, force: { type: "boolean" }, confirmBlank: {type:"boolean",description:"True only for explicitly authorized default Sheet1; fail closed unless proved blank, never combine with force."} },
       required: ["sheetName"],
       additionalProperties: false,
     },
@@ -207,7 +242,7 @@ export const tools = [
   },
   {
     name: "et.format_range",
-    description: "Format a WPS Spreadsheet range. horizontalAlignment accepts left / center / right / justify / distributed and verticalAlignment accepts top / center / bottom; any other value is rejected with INVALID_ARGUMENT instead of being skipped. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。columnWidth 作用于地址中包含的列（行号被忽略）；border 只支持 true（加边框），清除边框不支持（border: false 是 no-op），需要视觉抹平可传 borderColor: \"FFFFFF\"。",
+    description: "WPS generic fontName requires readable native Font.Name; unsupported returns PLAN_FONT_NAME_UNSUPPORTED before mutation. If font face is incidental, omit explicitly and disclose; do not imply font changed. Format a WPS Spreadsheet range. horizontalAlignment accepts left / center / right / justify / distributed and verticalAlignment accepts top / center / bottom; any other value is rejected with INVALID_ARGUMENT instead of being skipped. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。columnWidth 作用于地址中包含的列（行号被忽略）；border 只支持 true（加边框），清除边框不支持（border: false 是 no-op），需要视觉抹平可传 borderColor: \"FFFFFF\"。",
     inputSchema: {
       type: "object",
       properties: {
@@ -241,7 +276,7 @@ export const tools = [
   },
   {
     name: "et.format_range_batch",
-    description: "Format multiple WPS Spreadsheet ranges in one tool call (title / header / data area / column widths). Each item takes the same flat format fields as et.format_range (bold, fillColor, numberFormat, horizontalAlignment, border, columnWidth, ...). All items are preflighted first (unknown fields, invalid addresses, missing worksheets are rejected with zero items formatted). Returns per-item applied field names. sheetName 必填（顶层 sheetName 或每个 item 各自 sheetName 均可），不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。verifyFormats 为 true 时逐项回读比对格式，每个 item 结果会带 formatVerified、formatMismatch（[{field, expected, actual}]）、formatUnverifiedFields（本工具无法可靠回读的字段，如 underline/indent*/rowHeight/columnWidth/border/borderColor/autofit），以及回读失败时的 formatVerifyError；验证失败不等于应用失败，item 的 ok 仍按应用结果判定。",
+    description: "WPS generic fontName requires readable native Font.Name; unsupported returns PLAN_FONT_NAME_UNSUPPORTED before mutation. If font face is incidental, omit explicitly and disclose; do not imply font changed. Format multiple WPS Spreadsheet ranges in one tool call (title / header / data area / column widths). Each item takes the same flat format fields as et.format_range (bold, fillColor, numberFormat, horizontalAlignment, border, columnWidth, ...). All items are preflighted first (unknown fields, invalid addresses, missing worksheets are rejected with zero items formatted). Returns per-item applied field names. sheetName 必填（顶层 sheetName 或每个 item 各自 sheetName 均可），不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。verifyFormats 为 true 时逐项回读比对格式，每个 item 结果会带 formatVerified、formatMismatch（[{field, expected, actual}]）、formatUnverifiedFields（本工具无法可靠回读的字段，如 underline/indent*/rowHeight/columnWidth/border/borderColor/autofit），以及回读失败时的 formatVerifyError；验证失败不等于应用失败，item 的 ok 仍按应用结果判定。",
     inputSchema: {
       type: "object",
       properties: {
@@ -285,6 +320,16 @@ export const tools = [
       required: ["items"],
       additionalProperties: false,
     },
+  },
+  {
+    name:"et.merge_cells_verified",
+    description:"Exact ordinary worksheet and one local rectangle of 2–100 cells. All nonanchor values/formulas must be proven empty; partial existing merge, unknown native geometry/content or unsafe scope refuse. Verify exact merged/unmerged geometry, unchanged contents/formulas and adjacent controls. No force, data loss or automatic replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},address:{type:"string"}},required:["sheetName","address"],additionalProperties:false},
+  },
+  {
+    name:"et.unmerge_cells_verified",
+    description:"Exact ordinary worksheet and one local rectangle of 2–100 cells. All nonanchor values/formulas must be proven empty; partial existing merge, unknown native geometry/content or unsafe scope refuse. Verify exact merged/unmerged geometry, unchanged contents/formulas and adjacent controls. No force, data loss or automatic replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},address:{type:"string"}},required:["sheetName","address"],additionalProperties:false},
   },
   {
     name: "et.merge_cells",
@@ -345,6 +390,11 @@ export const tools = [
     },
   },
   {
+    name:"et.insert_columns_verified",
+    description:"Explicit whole-column insertion in a bounded ordinary WPS workbook (1–3 columns before uppercase A1 column, confirmInsert:true). Entire native worksheet inventory, values and local A1 formulas preflight and verified after native insert. Defined names, merged cells, charts/objects, tables, conditional formatting or validation, unsupported formula syntax and uncertain structure refuse before mutation. No delete, arbitrary shift or formula rewriting. Unknown never replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},column:{type:"string"},count:{type:"integer",minimum:1,maximum:3},confirmInsert:{type:"boolean",const:true}},required:["sheetName","column","confirmInsert"],additionalProperties:false},
+  },
+  {
     name: "et.insert_range",
     description: "Insert cells at a WPS Spreadsheet range and shift existing cells. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
     inputSchema: {
@@ -363,6 +413,11 @@ export const tools = [
       required: ["address", "shift"],
       additionalProperties: false,
     },
+  },
+  {
+    name:"et.row_outline_verified",
+    description:"Native exact worksheet row grouping/ungrouping for one visible contiguous group (1–100 rows). Explicit expected outline level; ungroup requires isolated complete group. Verify native level/visibility and adjacent rows, used-range values/formulas unchanged; never collapse, replay or guess mixed state.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},startRow:{type:"integer",minimum:1,maximum:1048576},endRow:{type:"integer",minimum:1,maximum:1048576},expectedLevel:{type:"integer",minimum:1,maximum:8},action:{type:"string",enum:["group","ungroup"]}},required:["sheetName","startRow","endRow","expectedLevel","action"],additionalProperties:false},
   },
   {
     name: "et.group_rows",
@@ -412,10 +467,10 @@ export const tools = [
   },
   {
     name: "et.write_blocks",
-    description: "One execution owner per document/range write: delegation is allowed, but disjoint scope only; parent accepts the complete verified receipt and never repeats writes or readback unless a specific failure or coverage gap exists. Use executionMode=incremental for one complete rectangular spreadsheet plan: explicit sheetName, A1 address, values, formulas or formulaTemplate (e.g. =A{row}*B{row}), independent/contained formulaRanges, exact 2D numberFormats or scalar format.numberFormat, and verified formatting. For a complete table prefer tablePlanJson, one JSON object string with sheetName,start,headers,rows,columns (one {format,formulaTemplate?} object per column; null placeholders for formula columns), optional title,titleFormat,headerFormat,extraBlocks; mutually exclusive with blocks. Null numberFormats preserve cells. Prefer rectangular blocks, not one call per cell. ISO dates: @ or no date format for literal text, yyyy-mm-dd for a native date. Overwrite authorization is block-specific. The host preflights every chunk, applies and verifies, and stops on failure; blocksOk=true, verification.ok=true and status=completed mean stop (no repeat readback). Legacy mode is separate for unsupported structural/format tools; do not downgrade or replay partial/unknown writes.",
+    description: "WPS generic fontName requires readable native Font.Name; unsupported returns PLAN_FONT_NAME_UNSUPPORTED before mutation. If font face is incidental, omit explicitly and disclose; do not imply font changed. Incremental formula cells must be in formulas/formulasJson/formulaTemplate, never values with treatLeadingEqualsAsFormula=true (zero-write rejection). Explicit literal text is distinct. One execution owner per document/range write: delegation is allowed, but disjoint scope only; parent accepts the complete verified receipt and never repeats writes or readback unless a specific failure or coverage gap exists. Use executionMode=incremental for one complete rectangular spreadsheet plan: explicit sheetName, A1 address, values, formulas or formulaTemplate (e.g. =A{row}*B{row}), independent/contained formulaRanges, exact 2D numberFormats or scalar format.numberFormat, and verified formatting. For a complete table prefer tablePlanJson, one JSON object string with sheetName,start,headers,rows,columns (one {format,formulaTemplate?} object per column; null placeholders for formula columns), optional title,titleFormat,headerFormat,extraBlocks; mutually exclusive with blocks. Null numberFormats preserve cells. Prefer rectangular blocks, not one call per cell. ISO dates: @ or no date format for literal text, yyyy-mm-dd for a native date. Overwrite authorization is block-specific. The host preflights every chunk, applies and verifies, and stops on failure; blocksOk=true, verification.ok=true and status=completed mean stop (no repeat readback). Legacy mode is separate for unsupported structural/format tools; do not downgrade or replay partial/unknown writes.",
     inputSchema: {
       type: "object",
-      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, forceText: { type: "boolean", description: "字符串值默认已按文本格式写入（默认隐式开启），通常无需传。显式传 false 恢复旧的宿主类型推断行为；显式传 true 与 numberFormats 互斥（同传会报 INVALID_ARGUMENT）；不影响 formulas / formulaRanges。block 自身值优先于顶层；顶层值会下发给未自带值的 block。" }, treatLeadingEqualsAsFormula: { type: "boolean", description: "默认 false：以 = 开头的字符串值按字面文本写入；显式传 true 才作为公式写入。顶层值会下发给未自带该字段的 block（block 自身值优先）；formulas / formulaRanges 不受影响。" }, continueOnError: { type: "boolean" }, executionMode: { type: "string", enum: ["incremental", "legacy"] }, chunkCells: { type: "integer", minimum: 20, maximum: 1000 }, verifyAfterBatch: { type: "boolean" }, overwriteConfirmed: { type: "boolean", description: "Set true to allow every block in this batch to overwrite non-empty cells." }, tablePlanJson: { type: "string", description: "Compact table JSON: defaults to strict incremental mode when mode is omitted; no implicit overwrite; sheetName, start, headers, rows, columns; optional title, titleFormat, headerFormat, extraBlocks. Mutually exclusive with blocks." }, blocks: { type: "array", items: { type: "object", properties: { sheetName: { type: "string" }, forceText: { type: "boolean", description: "显式设置时覆盖顶层；默认继承顶层（缺省时字符串一律按文本格式写入），显式 false 恢复宿主推断；与 numberFormats 互斥。" }, address: { type: "string" }, values: matrixSchema, valuesJson: { type: "string", description: "Exact JSON-encoded 2D matrix; prefer this if DSH provider strips nested array items. Mutually exclusive with values." }, formulas: matrixSchema, formulasJson: { type: "string", description: "Exact JSON-encoded 2D matrix; prefer this if DSH provider strips nested array items. Mutually exclusive with formulas." }, formulaTemplate: { type: "string", description: "Incremental only: formula with explicit {row} and {col} placeholders; expands exactly over address. Alternative to formulas." }, formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema, formulasJson: { type: "string" }, formulaTemplate: { type: "string", description: "Incremental only: explicit {row}/{col} A1 template." } }, required: ["address"], anyOf: [{ required: ["formulas"] }, { required: ["formulasJson"] }, { required: ["formulaTemplate"] }], additionalProperties: false } }, numberFormats: matrixSchema, numberFormatsJson: { type: "string", description: "Exact JSON-encoded 2D matrix; prefer this if DSH provider strips nested array items. Mutually exclusive with numberFormats." }, treatLeadingEqualsAsFormula: { type: "boolean", description: "默认 false：本 block 以 = 开头的字符串按字面文本写入；传 true 才作为公式写入。" }, overwriteConfirmed: { type: "boolean", description: "Set true to allow this block to overwrite non-empty cells." }, format: { type: "object", properties: { fontSize: { type: ["number","string"] }, columnWidth: { type: ["number","string"] }, rowHeight: { type: ["number","string"] }, bold: { type: "boolean" }, wrapText: { type: "boolean" }, fillColor: { type: "string" }, fontColor: { type: "string" }, borderColor: { type: "string" }, numberFormat: { type: "string" }, fontName: { type: "string" }, horizontalAlignment: { type: "string" }, verticalAlignment: { type: "string" } }, additionalProperties: true } }, required: ["address"], additionalProperties: false } } },
+      properties: { sessionId: { type: "string" }, sheetName: { type: "string" }, forceText: { type: "boolean", description: "字符串值默认已按文本格式写入（默认隐式开启），通常无需传。显式传 false 恢复旧的宿主类型推断行为；显式传 true 与 numberFormats 互斥（同传会报 INVALID_ARGUMENT）；不影响 formulas / formulaRanges。block 自身值优先于顶层；顶层值会下发给未自带值的 block。" }, treatLeadingEqualsAsFormula: { type: "boolean", description: "默认 false：以 = 开头的字符串值按字面文本写入；仅 legacy 支持显式 true 推断公式；incremental 使用 formulas/formulasJson/formulaTemplate，values 与 true 同传且含 = 开头值则零写拒绝。顶层值会下发给未自带该字段的 block（block 自身值优先）；formulas / formulaRanges 不受影响。" }, continueOnError: { type: "boolean" }, executionMode: { type: "string", enum: ["incremental", "legacy"] }, chunkCells: { type: "integer", minimum: 20, maximum: 1000 }, verifyAfterBatch: { type: "boolean" }, overwriteConfirmed: { type: "boolean", description: "Set true to allow every block in this batch to overwrite non-empty cells." }, tablePlanJson: { type: "string", description: "Compact table JSON: defaults to strict incremental mode when mode is omitted; no implicit overwrite; sheetName, start, headers, rows, columns; optional title, titleFormat, headerFormat, extraBlocks. Mutually exclusive with blocks." }, blocks: { type: "array", items: { type: "object", properties: { sheetName: { type: "string" }, forceText: { type: "boolean", description: "显式设置时覆盖顶层；默认继承顶层（缺省时字符串一律按文本格式写入），显式 false 恢复宿主推断；与 numberFormats 互斥。" }, address: { type: "string" }, values: matrixSchema, valuesJson: { type: "string", description: "Exact JSON-encoded 2D matrix; prefer this if DSH provider strips nested array items. Mutually exclusive with values." }, formulas: matrixSchema, formulasJson: { type: "string", description: "Exact JSON-encoded 2D matrix; prefer this if DSH provider strips nested array items. Mutually exclusive with formulas." }, formulaTemplate: { type: "string", description: "Incremental only: formula with explicit {row} and {col} placeholders; expands exactly over address. Alternative to formulas." }, formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema, formulasJson: { type: "string" }, formulaTemplate: { type: "string", description: "Incremental only: explicit {row}/{col} A1 template." } }, required: ["address"], anyOf: [{ required: ["formulas"] }, { required: ["formulasJson"] }, { required: ["formulaTemplate"] }], additionalProperties: false } }, numberFormats: matrixSchema, numberFormatsJson: { type: "string", description: "Exact JSON-encoded 2D matrix; prefer this if DSH provider strips nested array items. Mutually exclusive with numberFormats." }, treatLeadingEqualsAsFormula: { type: "boolean", description: "默认 false：本 block 以 = 开头的字符串按字面文本写入；仅 legacy 支持 true 推断公式，incremental 必须使用 formulas/formulasJson/formulaTemplate。" }, overwriteConfirmed: { type: "boolean", description: "Set true to allow this block to overwrite non-empty cells." }, format: { type: "object", properties: { fontSize: { type: ["number","string"] }, columnWidth: { type: ["number","string"] }, rowHeight: { type: ["number","string"] }, bold: { type: "boolean" }, wrapText: { type: "boolean" }, fillColor: { type: "string" }, fontColor: { type: "string" }, borderColor: { type: "string" }, numberFormat: { type: "string" }, fontName: { type: "string" }, horizontalAlignment: { type: "string" }, verticalAlignment: { type: "string" } }, additionalProperties: true } }, required: ["address"], additionalProperties: false } } },
       anyOf: [{required:["blocks"]},{required:["tablePlanJson"]}],
       additionalProperties: false,
     },
@@ -455,6 +510,21 @@ export const tools = [
     },
   },
   {
+    name:"et.insert_picture_verified",
+    description:"Insert a supplied canonical PNG/JPEG as one native embedded image at one explicit worksheet A1 anchor. Exact name and dimensions (points), bounded 10000-cell target-sheet and 100-shape proof, verify actual image type/geometry, unchanged data/formulas and all other shape identities/geometries. No arbitrary path/URL, no replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},name:{type:"string"},address:{type:"string"},imageBase64:{type:"string"},width:{type:"number"},height:{type:"number"}},required:["sheetName","name","address","imageBase64","width","height"],additionalProperties:false},
+  },
+  {
+    name:"et.format_picture_verified",
+    description:"Resize only one exact existing native image on the specified worksheet; supply current expected width/height and target width/height in points. Preserve anchor, aspect-lock state, other shapes and target-sheet data/formulas, bounded 10000 cells and 100 shapes. No replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},name:{type:"string"},expectedWidth:{type:"number"},expectedHeight:{type:"number"},width:{type:"number"},height:{type:"number"}},required:["sheetName","name","expectedWidth","expectedHeight","width","height"],additionalProperties:false},
+  },
+  {
+    name:"et.read_pictures_verified",
+    description:"Read complete native image shape inventory (up to 100 total shapes), exact explicit worksheet, actual names and point geometry. No file or linked content reads.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"}},required:["sheetName"],additionalProperties:false},
+  },
+  {
     name: "et.insert_picture",
     description: "Insert a local or remote picture into a WPS Spreadsheet worksheet as a floating object anchored to a cell. sheetName 必填，不会静默回退到当前活动表；缺失会返回 ET_SHEET_NAME_REQUIRED。",
     inputSchema: {
@@ -475,6 +545,11 @@ export const tools = [
       required: ["sessionId", "sheetName", "address"],
       additionalProperties: false,
     },
+  },
+  {
+    name:"et.insert_shape_verified",
+    description:"Insert one native nonlinked rectangle/oval anchored at a single exact A1 cell and named explicitly. Width/height in points, optional #RRGGBB solid fill/line native readback. Prove one new geometric shape, unchanged other shape geometries and complete bounded target-sheet data/formulas; no path, URL, text, deletion or replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},sheetName:{type:"string"},name:{type:"string"},address:{type:"string"},shapeType:{type:"string",enum:["rectangle","oval"]},width:{type:"number"},height:{type:"number"},fillColor:{type:"string"},lineColor:{type:"string"}},required:["sheetName","name","address","shapeType","width","height"],additionalProperties:false},
   },
   {
     name: "et.insert_shape",
@@ -560,6 +635,11 @@ export const tools = [
       properties: { sessionId: { type: "string" }, start: { type: "number" }, end: { type: "number" }, rangeId: { type: "string" }, expectedText: { type: "string" }, failOnInexact: { type: "boolean" } },
       additionalProperties: false,
     },
+  },
+  {
+    name:"wpp.navigate_verified",
+    description:"Select exact native paragraph/table or exact read text range in authorized document; old text or full table values must match, actual native selection and unchanged document verified. Navigation only, never implicit content edit.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},kind:{type:"string",enum:["paragraph","table","range"]},paragraphIndex:{type:"integer",minimum:1},tableIndex:{type:"integer",minimum:1},expectedText:{type:"string"},expectedValues:matrixSchema,expectedValuesJson:{type:"string"},nativeStart:{type:"integer",minimum:0},nativeEnd:{type:"integer",minimum:1}},required:["kind"],additionalProperties:false},
   },
   {
     name: "wpp.select_paragraph",
@@ -709,6 +789,91 @@ export const tools = [
     name: "wpp.read_paragraph_format",
     description: "Read paragraph formatting from the current selection, explicit range, or paragraph indexes. Multi-paragraph reads return perParagraphFormats and mixedFields. Pass fields to read only the needed properties (for example [\"alignment\",\"firstLineIndent\"] or [\"font.size\",\"font.bold\"]), and includeText/includeStyle/includeRange/includeFont=false to skip unneeded reads; each paragraph then avoids scanning the whole document.",
     inputSchema: { type: "object", properties: { sessionId: { type: "string" }, start: { type: "number" }, end: { type: "number" }, paragraphIndexes: { type: "array", items: { type: "number" } }, startParagraphIndex: { type: "number" }, endParagraphIndex: { type: "number" }, fields: { type: "array", items: { type: "string" } }, includeText: { type: "boolean" }, includeStyle: { type: "boolean" }, includeRange: { type: "boolean" }, includeFont: { type: "boolean" } }, additionalProperties: false },
+  },
+  {
+    name:"wpp.insert_image_verified",
+    description:"Insert only explicit supplied PNG/JPEG base64 image bytes (bounded) at native DocumentEnd. No arbitrary URL/path/selection. Optional materialPresentation nativePath (default), fileUri (explicit diagnostic alternate), or hostTemp (native WPS FileSystem creates and byte-verifies a private temporary image from server-validated bytes, retained on unknown). diagnosticOnly:true (hostTemp only) tests temporary bytes and cleanup without inserting or writing the document; never auto retry; native inline count, position, dimensions and body text/other images verified. Do not replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},location:{type:"string",enum:["DocumentEnd"]},imageBase64:{type:"string"},materialPresentation:{type:"string",enum:["nativePath","fileUri","hostTemp"]},diagnosticOnly:{type:"boolean",const:true},width:{type:"number",minimum:8,maximum:720},height:{type:"number",minimum:8,maximum:720},lockAspectRatio:{type:"boolean"}},required:["location","imageBase64"],additionalProperties:false},
+  },
+  {
+    name:"wpp.read_images_verified",
+    description:"Read bounded actual native inline picture inventory, including stable target proof fields; no file paths or network retrieval.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"}},additionalProperties:false},
+  },
+  {
+    name:"wpp.format_image_verified",
+    description:"Resize one exact native inline picture with expected identity/dimensions from complete verified read; no selection, no deletion, native dimension and unrelated document proof.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},expected:{type:"object",properties:{index:{type:"integer",minimum:1},width:{type:"number"},height:{type:"number"},start:{type:"integer",minimum:0},end:{type:"integer",minimum:1}},required:["index","width","height","start","end"],additionalProperties:false},width:{type:"number",minimum:8,maximum:720},height:{type:"number",minimum:8,maximum:720},lockAspectRatio:{type:"boolean"}},required:["expected"],additionalProperties:false},
+  },
+  {
+    name: "wpp.insert_table_verified",
+    description: "Insert a bounded rectangular native table at explicit DocumentEnd, exact cells and original document body/other tables verified. No selection, no replacement, no automatic retry. Values or valuesJson exact matrix.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},location:{type:"string",enum:["DocumentEnd"]},values:matrixSchema,valuesJson:{type:"string"}},required:["location"],anyOf:[{required:["values"]},{required:["valuesJson"]}],additionalProperties:false},
+  },
+  {
+    name:"wpp.insert_table_at_anchor_verified",
+    description:"Insert exact bounded rectangular table before or after an exact native 1-based plain body paragraphIndex. Full expectedText and matrix required; no existing tables or revisions, no selection. Verify actual table dimensions and values, native location and unchanged document prefix/suffix. No replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},paragraphIndex:{type:"integer",minimum:1},expectedText:{type:"string",minLength:1,maxLength:4000},position:{type:"string",enum:["before","after"]},values:matrixSchema,valuesJson:{type:"string"}},required:["paragraphIndex","expectedText","position"],anyOf:[{required:["values"]},{required:["valuesJson"]}],additionalProperties:false},
+  },
+  {
+    name:"wpp.insert_table_axes_verified",
+    description:"Insert 1–3 blank rows or columns at exact native tableIndex and insertIndex; complete expectedValues matrix required. WPS 1-based insertIndex before existing row/column only, append unsupported. No selection, deletion, content changes or merged/complex target. Verifies native cell matrix, outside body and other table locations; never replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:1},expectedValues:matrixSchema,expectedValuesJson:{type:"string"},axis:{type:"string",enum:["row","column"]},insertIndex:{type:"integer",minimum:1},count:{type:"integer",minimum:1,maximum:3}},required:["tableIndex","axis","insertIndex","count"],anyOf:[{required:["expectedValues"]},{required:["expectedValuesJson"]}],additionalProperties:false},
+  },
+  {
+    name:"wpp.replace_table_values_verified",
+    description:"Exact native tableIndex and complete expectedValues/new values same rectangular shape (<=200 cells). Change only differing cells and verify original body outside target, all values, other tables. No merge, insert/delete rows, selection, or automatic retry; full per-run style coverage not claimed.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:1},expectedValues:matrixSchema,expectedValuesJson:{type:"string"},values:matrixSchema,valuesJson:{type:"string"}},required:["tableIndex"],additionalProperties:false},
+  },
+  {
+    name:"wpp.format_table_cells_verified",
+    description:"Exact native table index and complete expected cell matrix, plus 1–100 explicit native row/column targets. Supports fontSize, bold, italic and paragraph alignment only. Native readable single-paragraph unmerged cells; preserve full body text/table structure, untargeted cell OOXML/layout and non-requested targeted font/alignment fields. No selection, content changes, merge or automatic replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:1},expectedValues:matrixSchema,expectedValuesJson:{type:"string"},targets:{type:"array",minItems:1,maxItems:100,items:{type:"object",properties:{row:{type:"integer",minimum:1},column:{type:"integer",minimum:1}},required:["row","column"],additionalProperties:false}},format:{type:"object",properties:{fontSize:{type:"number",minimum:6,maximum:72},bold:{type:"boolean"},italic:{type:"boolean"},alignment:{type:"string",enum:["left","center","right","justify"]}},additionalProperties:false}},required:["tableIndex","targets","format"],anyOf:[{required:["expectedValues"]},{required:["expectedValuesJson"]}],additionalProperties:false},
+  },
+  {
+    name:"wpp.inspect_table_widths_verified",
+    description:"Read one exact native WPS table's physical row and cell widths, row alignment, SetWidth capability and independent OOXML grid/width/spans. No writing; XML does not include text or full document. A mixed or irregular grid is not a successful repair.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:1,maximum:50}},required:["tableIndex"],additionalProperties:false},
+  },
+  {
+    name:"wpp.set_table_alignment_verified",
+    description:"Change only the exact native WPS Writer table row alignment (left/center/right), with explicit full current table values plus measured native old widths and row alignment baseline from inspect_table_widths_verified. Explicit alignmentMethod aggregate (default) or individualRows (each native Row.Alignment once, immediately verify all rows/widths, original text, inline images and other tables, stop on mismatch). Never automatically fall back. Prove native alignment readback, unchanged widths/text/values and nonalignment OOXML. No selection or automatic replay. To prepare left-only width repair, separately authorize alignment change and then re-inspect.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:1,maximum:50},expectedValues:matrixSchema,expectedValuesJson:{type:"string"},expectedNativeWidths:{type:"array",items:{type:"array",items:{type:"number",minimum:0.01,maximum:1000}}},expectedRowAlignments:{type:"array",items:{type:"integer",enum:[0,1,2]}},alignment:{type:"string",enum:["left","center","right"]},alignmentMethod:{type:"string",enum:["aggregate","individualRows"]},confirmAlignmentChange:{type:"boolean",enum:[true]}},required:["tableIndex","expectedNativeWidths","expectedRowAlignments","alignment","confirmAlignmentChange"],anyOf:[{required:["expectedValues"]},{required:["expectedValuesJson"]}],additionalProperties:false},
+  },
+  {
+    name:"wpp.repair_table_widths_verified",
+    description:"Explicit width-only repair of same physically rectangular WPS table. First inspect native widths, exact full expectedValues matrix, explicit old native widths matrix, column widths in points, and confirmWidthRepair=true. Only left-aligned, fixed-autofit-off, point units, physical nonoverlapping cells and native Cell.SetWidth supported. No repeat of unknown; no text/styles/merges/deletion. Check actual native cell widths and independent OOXML table grid before success.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:1,maximum:50},expectedValues:matrixSchema,expectedValuesJson:{type:"string"},expectedNativeWidths:{type:"array",items:{type:"array",items:{type:"number",minimum:0.01,maximum:1000}}},columnWidths:{type:"array",items:{type:"number",minimum:24,maximum:500},minItems:1,maxItems:15},confirmWidthRepair:{type:"boolean",enum:[true]}},required:["tableIndex","expectedNativeWidths","columnWidths","confirmWidthRepair"],anyOf:[{required:["expectedValues"]},{required:["expectedValuesJson"]}],additionalProperties:false},
+  },
+  {
+    name: "wpp.format_table_verified",
+    description: "Strict table-only formatting by native 1-based table index and full expected cell matrix. Supports headerBold/fontSize, cellAlignment or exact columnAlignments and headerAlignment, explicit columnWidths in points (fixed total), single border/color, headerFillColor, cellPadding, explicit rowHeights (points; atLeast recommended) and repeat headerRowCount. Advanced layout requires native properties and independent table OOXML proof; text/table contents verified. No selection, cell content edits, merge or delete.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:1},expectedValues:matrixSchema,expectedValuesJson:{type:"string"},format:{type:"object",properties:{headerBold:{type:"boolean"},fontSize:{type:"number",minimum:6,maximum:72},cellAlignment:{type:"string",enum:["left","center","right","justify"]},columnWidths:{type:"array",items:{type:"number",minimum:24,maximum:500},minItems:1,maxItems:15},columnAlignments:{type:"array",items:{type:"string",enum:["left","center","right","justify"]},minItems:1,maxItems:15},headerAlignment:{type:"string",enum:["left","center","right","justify"]},border:{type:"object",properties:{color:{type:"string"},width:{type:"number",enum:[0.25,0.5,0.75,1,1.5]}},required:["color","width"],additionalProperties:false},headerFillColor:{type:"string"},rowHeights:{type:"array",minItems:1,maxItems:30,items:{type:"object",properties:{height:{type:"number",minimum:12,maximum:180},rule:{type:"string",enum:["atLeast","exactly"]}},required:["height","rule"],additionalProperties:false}},headerRowCount:{type:"integer",minimum:0,maximum:29},cellPadding:{type:"object",properties:{top:{type:"number",minimum:0,maximum:18},bottom:{type:"number",minimum:0,maximum:18},left:{type:"number",minimum:0,maximum:18},right:{type:"number",minimum:0,maximum:18}},required:["top","bottom","left","right"],additionalProperties:false}},additionalProperties:false}},required:["tableIndex","format"],anyOf:[{required:["expectedValues"]},{required:["expectedValuesJson"]}],additionalProperties:false},
+  },
+  {
+    name:"wpp.format_text_ranges_verified",
+    description:"Format only 1–25 exact nonoverlapping native Start/End text spans, each within one paragraph confirmed by expectedText, no structural control characters. Explicit native font size/bold/italic/single underline/ASCII or Far East font; all targets and same-paragraph complementary requested fields preflight and readback (mixed/unreadable refuses). Original document text/table bounds unchanged, no selection or replay. Other paragraphs/unrequested font fields not covered.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},targets:{type:"array",minItems:1,maxItems:25,items:{type:"object",properties:{nativeStart:{type:"integer",minimum:0},nativeEnd:{type:"integer",minimum:1},expectedText:{type:"string",minLength:1,maxLength:4000}},required:["nativeStart","nativeEnd","expectedText"],additionalProperties:false}},format:{type:"object",properties:{fontSize:{type:"number",minimum:6,maximum:72},bold:{type:"boolean"},italic:{type:"boolean"},underline:{type:"boolean"},fontNameAscii:{type:"string",minLength:1,maxLength:100},fontNameFarEast:{type:"string",minLength:1,maxLength:100}},additionalProperties:false,minProperties:1}},required:["targets","format"],additionalProperties:false},
+  },
+  {
+    name:"wpp.format_digit_font_verified",
+    description:"Format ASCII digit runs only in exact authorized WPS Writer main body including all table cells, to Times New Roman via native Font.NameAscii. Complete expectedDocumentText from read_document_text required, strict native exact range/text and uniform readable relevant fonts, before/after all non-digit runs and whole body/table structure. No Selection, arbitrary ranges, replacement, headers/footers or auto retry.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},scope:{type:"string",enum:["bodyIncludingTables"]},expectedDocumentText:{type:"string",maxLength:12000},fontName:{type:"string",enum:["Times New Roman"]}},required:["scope","expectedDocumentText"],additionalProperties:false},
+  },
+  {
+    name:"wpp.apply_style_verified",
+    description:"Apply one exact existing localized native paragraph style to one one-based non-table body paragraph, with exact expectedText. Reject tracked revisions and unavailable native style inventory. Verify native target style, other paragraph styles and unchanged body/table contents; does not create or modify a global style definition.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},index:{type:"integer",minimum:1,maximum:2000},expectedText:{type:"string",minLength:1,maxLength:8000},styleName:{type:"string",minLength:1,maxLength:128}},required:["index","expectedText","styleName"],additionalProperties:false},
+  },
+  {
+    name:"wpp.insert_paragraphs_at_anchor_verified",
+    description:"Insert 1–50 independent nonempty paragraphs (or exactly one blank paragraph via ['']) before/after an exact one-based native body paragraph index and full expectedText; requires plain body, no tables/revisions, no selection. Complete before/after paragraph sequence proof. No retry on possibly applied.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},index:{type:"integer",minimum:1,maximum:2000},expectedText:{type:"string",minLength:1,maxLength:8000},position:{type:"string",enum:["before","after"]},paragraphs:{type:"array",items:{type:"string"},minItems:1,maxItems:50},paragraphsJson:{type:"string",maxLength:48000}},required:["index","expectedText","position"],anyOf:[{required:["paragraphs"]},{required:["paragraphsJson"]}],additionalProperties:false},
+  },
+  {
+    name: "wpp.format_paragraphs_verified",
+    description: "Strict verified formatting only on named one-based WPS Writer body paragraphs. Each target requires exact full expectedText. No selection or text changes. Preflight every target and real native readback of font size/bold/alignment/paragraph spacing, plus original document text and table bounds unchanged. Stop after complete verified receipt.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},targets:{type:"array",items:{type:"object",properties:{index:{type:"integer",minimum:1},expectedText:{type:"string"}},required:["index","expectedText"],additionalProperties:false},minItems:1,maxItems:50},format:{type:"object",properties:{fontSize:{type:"number",minimum:6,maximum:72},bold:{type:"boolean"},alignment:{type:"string",enum:["left","center","right","justify"]},spaceBefore:{type:"number",minimum:0,maximum:120},spaceAfter:{type:"number",minimum:0,maximum:120},firstLineIndent:{type:"number",minimum:0,maximum:120},firstLineIndentChars:{type:"number",minimum:0,maximum:4},italic:{type:"boolean"},leftIndent:{type:"number",minimum:0,maximum:120},rightIndent:{type:"number",minimum:0,maximum:120},keepWithNext:{type:"boolean"},pageBreakBefore:{type:"boolean",description:"Native paragraph visual page-break-before setting; not an inserted break character."}},additionalProperties:false}},required:["targets","format"],additionalProperties:false},
   },
   {
     name: "wpp.apply_paragraph_format_by_indexes",
@@ -899,6 +1064,16 @@ export const tools = [
     },
   },
   {
+    name:"wpp.merge_table_cells_verified",
+    description:"One exact horizontal row span of 2–5 columns in a simple WPS Writer table, 1-based native indices, complete expected logical cell matrix with all non-anchor cells empty. Requires independent exact native/OOXML geometry, unchanged other cells/layout/body, no vertical/other merges, no complex content, no retry.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:1},row:{type:"integer",minimum:1},startColumn:{type:"integer",minimum:1},endColumn:{type:"integer",minimum:1},expectedValues:matrixSchema,expectedValuesJson:{type:"string"}},required:["tableIndex","row","startColumn","endColumn"],anyOf:[{required:["expectedValues"]},{required:["expectedValuesJson"]}],additionalProperties:false},
+  },
+  {
+    name:"wpp.unmerge_table_cells_verified",
+    description:"One exact horizontal row span of 2–5 columns in a simple WPS Writer table, 1-based native indices, complete expected logical cell matrix with all non-anchor cells empty. Requires independent exact native/OOXML geometry, unchanged other cells/layout/body, no vertical/other merges, no complex content, no retry.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},tableIndex:{type:"integer",minimum:1},row:{type:"integer",minimum:1},startColumn:{type:"integer",minimum:1},endColumn:{type:"integer",minimum:1},expectedValues:matrixSchema,expectedValuesJson:{type:"string"}},required:["tableIndex","row","startColumn","endColumn"],anyOf:[{required:["expectedValues"]},{required:["expectedValuesJson"]}],additionalProperties:false},
+  },
+  {
     name: "wpp.merge_table_cells",
     description: "Merge a rectangular cell range in a WPS Writer table (row/column indexes are 1-based; tableIndex follows the legacy tableIndex convention of this merge family). Preflights overlap (MERGE_OVERLAP) and verifies the merged region and preserved non-empty cell text through WordOpenXML when available; returns verified/complete/readMethod/warnings.",
     inputSchema: {
@@ -1087,6 +1262,11 @@ export const tools = [
       required: ["query", "text"],
       additionalProperties: false,
     },
+  },
+  {
+    name:"wpp.add_comments_verified",
+    description:"Add 1–20 plain-text comments at exact native ranges and expected anchor text. Complete native inventory before/after, verify actual anchor/content and original body/other comments. No arbitrary selection, overlapping ranges or duplicate/replay.",
+    inputSchema:{type:"object",properties:{sessionId:{type:"string"},items:{type:"array",minItems:1,maxItems:20,items:{type:"object",properties:{nativeStart:{type:"integer",minimum:0},nativeEnd:{type:"integer",minimum:1},expectedText:{type:"string",maxLength:1000},text:{type:"string",maxLength:1000}},required:["nativeStart","nativeEnd","expectedText","text"],additionalProperties:false}}},required:["items"],additionalProperties:false},
   },
   {
     name: "wpp.add_comments_batch",

@@ -1,6 +1,7 @@
+import { policyGroup } from './capabilityRegistry.js';
 // Candidate host capability contract: only the current exact add-in build is eligible.
-export const INCREMENTAL_CLIENT_BUILD = "20270101-incremental.6";
-export const INCREMENTAL_TOOLS = Object.freeze(["et.write_blocks","excel.write_blocks","wpp.replace_text_batch","word.replace_text_batch","wpp.insert_text","word.insert_text"]);
+export const INCREMENTAL_CLIENT_BUILD = "20270101-incremental.26";
+export const INCREMENTAL_TOOLS = Object.freeze(policyGroup("WRITE"));
 export function incrementalCapabilities(session, pump = null) {
   const host = String(session?.host || "").split(".")[0].toLowerCase();
   const known = ["et","excel","wpp","word"].includes(host);

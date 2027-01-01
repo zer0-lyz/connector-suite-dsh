@@ -225,7 +225,7 @@ function assertRootThreadCanBind(identity) {
 
 /** 把指定文档绑定到当前对话。sessionId 省略时要求当前只开着一个文档。 */
 export function bindDocument(args) { return serializeBindingMutation(() => bindDocumentInternal(args)); }
-async function bindDocumentInternal({ threadId, sessionId, threadTitle, identity, takeOver = false }) {
+async function bindDocumentInternal({ threadId, sessionId, threadTitle, identity, takeOver = false, assertTarget = null }) {
   assertRootThreadCanBind(identity);
   if (!identity?.threadId || !identity?.projectId || identity.threadId !== threadId) throw { code: 'TRUSTED_IDENTITY_REQUIRED', status: 403, message: '请在当前 DSH 对话中使用绑定工具。' };
   const online = await listOnlineDocuments();
@@ -259,6 +259,7 @@ async function bindDocumentInternal({ threadId, sessionId, threadTitle, identity
   }
 
   const session = store.sessions.get(target.sessionId);
+  if(assertTarget)assertTarget(session);
   const wanted = { ...identity, threadTitle: String(threadTitle || identity.threadTitle || '') };
   const occupancy = deepseekBindingStatus(store, session, identity);
   // 面板上明确选择接管时，允许把绑在别的对话上的文档改绑到当前对话；旧绑定归属无法确认，仍然不能接管。
@@ -491,7 +492,7 @@ async function unbindDocumentInternal({ threadId, sessionId, documentKey, identi
  * @param ctx   DSH 上下文
  * @param state 插件运行状态（与状态工具共用）
  */
-export function registerBindTools(ctx, state = {}) {
+export function registerBindTools(ctx, state = {}, {backend=null} = {}) {
   const tools = getTools(ctx);
   if (!tools || typeof tools.register !== 'function') return () => {};
 
@@ -526,9 +527,9 @@ export function registerBindTools(ctx, state = {}) {
     },
     output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
     async execute(args, exec, call = {}) {
-      await ensureLoaded();
       const identity = call.identity = await resolveThreadIdentity(ctx, threadIdOf(exec), undefined, lineageHintOf(exec));
-      return reconcileAgentCommand(store, identity, args);
+      if(backend)return backend.reconcile(identity,args);
+      await ensureLoaded();return reconcileAgentCommand(store, identity, args);
     },
   });
 
@@ -540,7 +541,7 @@ export function registerBindTools(ctx, state = {}) {
     output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
     async execute(_args, exec, call = {}) {
       const identity = call.identity = await resolveThreadIdentity(ctx, threadIdOf(exec), undefined, lineageHintOf(exec));
-      const result = await listDocuments({ threadId: identity.threadId, identity });
+      const result = await (backend?.listDocuments||listDocuments)({ threadId: identity.threadId, identity });
       if (!result.count) {
         result.hint = '没有检测到打开的文档。请先在 WPS 或 Office 里打开一个表格或文档，再回来绑定。';
       } else {
@@ -565,7 +566,7 @@ export function registerBindTools(ctx, state = {}) {
     output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
     async execute(args, exec, call = {}) {
       const identity = call.identity = await resolveThreadIdentity(ctx, threadIdOf(exec), undefined, lineageHintOf(exec));
-      const result = await bindDocument({
+      const result = await (backend?.bindDocument||bindDocument)({
         identity, threadId: identity.threadId,
         sessionId: args?.sessionId,
         threadTitle: args?.threadTitle,
@@ -591,7 +592,7 @@ export function registerBindTools(ctx, state = {}) {
     output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
     async execute(args, exec, call = {}) {
       const identity = call.identity = await resolveThreadIdentity(ctx, threadIdOf(exec), undefined, lineageHintOf(exec));
-      return unbindDocument({ identity, threadId: identity.threadId, sessionId: args?.sessionId });
+      return (backend?.unbindDocument||unbindDocument)({ identity, threadId: identity.threadId, sessionId: args?.sessionId });
     },
   });
 
