@@ -1,6 +1,6 @@
 {
   "name": "@local/connector-suite-dsh",
-  "version": "0.4.11",
+  "version": "0.4.12",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
   "description": "在 DeepSeek Harness 里读写你打开的 Office 和 WPS 表格与文档。装上插件即可使用，不需要独立后台程序。",
@@ -26,6 +26,7 @@
     "addinStatic.js",
     "bindTools.js",
     "documentTools.js",
+    "tablePlan.js",
     "sessionStore.js",
     "bindingStore.js",
     "toolRunner.js",
@@ -37,6 +38,7 @@
     "xmlValidate.js",
     "scripts/windows/connector-suite-cert.ps1",
     "statusTool.js",
+    "capabilities.js",
     "assets/icon.svg",
     "assets/office/manifest.xml",
     "assets/shared/",

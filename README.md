@@ -1,8 +1,8 @@
 # Connector Suite · DSH 插件形态
 
-> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.4.11**，自 v0.2.6 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
+> **发行仓库说明**：本仓库只包含发行包中的可读源码和资源，不含私有开发历史（开发仓库保持私有）。当前源码对应 **v0.4.12**，自 v0.2.6 起适用个人非商业许可（见下方「许可 / License」与 [LICENSE](./LICENSE)）。
 
-> 下载安装包：[v0.4.11](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.11) · [v0.4.10](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.10) · [v0.4.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.9) · [v0.4.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.8) · [v0.4.7](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.7) · [v0.4.6](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.6) · [v0.4.5](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.5) · [v0.4.4](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.4) · [v0.4.3](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.3) · [v0.4.2](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.2) · [v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.1) · [v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
+> 下载安装包：[v0.4.12](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.12) · [v0.4.11](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.11) · [v0.4.10](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.10) · [v0.4.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.9) · [v0.4.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.8) · [v0.4.7](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.7) · [v0.4.6](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.6) · [v0.4.5](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.5) · [v0.4.4](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.4) · [v0.4.3](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.3) · [v0.4.2](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.2) · [v0.4.1](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.4.1) · [v0.3.9](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.9) · [v0.3.8](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.3.8) · [v0.2.4 历史测试包（MIT）](https://github.com/zer0-lyz/connector-suite-dsh/releases/tag/v0.2.4)。v0.2.5 及更早版本依 MIT 发布，既有权利不受后续版本许可变更影响（历史 MIT 文本见 [LICENSE-MIT-LEGACY](./LICENSE-MIT-LEGACY)）。首次配置可能需要手动信任证书和加载项，请先在测试副本中使用。
 
 ## 许可 / License
 
@@ -300,3 +300,19 @@ DSH 派出的子智能体是独立会话（会话号与主对话不同），但�
 - 清单里的文档已在册 → 只刷新时间和身份，**不重新注册**（重新注册会清空命令通道的轮询状态，导致命令发不出去）
 - 清单里没有、但同属一个加载项实例的旧会话 → 删除，所以关掉的标签页会从面板消失
 - 文档另存成新路径 → 视为另一个文件，旧会话消失、新会话按未绑定出现（绑定不会继承，避免误绑到别的文件）
+
+### 0.4.12-rc.3 本机独立候选（未正式发布，真实宿主待复测）
+
+RC3 将三套 slash Skill 和工具描述统一为最短执行规程：已知绑定后直接提交、完整验证回执成功即停止；列表和状态返回加载项真实版本、build、host 工具族以及命令通道就绪情况，不再为了查版本读源码或反复回读。
+
+电子表格的一次增量计划可带精确矩形数据、公式矩阵、公式子区间、`formulaTemplate` 模板（显式 `{row}`/`{col}`）、数字格式矩阵或统一数字格式、已覆盖的字体/颜色/对齐/宽高/边框。内部严格预检、分块并检查每块和公式结果；跨块相交、结构性合并、新建表等仍由专用工具处理。原生日期需指定单元格格式 `yyyy-mm-dd`，宿主结果须为数值且显示与日期一致；未选择日期格式时 ISO 字符串保持文本。Word 独立替换最多五项/二十处组成一次核验检查点，保留目标位置、数量、正文快照和停止规则。WPS 日期、数字格式、公式缓存未通过严格回读不得报告完成。候选门禁 build `20270101-incremental.3`。
+
+四宿主连接面板视觉稿与候选源码分离，仅用于用户预览；未替换现用面板样式，实际宿主未验证。RC3 不自动安装、发布或修改用户文稿。
+
+### 0.4.12-rc.2 本机增量执行候选（未正式发布）
+
+保持旧 194 个文档工具及原有绑定、文档写锁、覆盖确认、幂等和迟到回执机制。新增显式 executionMode=incremental：
+- ET/Excel write_blocks：整份目标预检，严格矩阵、非重叠 A1 地址、每块目标快照，按默认 200 格（20–1000 可调）分片，宿主内即写即验；同一终态明确的失败块可在核对失败后的快照未变化时修复一次，未知、保护、缺失回读及用户更改不得重放。最后检查已写公式结果。结构操作、跨块公式范围、合并区域、未覆盖的格式继续走原工具。
+- WPS Writer/Word replace_text_batch：独立精确替换，整批预检、每项最多20个命中，逐项校验与人工并发修改检测。insert_text：选区检查、单次写入和核验，非空替换要求 expectedSelection。
+- DSH 侧栏显示已经核验的目标数量，进度不等于保存或业务验证；仅完整回执可替代 Agent 单独回读，保留复杂测算勾稽与页面核验。
+- 局部目标限制：每个计划最多 20,000 格/200块；WPS 试验模式支持文字数值、公式、加粗、前景/背景色，其他格式按旧工具。Word/Writer 仅处理明确的文本替换和插入，不宣称所有文档操作流式化。旧加载项不接受新模式。

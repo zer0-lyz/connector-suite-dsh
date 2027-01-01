@@ -107,6 +107,7 @@ const EXACT_ROUTES = new Map([
   ['/icon.png', `${WPS}icon.png`],
   // 跨目录：共享模块不在加载项目录里
   ['/sourceFileMatcher.js', `${SHARED}sourceFileMatcher.js`],
+  ['/shared/incrementalExecution.js', 'shared/incrementalExecution.js'],
   ['/shared/table-format-panel.js', `${SHARED}tableFormatPanel.js`],
   // Office manifest 里写的是 /addin/ 前缀
   ['/addin/taskpane.html', `${OFFICE}taskpane.html`],

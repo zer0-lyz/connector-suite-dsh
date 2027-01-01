@@ -521,7 +521,7 @@ export const tools = [
   },
   {
     name: "excel.write_range",
-    description: "Write values and non-empty formulas to a range in an active Excel session. values and numberFormats must be rectangular 2D arrays matching the explicit range; for A1 use [[value]], never [value].",
+    description: "One execution owner per document/range write: delegation is allowed, but disjoint scope only; parent accepts the complete verified receipt and never repeats writes or readback unless a specific failure or coverage gap exists. Write values and non-empty formulas to a range in an active Excel session. values and numberFormats must be rectangular 2D arrays matching the explicit range; for A1 use [[value]], never [value].",
     inputSchema: {
       type: "object",
       properties: {
@@ -1051,7 +1051,7 @@ export const tools = [
   },
   {
     name: "excel.write_blocks",
-    description: "Preferred low-latency path for multi-step Excel edits: apply values, formulas, multiple format blocks, validation, comments, autofit, and optional verifyRanges readback in one command. Set verifyAfterBatch=true to run all blocks in a single batched Excel.run with one consolidated verification sync that compares the written values/formulas/formulaRanges against the readback.",
+    description: "One execution owner per document/range write: delegation is allowed, but disjoint scope only; parent accepts the complete verified receipt and never repeats writes or readback unless a specific failure or coverage gap exists. Use executionMode=incremental for one complete rectangular spreadsheet plan: explicit sheetName, A1 address, values, formulas or formulaTemplate (e.g. =A{row}*B{row}), independent/contained formulaRanges, exact 2D numberFormats or scalar format.numberFormat, and verified formatting. For a complete table prefer tablePlanJson, one JSON object string with sheetName,start,headers,rows,columns (one {format,formulaTemplate?} object per column; null placeholders for formula columns), optional title,titleFormat,headerFormat,extraBlocks; mutually exclusive with blocks. Null numberFormats preserve cells. Prefer rectangular blocks, not one call per cell. ISO dates: @ or no date format for literal text, yyyy-mm-dd for a native date. Overwrite authorization is block-specific. The host preflights every chunk, applies and verifies, and stops on failure; blocksOk=true, verification.ok=true and status=completed mean stop (no repeat readback). Legacy mode is separate for unsupported structural/format tools; do not downgrade or replay partial/unknown writes.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1060,7 +1060,7 @@ export const tools = [
         bindingId: { type: "string" },
         continueOnError: { type: "boolean" },
         overwriteConfirmed: { type: "boolean" },
-        verifyAfterBatch: { type: "boolean" },
+        executionMode: { type: "string", enum: ["incremental", "legacy"] }, chunkCells: { type: "integer", minimum: 20, maximum: 1000 }, verifyAfterBatch: { type: "boolean" },
         verifyRanges: {
           type: "array",
           items: {
@@ -1078,7 +1078,7 @@ export const tools = [
             additionalProperties: false,
           },
         },
-        blocks: {
+        tablePlanJson: { type: "string", description: "Compact table JSON: defaults to strict incremental mode when mode is omitted; no implicit overwrite; sheetName, start, headers, rows, columns; optional title, titleFormat, headerFormat, extraBlocks. Mutually exclusive with blocks." }, blocks: {
           type: "array",
           items: {
             type: "object",
@@ -1089,10 +1089,10 @@ export const tools = [
               valuesJson: { type: "string", description: "Exact JSON-encoded 2D values matrix; mutually exclusive with values." },
               formulas: matrixSchema,
               formulasJson: { type: "string", description: "JSON-encoded 2D formula matrix; mutually exclusive with formulas." },
-              formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema, formulasJson: { type: "string" } }, required: ["address"], anyOf: [{ required: ["formulas"] }, { required: ["formulasJson"] }], additionalProperties: false } },
+              formulaTemplate: { type: "string", description: "Incremental only: formula with explicit {row} and {col} placeholders; expands exactly over address. Alternative to formulas." }, formulaRanges: { type: "array", items: { type: "object", properties: { address: { type: "string" }, formulas: matrixSchema, formulasJson: { type: "string" }, formulaTemplate: { type: "string", description: "Incremental only: explicit {row}/{col} A1 template." } }, required: ["address"], anyOf: [{ required: ["formulas"] }, { required: ["formulasJson"] }, { required: ["formulaTemplate"] }], additionalProperties: false } },
               numberFormats: matrixSchema,
               numberFormatsJson: { type: "string", description: "JSON-encoded 2D number format matrix; mutually exclusive with numberFormats." },
-              format: { type: "object" },
+              format: { type: "object", properties: { fontSize: { type: ["number","string"] }, columnWidth: { type: ["number","string"] }, rowHeight: { type: ["number","string"] }, bold: { type: "boolean" }, wrapText: { type: "boolean" }, fillColor: { type: "string" }, fontColor: { type: "string" }, borderColor: { type: "string" }, numberFormat: { type: "string" }, fontName: { type: "string" }, horizontalAlignment: { type: "string" }, verticalAlignment: { type: "string" } }, additionalProperties: true },
               autofitColumns: { type: "boolean" },
               autofitRows: { type: "boolean" },
               dataValidation: { type: "object" },
@@ -1104,7 +1104,7 @@ export const tools = [
           },
         },
       },
-      required: ["blocks"],
+      anyOf: [{required:["blocks"]},{required:["tablePlanJson"]}],
       additionalProperties: false,
     },
   },
@@ -1143,18 +1143,18 @@ export const tools = [
   },
   {
     name: "word.insert_text",
-    description: "Insert or replace text at the current Word selection.",
+    description: "One execution owner per document/range write: delegation is allowed, but disjoint scope only; parent accepts the complete verified receipt and never repeats writes or readback unless a specific failure or coverage gap exists. Incremental document append/prepend: insertLocation=DocumentEnd or DocumentStart, paragraphsJson is a JSON array of paragraph strings; native Body.insertParagraph and complete paragraph order verified. End/Start aliases mean document boundaries in incremental mode only. For selection edit use Replace/SelectionStart/SelectionEnd/Before/After and expectedSelection for nonempty selection; text only. Literal backslash-r is not a line break. Never replay unknown writes.",
     inputSchema: {
       type: "object",
       properties: {
         sessionId: { type: "string" },
         documentKey: { type: "string" },
         bindingId: { type: "string" },
-        text: { type: "string" },
-        insertLocation: { type: "string", enum: ["Replace", "Start", "End", "Before", "After"] },
+        text: { type: "string" }, paragraphsJson: { type: "string", description: "Canonical for DocumentStart/DocumentEnd: JSON array of paragraph strings, mutually exclusive with text/paragraphs." }, paragraphs: { type: "array", items: {type:"string"} }, executionMode: { type: "string", enum: ["incremental", "legacy"] }, expectedSelection: { type: "string" },
+        insertLocation: { type: "string", enum: ["Replace", "Start", "End", "Before", "After", "DocumentStart", "DocumentEnd", "SelectionStart", "SelectionEnd"] },
         selectInserted: { type: "boolean" },
       },
-      required: ["text"],
+      anyOf: [{required:["text"]},{required:["paragraphsJson"]},{required:["paragraphs"]}],
       additionalProperties: false,
     },
   },
@@ -1212,14 +1212,14 @@ export const tools = [
   },
   {
     name: "word.replace_text_batch",
-    description: "Replace multiple text targets in one Word batch. All targets are searched and validated before the first write (duplicate targets, chained replacements, missing matches or count mismatches mean zero writes), then written in one sync and read back once for verification unless verifyAfterBatch=false.",
+    description: "One execution owner per document/range write: delegation is allowed, but disjoint scope only; parent accepts the complete verified receipt and never repeats writes or readback unless a specific failure or coverage gap exists. Set executionMode=incremental for independent exact replacements (1–20 matches per item), full preflight and bounded independent checkpoints with immediate native verification; stops at first failure. A completed verified receipt is terminal; do not reread or replay. Legacy mode separately: Replace multiple text targets in one Word batch. All targets are searched and validated before the first write (duplicate targets, chained replacements, missing matches or count mismatches mean zero writes), then written in one sync and read back once for verification unless verifyAfterBatch=false.",
     inputSchema: {
       type: "object",
       properties: {
         sessionId: { type: "string" },
         documentKey: { type: "string" },
         bindingId: { type: "string" },
-        verifyAfterBatch: { type: "boolean" },
+        executionMode: { type: "string", enum: ["incremental", "legacy"] }, verifyAfterBatch: { type: "boolean" },
         trackRevisions: { type: "boolean" },
         items: {
           type: "array",

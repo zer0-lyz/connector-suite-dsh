@@ -4,7 +4,7 @@
 // 绑定、授权、表格同步、表格格式、Agent 对话全部由 DSH 侧发起，这里不再提供任何入口，
 // 也不保存任何连接配置——接口地址固定取当前页面 origin。
 const OFFICE_CONNECTOR_CLIENT_VERSION = "0.1.0";
-const OFFICE_CONNECTOR_CLIENT_BUILD = "20261229-perf.2";
+const OFFICE_CONNECTOR_CLIENT_BUILD = "20270101-incremental.6";
 const OFFICE_CONNECTOR_BRIDGE_REQUEST_TIMEOUT_MS = 10000;
 
 // 面板上只有四个展示节点和一个刷新按钮。
@@ -1246,6 +1246,7 @@ async function excelFormatRange(input) {
       : context.workbook.worksheets.getActiveWorksheet();
     const range = sheet.getRange(input.address);
 
+    if(typeof input.numberFormat==="string"){range.load(["rowCount","columnCount"]);await context.sync();}
     const columnWidthInfo = applyExcelRangeFormatFields(range, sheet, input);
     if (input.formatAsTable) {
       const table = sheet.tables.add(range, Boolean(input.tableHasHeaders ?? true));
@@ -1292,7 +1293,12 @@ function applyExcelRangeFormatFields(range, sheet, input = {}) {
   if (typeof input.rowHeight === "number") range.format.rowHeight = input.rowHeight;
   const columnWidthInfo = resolveColumnWidth(input);
   if (columnWidthInfo) range.format.columnWidth = columnWidthInfo.appliedColumnWidth;
-  if (input.numberFormat) range.numberFormat = input.numberFormat;
+  if (input.numberFormat) {
+    if(typeof input.numberFormat==="string") {
+      if(!Number.isInteger(range.rowCount)||!Number.isInteger(range.columnCount)||range.rowCount*range.columnCount>100000)throw excelBatchError("RANGE_SIZE_MISMATCH","Scalar numberFormat requires a verified range of at most 100000 cells; split the range.");
+      range.numberFormat=Array.from({length:range.rowCount},()=>Array(range.columnCount).fill(input.numberFormat));
+    } else range.numberFormat = input.numberFormat;
+  }
   if (input.merge === true) range.merge(false);
   if (input.merge === false || input.unmerge === true) range.unmerge();
   if (input.borderStyle || input.borderColor) {
@@ -1356,6 +1362,7 @@ async function excelFormatRangeBatch(input = {}) {
         const sheet = excelWorksheetForInput(context, item);
         const range = sheet.getRange(item.address);
         // 逐条 sync：让每条的失败只影响自己，不影响批次内其余条目。
+        if(typeof item.numberFormat==="string"){range.load(["rowCount","columnCount"]);await context.sync();}
         const columnWidthInfo = applyExcelRangeFormatFields(range, sheet, item);
         range.load(["address", "rowCount", "columnCount"]);
         await context.sync();
@@ -2634,7 +2641,12 @@ function applyExcelFormatToRange(range, sheet, input = {}) {
   if (typeof input.rowHeight === "number") range.format.rowHeight = input.rowHeight;
   const columnWidthInfo = resolveColumnWidth(input);
   if (columnWidthInfo) range.format.columnWidth = columnWidthInfo.appliedColumnWidth;
-  if (input.numberFormat) range.numberFormat = input.numberFormat;
+  if (input.numberFormat) {
+    if(typeof input.numberFormat==="string") {
+      if(!Number.isInteger(range.rowCount)||!Number.isInteger(range.columnCount)||range.rowCount*range.columnCount>100000)throw excelBatchError("RANGE_SIZE_MISMATCH","Scalar numberFormat requires a verified range of at most 100000 cells; split the range.");
+      range.numberFormat=Array.from({length:range.rowCount},()=>Array(range.columnCount).fill(input.numberFormat));
+    } else range.numberFormat=input.numberFormat;
+  }
   if (input.merge === true) range.merge(false);
   if (input.merge === false || input.unmerge === true) range.unmerge();
   if (input.borderStyle || input.borderColor) {
@@ -3219,7 +3231,9 @@ function buildExcelBatchAssertions(records) {
             cellAssertion(rowIndex, columnIndex, "formula", cell);
             return;
           }
-          cellAssertion(rowIndex, columnIndex, "value", cell);
+          const intent=record.incremental?globalThis.ConnectorIncremental.dateIntent(block,rowIndex,columnIndex):null;
+          cellAssertion(rowIndex, columnIndex, intent==="native"?"nativeDate":"value", cell);
+          if(intent==="text"&&block.numberFormats?.[rowIndex]?.[columnIndex]==null)cellAssertion(rowIndex,columnIndex,"numberFormat","@");
         });
       });
     }
@@ -3234,7 +3248,7 @@ function buildExcelBatchAssertions(records) {
     if (Array.isArray(block.numberFormats)) {
       block.numberFormats.forEach((row, rowIndex) => {
         (Array.isArray(row) ? row : []).forEach((cell, columnIndex) => {
-          cellAssertion(rowIndex, columnIndex, "numberFormat", cell);
+          if(!record.incremental||cell!==null)cellAssertion(rowIndex, columnIndex, "numberFormat", cell);
         });
       });
     }
@@ -3353,6 +3367,7 @@ function buildExcelBatchVerifyInput(assertions, explicitVerifyRanges = []) {
   for (const assertion of assertions) {
     const entry = ensure(assertion.sheetName, assertion.bounds);
     if (assertion.rangeLevel) entry.includeFormats = true;
+    else if (assertion.field === "nativeDate") {entry.includeValues=true;entry.includeText=true;entry.includeNumberFormats=true;}
     else if (assertion.field === "value") entry.includeValues = true;
     else if (assertion.field === "formula") entry.includeFormulas = true;
     else if (assertion.field === "numberFormat") entry.includeNumberFormats = true;
@@ -3384,6 +3399,10 @@ function buildExcelBatchVerifyInput(assertions, explicitVerifyRanges = []) {
 function excelVerifiedCellActual(entry, bounds, assertion) {
   const rowOffset = assertion.absoluteRow - bounds.startRowIndex;
   const columnOffset = assertion.absoluteColumn - bounds.startColumnIndex;
+  if (assertion.field === "nativeDate") {
+    const value=entry.values?.[rowOffset]?.[columnOffset],text=entry.text?.[rowOffset]?.[columnOffset],format=entry.numberFormats?.[rowOffset]?.[columnOffset];
+    return value===undefined||text===undefined||format===undefined?undefined:{value,text,format};
+  }
   if (assertion.field === "value") return Array.isArray(entry.values) ? entry.values?.[rowOffset]?.[columnOffset] : undefined;
   if (assertion.field === "formula") return Array.isArray(entry.formulas) ? entry.formulas?.[rowOffset]?.[columnOffset] : undefined;
   if (assertion.field === "numberFormat") return Array.isArray(entry.numberFormats) ? entry.numberFormats?.[rowOffset]?.[columnOffset] : undefined;
@@ -3403,10 +3422,11 @@ function excelVerifiedFormatActual(entry, field) {
 }
 
 function excelAssertionMatches(assertion, actual) {
+  if(assertion.field==="nativeDate")return typeof actual?.value==="number"&&Number.isFinite(actual.value)&&globalThis.ConnectorIncremental.calendarDisplay(actual.text)===assertion.expected&&globalThis.ConnectorIncremental.calendarFormat(actual.format);
   if (assertion.field === "value") return excelCellValuesEqual(assertion.expected, actual);
   if (assertion.field === "formula") return excelFormulaStringsEqual(assertion.expected, actual);
   if (assertion.field === "numberFormat") {
-    return String(assertion.expected ?? "").trim().toLowerCase() === String(actual ?? "").trim().toLowerCase();
+    return assertion.expected!=null&&globalThis.ConnectorIncremental?globalThis.ConnectorIncremental.numberFormatMatches(assertion.expected,actual):String(assertion.expected ?? "").trim().toLowerCase() === String(actual ?? "").trim().toLowerCase();
   }
   if (assertion.field.startsWith("format.")) {
     if (assertion.field.startsWith("format.border.")) {
@@ -3556,7 +3576,20 @@ async function reconcileExcelBatchTargets(records) {
   }
 }
 
-async function excelWriteBlocksBatch(input, blocks) {
+function excelIncrementalSnapshot(record) {
+  const range=record.mainRange, fmt=record.block?.format;
+  const requested={};
+  if(fmt){
+    const formats=readRangeFormats(range,record.snapshotBorders||{},[]);
+    for(const field of Object.keys(fmt)){
+      if(field==="borderColor"||field==="borderStyle")requested.borders=formats.borders;
+      else if(field==="columnWidthUnit")continue;
+      else requested[field]=formats[field]??null;
+    }
+  }
+  return globalThis.ConnectorIncremental.signature(range.values,range.formulas,[range.numberFormat,requested]);
+}
+async function excelWriteBlocksBatch(input, blocks, control = null) {
   if (input.continueOnError === true) {
     throw excelBatchError(
       "BATCH_MODE_CONFLICT",
@@ -3636,8 +3669,11 @@ async function excelWriteBlocksBatch(input, blocks) {
           continue;
         }
         const fields = ["address", "rowCount", "columnCount"];
-        if (!record.confirmed) fields.push("values", "formulas", "text");
+        if (!record.confirmed || control) fields.push("values", "formulas", "text");
+        if (control) fields.push("numberFormat");
         record.mainRange.load(fields);
+        if(control && block.format)record.snapshotBorders=loadRangeFormats(record.mainRange,[]);
+        if (control && typeof record.mainRange.getMergedAreasOrNullObject === "function") { record.merged = record.mainRange.getMergedAreasOrNullObject(); record.merged.load("isNullObject"); }
         for (const item of Array.isArray(block.formulaRanges) ? block.formulaRanges : []) {
           try {
             const targetRange = record.sheet.getRange(item.address);
@@ -3671,6 +3707,22 @@ async function excelWriteBlocksBatch(input, blocks) {
         record.sheetName = record.sheet.name;
         record.localAddress = rangeLocalAddress(record.mainRange.address);
         record.bounds = excelBoundsFromRange(record.mainRange);
+        if (control) {
+          record.incremental=true;
+          if (record.merged && !record.merged.isNullObject) {
+            failRecord(record, "PLAN_MERGED_TARGET", "Merged target requires a structural workflow."); continue;
+          }
+          if (!Array.isArray(record.mainRange.values) || !Array.isArray(record.mainRange.formulas)) {
+            failRecord(record, "PLAN_SNAPSHOT_UNAVAILABLE", "Cannot prove current target contents."); continue;
+          }
+          record.snapshot = excelIncrementalSnapshot(record);
+          if (control.expectedSnapshots && record.snapshot !== control.expectedSnapshots[record.index]) {
+            failRecord(record, "PLAN_TARGET_CHANGED", "Target changed since preflight; stopped before this chunk."); continue;
+          }
+          if (record.unverifiedFields.length || !record.writeKinds.length) {
+            failRecord(record, "PLAN_UNVERIFIED_FIELDS", "Operation cannot be fully verified."); continue;
+          }
+        }
         try {
           assertMatrixFits(`blocks[${record.index}].values`, block.values, record.mainRange, block);
           assertMatrixFits(`blocks[${record.index}].formulas`, block.formulas, record.mainRange, block);
@@ -3769,13 +3821,21 @@ async function excelWriteBlocksBatch(input, blocks) {
         return { kind: "preflight_failed" };
       }
 
+      if (control?.preflightOnly) return { kind: "preflight_only", snapshots: records.map(record => record.snapshot) };
       // ---- 阶段 2：冻结计划后一次性排队写入 ----
       phase = "write";
       const writeStartedAt = Date.now();
       for (const record of records) {
         const { block, mainRange, sheet } = record;
+        if (record.incremental) {
+          if(block.numberFormats){
+            if(block.numberFormats.every(row=>row.every(v=>v!==null)))mainRange.numberFormat=block.numberFormats;
+            else for(const rect of globalThis.ConnectorIncremental.formatRectangles(block.numberFormats))for(let r=rect.r;r<rect.r+rect.rows;r++)for(let c=rect.c;c<rect.c+rect.cols;c++)mainRange.getCell(r,c).numberFormat=[[rect.value]];
+          }
+          if(block.values)for(let r=0;r<block.values.length;r++)for(let c=0;c<block.values[r].length;c++)if(block.numberFormats?.[r]?.[c]==null&&globalThis.ConnectorIncremental.dateIntent(block,r,c)==="text")mainRange.getCell(r,c).numberFormat=[["@"]];
+        }
         if (block.values) mainRange.values = block.values;
-        if (block.numberFormats) mainRange.numberFormat = block.numberFormats;
+        if (!record.incremental && block.numberFormats) mainRange.numberFormat = block.numberFormats;
         const formulaCellsWritten = writeExcelFormulaMatrix(mainRange, block.formulas);
         let formulaRangesWritten = 0;
         for (const target of record.formulaTargets) {
@@ -3812,11 +3872,19 @@ async function excelWriteBlocksBatch(input, blocks) {
       const verifyStartedAt = Date.now();
       const verifyInput = buildExcelBatchVerifyInput(assertions, input.verifyRanges);
       const entries = scheduleExcelVerifyRanges(context, verifyInput);
+      if (control && records.length===1) {
+        records[0].mainRange.load(["values","formulas","numberFormat"]);
+        if(records[0].block.format)records[0].snapshotBorders=loadRangeFormats(records[0].mainRange,[]);
+      }
       await context.sync();
       syncCount += 1;
+      let repairSnapshot;
+      if (control && records.length===1) {
+        repairSnapshot = excelIncrementalSnapshot(records[0]);
+      }
       const verifiedRanges = collectExcelVerifyRanges(entries);
       timings.verifyMs = Date.now() - verifyStartedAt;
-      return { kind: "written", assertions, verifiedRanges };
+      return { kind: "written", assertions, verifiedRanges, repairSnapshot };
     });
   } catch (error) {
     if (phase === "preflight") {
@@ -3924,6 +3992,7 @@ async function excelWriteBlocksBatch(input, blocks) {
     };
   }
 
+  if (outcome.kind === "preflight_only") return { host: "Excel", ok: true, snapshots: outcome.snapshots };
   if (outcome.kind === "preflight_failed") {
     return {
       host: "Excel",
@@ -4007,6 +4076,7 @@ async function excelWriteBlocksBatch(input, blocks) {
     blockCount: blocks.length,
     processedBlockCount: results.length,
     status,
+    ...(status === "mismatch" && typeof outcome.repairSnapshot === "string" ? { repairSnapshot: outcome.repairSnapshot } : {}),
     blocksOk: status === "passed" && results.every((item) => item.ok),
     results,
     verification: {
@@ -4051,6 +4121,7 @@ async function excelWriteBlocks(input = {}) {
         }
         if (block.dataValidation && !range.dataValidation) throw new Error("Excel data validation API is unavailable in this Office host.");
         if (block.comment && (!context.workbook.comments || typeof context.workbook.comments.add !== "function")) throw new Error("Excel comments API is unavailable in this Office host.");
+        if(typeof block.format?.numberFormat==="string"){range.load(["rowCount","columnCount"]);await context.sync();}
         if (block.values) range.values = block.values;
         if (block.numberFormats) range.numberFormat = block.numberFormats;
         const formulaCellsWritten = writeFormulaCells(range, block.formulas);
@@ -4108,7 +4179,73 @@ async function wordReadSelection() {
   });
 }
 
+function wordVerifiedParagraphInput(input) {
+  const explicit=input.paragraphsJson!==undefined||input.paragraphs!==undefined;
+  if(explicit&&input.text!==undefined)throw wordBatchError("PLAN_INVALID_TEXT","Use paragraphsJson (array of strings) OR text, not both; nothing written.");
+  let source=input.paragraphs;
+  if(input.paragraphsJson!==undefined){
+    if(input.paragraphs!==undefined||typeof input.paragraphsJson!=="string"||input.paragraphsJson.length>48000)throw wordBatchError("PLAN_INVALID_TEXT","paragraphsJson must be one JSON array of strings.");
+    try{source=JSON.parse(input.paragraphsJson);}catch{throw wordBatchError("PLAN_INVALID_TEXT","paragraphsJson is not valid JSON.");}
+  }
+  const text=explicit?null:input.text;
+  if(!explicit&&typeof text!=="string")throw wordBatchError("PLAN_INVALID_TEXT","Provide text or paragraphsJson.");
+  // A literal backslash-r is not a paragraph break. Never guess and corrupt literal code/path text.
+  if(!explicit&&/\\[rn]/.test(text)&&!/[\r\n]/.test(text))throw wordBatchError("PLAN_ESCAPED_PARAGRAPH_SEPARATOR","Text contains literal backslash-r/backslash-n, not native paragraph breaks. Use paragraphsJson with one string per paragraph.");
+  if(!explicit)source=text.replace(/\r\n|\r/g,"\n").split("\n");
+  if(!Array.isArray(source)||!source.length||source.length>100||source.some(v=>typeof v!=="string"||/[\r\n]/.test(v))||source.join("\n").length<1||source.join("\n").length>8000)throw wordBatchError("PLAN_INVALID_TEXT","Verified paragraph insertion supports 1–100 paragraph strings / 1–8000 characters; no embedded line separators in each paragraph.");
+  return source;
+}
+async function wordReadBodyParagraphSequence(context) {
+  const collection=context.document.body.paragraphs;
+  if(!collection||typeof collection.load!=="function")throw wordBatchError("PLAN_PARAGRAPH_VERIFY_UNAVAILABLE","Body paragraph collection is unavailable; nothing written.");
+  collection.load("items/text");await context.sync();
+  const items=collection.items;if(!Array.isArray(items)||items.some(p=>typeof p.text!=="string"))throw wordBatchError("PLAN_PARAGRAPH_VERIFY_UNAVAILABLE","Cannot prove the full body paragraph sequence.");
+  if(items.length>2000||items.reduce((n,p)=>n+p.text.length,0)>200000)throw wordBatchError("PLAN_PARAGRAPH_VERIFY_LIMIT","Body exceeds verified insertion snapshot limit; no write authorized.");
+  return items.map(p=>p.text);
+}
 async function wordInsertText(input) {
+  const started=Date.now();
+  if (input.executionMode === "incremental") return Word.run(async context => {
+    const normalize=s=>String(s??"").replace(/\r\n|\r/g,"\n");
+    const location=input.insertLocation||"Replace";
+    const boundary=location==="DocumentEnd"||location==="End"?"End":location==="DocumentStart"||location==="Start"?"Start":null;
+    if(boundary){
+      const paragraphs=wordVerifiedParagraphInput(input),body=context.document.body;
+      if(typeof body?.insertParagraph!=="function")throw wordBatchError("PLAN_PARAGRAPH_VERIFY_UNAVAILABLE","Native Word Body.insertParagraph is unavailable; nothing written.");
+      if(input.selectInserted&&paragraphs.length>1)throw wordBatchError("PLAN_SELECTION_UNSUPPORTED","Multi-paragraph document-boundary insert cannot safely select the entire inserted range; omit selectInserted.");
+      const before=await wordReadBodyParagraphSequence(context);
+      const expected=boundary==="End"?before.concat(paragraphs):paragraphs.concat(before);
+      let inserted=null;
+      try{
+        for(const paragraph of boundary==="End"?paragraphs:[...paragraphs].reverse())inserted=body.insertParagraph(paragraph,boundary);
+        if(input.selectInserted&&inserted?.select)inserted.select();
+        await context.sync();
+        const actual=await wordReadBodyParagraphSequence(context);
+        const equal=(left,right)=>left.length===right.length&&left.every((v,i)=>v===right[i]);
+        const emptyStub=before.length===1&&before[0]===""&&equal(actual,paragraphs);
+        const ok=equal(actual,expected)||emptyStub;
+        return {host:"Word",executionMode:"incremental",status:ok?"completed":"stopped",inserted:true,blocksOk:ok,resolvedLocation:boundary==="End"?"documentEnd":"documentStart",timings:{totalMs:Date.now()-started},length:paragraphs.join("\n").length,verification:{ok,status:ok?"passed":"mismatch",paragraphsBefore:before.length,paragraphsAfter:actual.length,expectedInsertedParagraphs:paragraphs.length,expectedParagraphsAfter:expected.length,positionVerified:ok,originalParagraphSequencePreserved:ok,emptyDocumentStubNormalized:emptyStub},...(!ok?{failure:{code:"INSERT_POSITION_OR_PARAGRAPH_MISMATCH",possiblyApplied:true,message:"Native paragraph sequence did not equal the requested absolute insertion. Read back and correct locally; do not repeat."}}:{})};
+      }catch(e){return {host:"Word",executionMode:"incremental",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown",positionVerified:false},failure:{code:"INSERT_VERIFY_UNAVAILABLE",possiblyApplied:true,message:e.message},timings:{totalMs:Date.now()-started}};}
+    }
+    if(input.paragraphs!==undefined||input.paragraphsJson!==undefined)throw wordBatchError("PLAN_INVALID_TEXT","Paragraph arrays require DocumentStart/DocumentEnd; use text for a selection edit.");
+    const text=String(input.text||"");
+    if(!text.length||text.length>8000)throw wordBatchError("PLAN_INVALID_TEXT","Verified insertion supports 1–8000 characters.");
+    if(!["Replace","Before","After","SelectionStart","SelectionEnd"].includes(location))throw wordBatchError("PLAN_INVALID_LOCATION","Use DocumentStart/DocumentEnd or an explicit selection location.");
+    if(/[\r\n]/.test(text))throw wordBatchError("PLAN_PARAGRAPH_POSITION_REQUIRED","For separate paragraphs use DocumentStart/DocumentEnd with paragraphsJson; nothing written.");
+    const range=context.document.getSelection();
+    range.load("text");await context.sync();
+    const selectionLocation=location==="SelectionStart"?"Start":location==="SelectionEnd"?"End":location;
+    if(range.text&&(typeof input.expectedSelection!=="string"||normalize(input.expectedSelection)!==normalize(range.text)))throw wordBatchError("PLAN_SELECTION_CHANGED","Nonempty selection requires exact expectedSelection; nothing was written.");
+    const inserted=range.insertText(text,selectionLocation);
+    if(input.selectInserted)inserted.select();
+    await context.sync();
+    try {
+      inserted.load("text");await context.sync();
+      const ok=normalize(inserted.text)===normalize(text);
+      return {host:"Word",executionMode:"incremental",status:ok?"completed":"stopped",inserted:true,length:text.length,blocksOk:ok,resolvedLocation:"selection:"+selectionLocation,timings:{totalMs:Date.now()-started},verification:{ok,status:ok?"passed":"mismatch",actualLength:String(inserted.text||"").length,expectedLength:text.length,scope:"native_selection_range"},...(!ok?{failure:{code:"INSERT_VERIFY_MISMATCH",possiblyApplied:true,message:"Read back this range; never repeat the insertion."}}:{})};
+    }catch(e){return {host:"Word",executionMode:"incremental",status:"stopped",blocksOk:false,verification:{ok:false,status:"unknown"},failure:{code:"INSERT_VERIFY_UNAVAILABLE",possiblyApplied:true,message:e.message}};}
+  });
+  if(input.paragraphs!==undefined||input.paragraphsJson!==undefined||["DocumentEnd","DocumentStart","SelectionEnd","SelectionStart"].includes(input.insertLocation))throw wordBatchError("PLAN_INCREMENTAL_REQUIRED","Explicit document/selection locations and paragraph arrays require incremental execution.");
   return Word.run(async (context) => {
     const range = context.document.getSelection();
     const inserted = range.insertText(input.text || "", input.insertLocation || Word.InsertLocation.replace);
@@ -4859,18 +4996,21 @@ async function probeWordParagraphContainers(context, items, indexes, warnings = 
   const result = new Map();
   const wanted = [...new Set((Array.isArray(indexes) ? indexes : []).filter((index) => Number.isInteger(index) && items[index]))];
   if (!wanted.length) return result;
+  const tablesByIndex = new Map();
   for (const index of wanted) {
     const paragraph = items[index];
-    if (!paragraph || typeof paragraph.parentTable !== "object" || paragraph.parentTable === null) {
+    const table=paragraph?.parentTableOrNullObject ?? paragraph?.parentTable;
+    if (!table || typeof table !== "object") {
       result.set(index, { insideTable: false, container: "unknown" });
       continue;
     }
-    paragraph.parentTable.load("isNullObject");
+    tablesByIndex.set(index,table);
+    table.load("isNullObject");
   }
   await context.sync();
   const tableProxies = new Map();
   for (const index of wanted) {
-    const table = items[index].parentTable;
+    const table = tablesByIndex.get(index);
     if (!table || table.isNullObject !== false) {
       if (result.get(index)?.container !== "unknown") result.set(index, { insideTable: false, container: "body" });
       continue;
@@ -6776,7 +6916,7 @@ async function wordReplaceTextTracked(input) {
   });
 }
 
-async function wordReplaceTextBatch(input = {}) {
+async function wordReplaceTextBatch(input = {}, control = null) {
   const started = Date.now();
   const items = Array.isArray(input.items) ? input.items : [];
   if (!items.length) {
@@ -6832,6 +6972,7 @@ async function wordReplaceTextBatch(input = {}) {
           }
         }
       }
+      if (control) context.document.body.load("text");
       // Phase 1: queue every search in one batch, then load all matches and their text.
       const searches = normalized.map((item) => {
         const collection = context.document.body.search(item.needle, searchOptions(item));
@@ -6839,6 +6980,8 @@ async function wordReplaceTextBatch(input = {}) {
         return collection;
       });
       await context.sync();
+      if (control && typeof context.document.body.text !== "string") throw wordBatchError("PLAN_SNAPSHOT_UNAVAILABLE", "Word body text is unavailable.");
+      if (control?.expectedSnapshot !== undefined && context.document.body.text !== control.expectedSnapshot) throw wordBatchError("PLAN_TARGET_CHANGED", "Word document changed since last checkpoint.");
       const perItemMatches = searches.map((collection) => collection.items || []);
       for (const matches of perItemMatches) for (const range of matches) range.load("text");
       await context.sync();
@@ -6898,6 +7041,9 @@ async function wordReplaceTextBatch(input = {}) {
       const allTargets = [];
       for (const item of normalized) for (const range of item.targets) allTargets.push(range);
       const overlap = await assertWordTargetsNotOverlapping(context, allTargets);
+      if (control?.preflightOnly) return { ok:true, snapshot:context.document.body.text, counts:normalized.map(x=>x.targets.length) };
+      if (control?.expectedCounts && (control.expectedCounts.length!==normalized.length||normalized.some((x,i)=>x.targets.length!==control.expectedCounts[i])))throw wordBatchError("EXPECTED_COUNT_MISMATCH","One or more target counts changed.");
+      if (control?.expectedCount !== undefined && allTargets.length !== control.expectedCount) throw wordBatchError("EXPECTED_COUNT_MISMATCH", "Target count changed.");
       // 修订授权：默认继承用户模式；显式要求时才设置并回读确认。
       await authorizeWordRevisionMode(context, revision, wantsTracking);
       // Phase 2: queue every replacement, then a single sync.
@@ -6952,6 +7098,8 @@ async function wordReplaceTextBatch(input = {}) {
           verification = wordVerificationUnavailable(applied, error);
         }
       }
+      let incrementalSnapshot;
+      if (control && verification.ok) { context.document.body.load("text"); await context.sync(); incrementalSnapshot = context.document.body.text; }
       const itemResults = normalized.map((item) => ({
         index: item.itemIndex, opId: item.opId, findText: item.findText, replaceText: item.replaceText,
         matchedCount: item.matchedCount, replacedCount: item.targets.length,
@@ -6973,6 +7121,7 @@ async function wordReplaceTextBatch(input = {}) {
         verification,
         ok: verification.ok,
         blocksOk: verification.ok && itemResults.every((entry) => entry.replacedCount > 0),
+        ...(control && verification.ok ? { incrementalSnapshot } : {}),
         overlapCheck: overlap,
         revision: { originalMode: revision.originalMode, mode: revision.mode, changed: revision.changed },
         warnings,
@@ -9158,8 +9307,29 @@ function log(message, payload) {
   if (globalThis.console?.debug) globalThis.console.debug("[connector-suite-dsh]", message, payload ?? "");
 }
 
+function showConnection(kind, label, detail = "") {
+    const connection=document.getElementById("connection"), display=document.getElementById("statusDisplay"), description=document.getElementById("statusDetail");
+    if(connection?.dataset)connection.dataset.state=kind;
+    if(display)display.textContent=label;
+    if(description){description.textContent=detail;if(description.dataset)description.dataset.state=kind;}
+  }
+function initPaneProgressDisplay(){
+    const progress=document.getElementById("incrementalProgress");
+    if(!progress||typeof MutationObserver!=="function")return;
+    let timer=null;
+    new MutationObserver(()=>{
+      if(timer!==null)clearTimeout(timer);
+      const text=progress.textContent||"";
+      if(text.startsWith("已核验完成："))timer=setTimeout(()=>{if(progress.textContent===text)progress.textContent="";},4000);
+    }).observe(progress,{childList:true,characterData:true,subtree:true});
+  }
+initPaneProgressDisplay();
 function setStatus(value) {
   if (statusNode) statusNode.textContent = value;
+  if(value==="已连接 DSH，等待指令")showConnection("connected","已连接");
+  else if(/失败|被拒绝/.test(value))showConnection("failed","连接异常",value);
+  else if(/重连中/.test(value))showConnection("pending","正在重连",value);
+  else showConnection("pending",/刷新/.test(value)?"正在刷新":"正在连接",/刷新/.test(value)?"":value);
 }
 
 async function enableStartupAndHide() {
@@ -9202,6 +9372,9 @@ async function registerSession() {
   localStorage.setItem("officeConnectorSessionToken", token);
   localStorage.removeItem("officeConnectorSessionId");
   if (sessionNode) sessionNode.textContent = sessionId;
+  const buildNode=document.getElementById("clientBuild"),versionNode=document.getElementById("pluginVersion");
+  if(buildNode)buildNode.textContent=json.session.clientBuild||"未确认";
+  if(versionNode)void fetchOfficeWithTimeout(bridgeUrl+"/api/update/check",{cache:"no-store"}).then(r=>r.ok?r.json():null).then(data=>{versionNode.textContent=data?.current?.version?"v"+data.current.version:"未确认";}).catch(()=>{versionNode.textContent="未确认";});
   if (documentNode) documentNode.textContent = documentName;
   setStatus("已连接 DSH，等待指令");
 }
@@ -9227,6 +9400,7 @@ async function heartbeat() {
       // Transport-only heartbeat cannot change the authoritative document key.
       body: JSON.stringify({ ...(documentIdentity ? { documentIdentity } : {}), commandProtocol: "execution-id-v1" }),
     });
+    if(statusNode?.textContent?.startsWith("心跳失败："))setStatus("已连接 DSH，等待指令");
   } catch (error) {
     if (isRecoverableSessionError(error)) {
       setStatus("连接已刷新，正在重新注册会话");
@@ -9311,6 +9485,54 @@ const OFFICE_CONNECTOR_TOOL_HANDLERS = Object.assign(Object.create(null), {
 });
 
 async function executeCommand(command) {
+  if (command.input?.executionMode === "incremental" && command.toolName === "word.replace_text_batch") {
+    const engine = globalThis.ConnectorIncremental;
+    if (!engine) throw wordBatchError("PLAN_RUNTIME_MISSING", "Incremental runtime not loaded.");
+    const input = command.input, target = command.target || input.__wpsConnectorTarget;
+    const guard = async () => {
+      const actual = officeDocumentKey(await readDocumentIdentity());
+      if (!target?.documentKey || target.documentKey !== actual || target.sessionId !== sessionId)
+        throw wordBatchError("COMMAND_TARGET_MISMATCH", "Target Word document changed; stopped.");
+    };
+    return engine.executeText({ input,host:"word",guard,onProgress:p=>{engine.report(p);command.__incrementalProgressReporter?.(p);},
+      preflight:items=>wordReplaceTextBatch({...input,items,verifyAfterBatch:true},{preflightOnly:true}),
+      apply:(item,snapshot,count)=>wordReplaceTextBatch({...input,items:[item],verifyAfterBatch:true},{expectedSnapshot:snapshot,expectedCount:count}),
+      applyGroup:(items,snapshot,counts)=>wordReplaceTextBatch({...input,items,verifyAfterBatch:true},{expectedSnapshot:snapshot,expectedCounts:counts}),
+    });
+  }
+  if (command.input?.executionMode === "incremental" && command.toolName === "excel.write_blocks") {
+    const engine = globalThis.ConnectorIncremental;
+    if (!engine) throw excelBatchError("PLAN_RUNTIME_MISSING", "Incremental runtime not loaded; reopen the add-in.");
+    const input = command.input, target = command.target || input.__wpsConnectorTarget;
+    const guard = async () => {
+      const actual = officeDocumentKey(await readDocumentIdentity());
+      if (!target?.documentKey || target.documentKey !== actual || target.sessionId !== sessionId)
+        throw excelBatchError("COMMAND_TARGET_MISMATCH", "Target Office workbook changed; stopped.");
+    };
+    return engine.execute({
+      input, host: "excel", guard, onProgress:p=>{engine.report(p);command.__incrementalProgressReporter?.(p);},
+      preflight: async blocks => {
+        const r = await excelWriteBlocksBatch({ ...input, continueOnError:false, overwriteConfirmed:false, verifyAfterBatch: true }, blocks, { preflightOnly: true });
+        return r.ok ? r : { ok: false, failure: r.results?.find(x => x.error && !x.skipped)?.error || r.results?.[0]?.error };
+      },
+      apply: (block, snapshot) => excelWriteBlocksBatch({ ...input, continueOnError:false, overwriteConfirmed:false, verifyAfterBatch: true }, [block], { expectedSnapshots: [snapshot] }),
+      finalCheck: async blocks => Excel.run(async context => {
+        const ranges=blocks.map(b=>({b,range:context.workbook.worksheets.getItem(b.sheetName).getRange(b.address)}));
+        for(const x of ranges)x.range.load(["values","text","formulas"]);
+        await context.sync();
+        const errors=[];let count=0;
+        const codes=new Set(["#REF!","#DIV/0!","#VALUE!","#NAME?","#N/A","#NULL!","#NUM!","#SPILL!","#CALC!","#GETTING_DATA"]);
+        for(const {b,range} of ranges)for(let r=0;r<b.formulas.length;r++)for(let c=0;c<b.formulas[r].length;c++){
+          if(typeof b.formulas[r][c]!=="string"||!b.formulas[r][c].startsWith("="))continue;
+          const value=range.values?.[r]?.[c], text=range.text?.[r]?.[c];
+          if(value===undefined||value===null||text===undefined||value===b.formulas[r][c]||!excelFormulaStringsEqual(range.formulas?.[r]?.[c],b.formulas[r][c])||codes.has(String(value).toUpperCase())||codes.has(String(text).toUpperCase())) {
+            count++;if(errors.length<20)errors.push({sheetName:b.sheetName,address:b.address,rowOffset:r,columnOffset:c,error:String(text??value??"UNAVAILABLE")});
+          }
+        }
+        return {ok:count===0,checkedChunks:ranges.length,failureCount:count,failures:errors};
+      }),
+    });
+  }
   const officeCommandResult = await executeOfficeCommand(command);
   if (officeCommandResult) return officeCommandResult;
   const handler = OFFICE_CONNECTOR_TOOL_HANDLERS[command.toolName];
@@ -9332,10 +9554,18 @@ async function pollOnce(waitMs = 0) {
   if (!json.command) return { handled: false, waited: json.waited === true, busy: json.busy === true };
   const identity = { sessionId, executionId: json.command.executionId, documentKey: json.command.target?.documentKey || json.command.input?.__wpsConnectorTarget?.documentKey, toolName: json.command.toolName };
   let heartbeatBusy = false;
+  let incrementalProgress = null, lastProgressSent = 0;
+  const sendIncrementalProgress = (progress) => {
+    incrementalProgress = progress;
+    if (Date.now() - lastProgressSent < 500 && progress.phase === "writing") return;
+    lastProgressSent = Date.now();
+    void request("/api/commands/" + json.command.commandId + "/heartbeat", { method: "POST", body: JSON.stringify({ ...identity, activeCommandId: json.command.commandId, progress }) }).catch(() => {});
+  };
+  if (json.command.input?.executionMode === "incremental") json.command.__incrementalProgressReporter = sendIncrementalProgress;
   const heartbeatTimer = setInterval(() => {
     if (heartbeatBusy || !identity.executionId) return;
     heartbeatBusy = true;
-    void request(`/api/commands/${json.command.commandId}/heartbeat`, { method: "POST", body: JSON.stringify({ ...identity, activeCommandId: json.command.commandId }) })
+    void request(`/api/commands/${json.command.commandId}/heartbeat`, { method: "POST", body: JSON.stringify({ ...identity, activeCommandId: json.command.commandId, ...(incrementalProgress ? { progress: incrementalProgress } : {}) }) })
       .catch(() => {}).finally(() => { heartbeatBusy = false; });
   }, 5000);
   let receipt;
@@ -9362,6 +9592,7 @@ async function pollOnce(waitMs = 0) {
     log("command failed", { message: error.message });
   } finally {
     clearInterval(heartbeatTimer);
+    delete json.command.__incrementalProgressReporter;
   }
   let receiptBody = JSON.stringify(receipt);
   // Read-only results may exceed the bridge's 8 MiB receipt limit. Return a
@@ -9443,6 +9674,7 @@ refreshButton?.addEventListener("click", () => {
 Office.onReady(async (info) => {
   host = info.host === Office.HostType.Excel ? "Excel" : info.host === Office.HostType.Word ? "Word" : String(info.host);
   if (hostNode) hostNode.textContent = host;
+  if(document.body?.dataset)document.body.dataset.host=host.toLowerCase();
   setStatus("Office 已初始化，正在连接 DSH");
   try {
     await enableStartupAndHide();

@@ -6,6 +6,7 @@
 //
 // 身份从 exec.agent.session.id 取，不能自己造；工具名里的点号换成下划线，
 // 因为 DSH 的工具名不允许点号。这两点和原版薄插件的做法一致。
+import { compileTablePlan } from './tablePlan.js';
 import { runTool } from './routes.js';
 import { resolveThreadIdentity, lineageHintOf } from './deepseekCatalog.js';
 import { structuredToolFailure, withStructuredFailure } from './toolFailure.js';
@@ -131,6 +132,13 @@ function decodeMatrixFields(input, fields, label) {
 }
 function normalizeDocumentMatrixInput(toolName, input) {
   if (toolName === 'excel.write_range' || toolName === 'et.write_range') return decodeMatrixFields(input, ['values','formulas','numberFormats'], toolName);
+  if ((toolName === 'excel.write_blocks' || toolName === 'et.write_blocks') && input.tablePlanJson !== undefined) {
+    if((input.executionMode!==undefined&&input.executionMode!=='incremental')||input.blocks!==undefined)throw new Error('Use tablePlanJson only in incremental mode, mutually exclusive with blocks.');
+    const {tablePlanJson,...rest}=input;
+    const blocks=compileTablePlan(tablePlanJson);
+    if(input.executionMode===undefined&&(input.overwriteConfirmed===true||input.continueOnError===true||input.verifyAfterBatch===false||input.treatLeadingEqualsAsFormula===true||input.forceText===false||blocks.some(b=>b.overwriteConfirmed===true||b.forceText===false||b.treatLeadingEqualsAsFormula===true)))throw new Error('Implicit incremental tablePlanJson requires strict verified, no-overwrite input; explicit reviewed incremental mode is required for advanced options.');
+    input={...rest,executionMode:'incremental',blocks};
+  }
   if ((toolName === 'excel.write_blocks' || toolName === 'et.write_blocks') && Array.isArray(input.blocks)) {
     return { ...input, blocks: input.blocks.map((block, i) => decodeMatrixFields(block, ['values','formulas','numberFormats'], `blocks[${i}]`)) };
   }

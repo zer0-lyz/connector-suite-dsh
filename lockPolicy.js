@@ -178,6 +178,8 @@ export function classifyWriteDemand(toolName, input = {}) {
     return { kind: 'document', areas: [], reason: 'unsupported-range' };
   }
 
+  // Whole-axis size changes (and structural formatting) affect more cells than their A1 rectangle.
+  if (input?.blocks?.some?.(b=>b?.format?.rowHeight!==undefined||b?.format?.columnWidth!==undefined||b?.format?.merge!==undefined||b?.format?.unmerge!==undefined||b?.format?.autofit||b?.format?.autofitColumns||b?.format?.autofitRows)) return {kind:'document',areas:[],reason:'structure'};
   const candidates = []; // { sheetName, address, fromBlocks }
   if (input && typeof input.address === 'string' && input.address.trim() !== '') {
     candidates.push({ sheetName: input.sheetName, address: input.address, fromBlocks: false });

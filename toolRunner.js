@@ -1,3 +1,4 @@
+import { INCREMENTAL_CLIENT_BUILD, INCREMENTAL_TOOLS } from "./capabilities.js";
 // 工具执行：选定会话 → 命令入队 → 等加载项回传。
 // 选会话的规则与错误码和旧 bridge 完全一致，这样旧插件和加载项的行为不会变。
 import {
@@ -276,6 +277,12 @@ export async function dispatchToAgentSession(store, toolName, input = {}, identi
     };
   }
   const session = matches[0];
+  if (input.executionMode === "incremental" && !INCREMENTAL_TOOLS.includes(toolName)) {
+    throw { code:"INCREMENTAL_TOOL_UNSUPPORTED", message:"该工具未支持增量模式，不能静默回退。" };
+  }
+  if (input.executionMode === "incremental" && session.clientBuild !== INCREMENTAL_CLIENT_BUILD) {
+    throw { code: "INCREMENTAL_HOST_UPDATE_REQUIRED", message: "请重新加载当前文档的 0.4.12 增量执行加载项；旧宿主不得降级执行。", details: { sessionId: session.sessionId, clientBuild: session.clientBuild } };
+  }
   // 发起人：identity 是根对话的身份；子智能体调用时 actingThreadId 是它自己的会话号。
   const actor = {
     actingThreadId: String(identity?.actingThreadId || trustedThreadId),

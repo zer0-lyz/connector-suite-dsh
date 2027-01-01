@@ -1,8 +1,8 @@
 ---
 name: connector-suite-dsh-wps
 description: |
-  只操作 WPS 表格和 WPS 文字（不碰 Excel / Word）。当用户明确说 WPS、或者打开的文档 host 是 wps 时用。
-  触发条件：用户说"WPS 表格""WPS 文字""WPS 里这个表""WPS 文档排版"，或 `connector_suite_list_documents` 返回的 `host` 是 `wps`。
+  只操作 WPS 表格和 WPS 文字（不碰 Excel / Word）。当用户明确说 WPS、或者打开的文档 host 是 et 或 wpp 时用。
+  触发条件：用户说"WPS 表格""WPS 文字""WPS 里这个表""WPS 文档排版"，或 `connector_suite_list_documents` 返回的 `host` 是 `et` 或 `wpp`。
   WPS 和 Office 的工具族完全不通（`connector_suite_et_*`/`connector_suite_wpp_*` 对 `connector_suite_excel_*`/`connector_suite_word_*`），用错族工具会直接失败。
 ---
 
@@ -26,15 +26,16 @@ description: |
 
 **两套工具参数不一样、名字不一样，不能互换。** 拿着 `connector_suite_excel_read_range` 去读 WPS 表格一定失败。
 
-## 标准顺序
+## 最短执行规程（本段优先于下文工具目录）
 
-0. **用户已经在面板里点过「绑定」的文档不用再绑**，直接从第 3 步开始。拿不准时先调一次 `connector_suite_list_documents`，看 `boundToThisThread`。
-1. 调 `connector_suite_list_documents`，找出 `host` 是 `wps` 的文档。
-2. 尚未绑定时，仅在用户明确授权绑定该文档后调用 `connector_suite_bind_document`（带 `sessionId`）；否则不要绑定或读写。
-3. 用 `connector_suite_et_*` / `connector_suite_wpp_*` 工具读写；绑了多个文档时每个调用都带 `sessionId`。
-4. 写完回读核对。
+**执行所有权（必须遵守）**：允许委派给子代理，但同一文档、同一目标范围的一次写入只能有一个明确执行者；父代理与子代理不得同时写同一目标或重复发出相同计划。可并行处理明确不重叠的独立文档/范围，读取也须避免重复。子代理返回准确宿主、目标、状态、核验回执及剩余范围；父代理必须接受完整成功回执、直接交付，不自行重复写入或回读，除非发现具体失败、核验缺口或独立业务断言。未知或超时先对账，不得重放。
 
-环境问题先调 `connector_suite_status`，看 WPS 那条线是绿是红。
+**完整表格首选**：一次 `write_blocks`（完整安全 tablePlanJson 缺省 incremental；推荐显式）传 `tablePlanJson` 字符串，不同时传 blocks。例如 JSON：`{"sheetName":"Sheet1","start":"A1","headers":["日期","单价","数量","金额"],"rows":[["2027-01-01",2,3,null]],"columns":[{"format":{"numberFormat":"yyyy-mm-dd"}},{"format":{"numberFormat":"0.00"}},{},{"formulaTemplate":"=B{row}*C{row}","format":{"numberFormat":"0.00"}}]}`。每列一个 columns 对象；公式列用 null 占位；可加 title/titleFormat/headerFormat/extraBlocks；复杂独立区域才使用 blocks。数字格式 null 表示保留，颜色用 #RRGGBB，尺寸直接数字，不传无关字段。预检失败一次修正全部列出的错误，明确零写方可重提；成功停止。WPS 读取错误扫描 partial/skipped 时，formulaErrorCount 仅是下限，必须明确未扫描格数；只有确有全区错误核验要求才按更小范围补扫，不重复无关回读。Word / WPS Writer 独立段落追加使用 `insertLocation:"DocumentEnd", paragraphsJson:"[\"段落一\",\"段落二\"]", executionMode:"incremental"`，不要用字面反斜杠 r/n；原段落顺序必须保留；只核对段落次序/文本时明确 fields:[index,text]、includeContainer:false，只有需要版面容器时才读取容器。WPS Writer 段落只读可用 lightweight:true, fields:[index,text]；coverage.complete 与 remaining/unreadable 明确是否读全。WPS Writer 有界分批返回 paused 时，只根据明确已核验和剩余 expectedCount 对账后继续剩余项；超时未知严禁盲重放。
+
+1. **识别目标**：已知当前会话已绑定、host、sessionId 且 `capabilities.incrementalReady=true`，不重复列文档；否则先调一次 `connector_suite_list_documents`，以实际 `host`（`et/wpp/excel/word`）、`documentName`、`sessionId`、`boundToThisThread` 与 `capabilities` 为准。多个候选且用户未指明则问；不存在则请打开，停止。只在明确授权时绑定；不得查看源码/文件系统、安装包、日志猜版本或换宿主。
+2. **定位与计划**：业务目标不明确时，仅进行必要的定向读取；用户指定完整明确范围时不额外读整文档。非空内容覆盖必须核对目标并有用户授权，逐块 `overwriteConfirmed:true`；不设置顶层覆盖。确认 host 路由（`et` WPS 表格、`wpp` WPS 文字、`excel` Excel、`word` Word）；每次使用准确 sessionId。能力回执为 `reload_required` 或 `channel_not_ready` 时停止并提示刷新/等待当前加载项就绪，不能降级或绕开。
+3. **单次提交**：表格优先 `connector_suite_et_write_blocks` / `connector_suite_excel_write_blocks` + `executionMode:"incremental"`。每块指定 sheetName、局部 A1 及精确二维 `values/formulas/numberFormats`；可用 JSON 字符串矩阵（`valuesJson` 等，互斥）；连续公式可用 `formulaTemplate:"=A{row}*B{row}"`，绝对 A1 行列占位 `{row}/{col}`，或明确 `formulaRanges`（完整包含于主块或独立且不交叠）。默认 ISO 字符串按文本；需原生日期指定相应格 `yyyy-mm-dd`，文本指定 `@`。统一数字格式用 `format.numberFormat`；独立矩形一次发送，由宿主分块预检、写数据、写公式、格式、核验、重算检查。大块不要逐格调用。不支持的结构性操作使用经授权的专用工具，非增量模式不可声明增量成功。文字精确替换用 `connector_suite_wpp_replace_text_batch` / `connector_suite_word_replace_text_batch` + `executionMode:"incremental"`；每项明确原词、新词、预期数量，1–20 处独立目标，不能重叠/链式；插入用对应 `insert_text` 的增量模式，非空选区必须精确 `expectedSelection`。严禁关闭核验/失败继续。
+4. **成功即停止**：增量返回 `status:"completed"` AND `blocksOk:true` AND `verification.ok:true`，无未完成范围和警告，写入、公式结果及支持格式已由宿主核验。直接结束，不再读回相同内容、不检查源码版本。若用户目标包括额外业务合计或布局，可只核对该业务断言。其他确无完整回执的旧工具才需要针对性回读。预检失败明确零写；中途失败按 `remaining/failure` 仅核验失败范围，不重放已验证块；未知或迟到回执先对账，不能重复插入。响应需明确部分完成与未执行。仅用户要求时保存。设置/安装仅用户明确要求，不自动执行。
 
 ## WPS 表格（`connector_suite_et_*`）
 
@@ -50,7 +51,7 @@ description: |
 
 **写**
 - `connector_suite_et_write_range` — 写值 / 公式 / 数字格式（`formulaRanges` 单独给公式）
-- `connector_suite_et_write_blocks` — **一次调用写多块**，每块可带自己的格式。改多处用它，别循环调 write_range；单次同步批量写入时默认带 `verifyAfterBatch` 回读验证（`verifyRanges` 可指定范围，`verifyAfterBatch: false` 关闭）
+- `connector_suite_et_write_blocks` — **一次调用写多块**，每块可带自己的格式。改多处用它，别循环调 write_range；增量模式按上方规程，完整核验成功即可停止
 - `connector_suite_et_format_range` — 字体、底色、边框、对齐、列宽、行高、数字格式
 - `connector_suite_et_merge_cells` / `connector_suite_et_unmerge_cells` / `connector_suite_et_read_merged_cells` — 合并 / 取消合并 / 读合并区。`address` 为 1-based 矩阵地址；合并前检查部分重叠（`MERGE_OVERLAP`），保留左上角值并列 `droppedCells`；`center: true` 合并后设水平居中并回读；去合并切穿已有合并区返回 `UNMERGE_PARTIAL_REGION`；合并后以 `MergeArea` 回读，读结果带 `complete` 以及 `partial` / `partialCount` / `partialMergedCells` 标记
 - `connector_suite_et_format_range_batch` — **一次调用批量格式**（`items: [{address, bold, fillColor, numberFormat, ...}]`，每项字段与 `et_format_range` 相同、均为扁平字段）；整批先预检（未知字段 / 非法地址 / 工作表不存在则 0 项应用）。排版一整张表（标题 / 表头 / 数据区 / 列宽）用它，别连发多条 `et_format_range`。

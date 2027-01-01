@@ -1,3 +1,4 @@
+import { incrementalCapabilities } from "./capabilities.js";
 // 登记一个状态查询工具，可以直接在 DSH 对话里检查插件是否正常。
 // tools 服务用可选方式获取（ctx.get），拿不到就跳过，不影响插件其它部分。
 import { BRIDGES } from './legacyBridge.js';
@@ -39,10 +40,11 @@ export function buildCommandChannel(store, identity) {
     const stats = bySession.get(session.sessionId);
     const locked = stats?.locked || null;
     sessions.push({
-      sessionId: session.sessionId, host: session.host, status: session.status,
+      sessionId: session.sessionId, host: session.host, status: session.status, capabilities: incrementalCapabilities(session, commandPumpStatus(store,session)),
       lastSeenAt: session.lastSeenAt || null, commandPumpStatus: commandPumpStatus(store, session),
       inFlight: locked ? { commandId: locked.commandId, toolName: locked.toolName, status: locked.status,
         dispatchedAt: locked.deliveredAt || null,
+        ...(locked.progress ? { progress:{...locked.progress} } : {}),
         lockAgeMs: locked.deliveredAt ? Math.max(0, Date.now() - Date.parse(locked.deliveredAt)) : null } : null,
       timeoutCount: stats?.timeoutCount || 0,
       lateReceiptCount: stats?.lateReceiptCount || 0,
@@ -70,7 +72,7 @@ export function registerStatusTool(ctx, state) {
   const off = tools.register({
     name: 'connector_suite_status',
     isConcurrencySafe: () => true,
-    description: '查看 Connector Suite 插件的运行状态：DSH 接口地址、固定端口、已登记的工具数。文档读写失败时先用它排查。',
+    description: '查看 Connector Suite 实际插件版本、当前已绑定宿主实际 clientVersion/clientBuild、工具族/能力门禁、命令通道与异常回执。仅身份/能力未知或连接失败需要诊断时使用，不要反复查状态或源码。',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
     async execute(_args, exec) {

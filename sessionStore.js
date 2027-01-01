@@ -1,3 +1,4 @@
+import { INCREMENTAL_CLIENT_BUILD, INCREMENTAL_TOOLS } from "./capabilities.js";
 // 会话与命令队列。
 // 这是 DSH 与文档加载项之间的中间层：
 //   DSH 调用工具 → 命令入队 → 加载项轮询取走 → 加载项在文档里执行 → 回传结果 → DSH 拿到结果
@@ -775,6 +776,14 @@ function commandTarget(session) {
  */
 export function enqueueCommand(store, session, toolName, input = {}, options = {}) {
   const { requestId, payload } = extractRequestId(input, options);
+  if (payload.executionMode !== "incremental" && payload.blocks?.some?.(b=>b?.formulaTemplate!==undefined||b?.formulaRanges?.some?.(r=>r?.formulaTemplate!==undefined)))
+    throw protocolError("PLAN_MODE_REQUIRED", "formulaTemplate requires incremental mode.", {}, 400);
+  if (payload.executionMode === "incremental") {
+    if (!INCREMENTAL_TOOLS.includes(toolName))
+      throw protocolError("INCREMENTAL_TOOL_UNSUPPORTED", "This tool cannot run in incremental mode.", {}, 400);
+    if (session.clientBuild !== INCREMENTAL_CLIENT_BUILD)
+      throw protocolError("INCREMENTAL_HOST_UPDATE_REQUIRED", "Reload the current document add-in before incremental execution.", {sessionId:session.sessionId,clientBuild:session.clientBuild},409);
+  }
   const authScope = normalizeText(options?.authScope);
   let key = '';
   let scopeKey = '';
@@ -1444,6 +1453,12 @@ export function heartbeatCommand(store, command, body = {}) {
     throw protocolError('COMMAND_HEARTBEAT_IDENTITY_MISMATCH', '心跳缺少或不匹配命令执行身份。', { commandId: command.commandId });
   }
   command.lastHeartbeatAt = nowIso();
+  const p = body.progress;
+  if (command.input?.executionMode === "incremental" && p && ["preflight","writing","stopped","done"].includes(p.phase) && ["cells","targets"].includes(p.unit) &&
+      Number.isInteger(p.total) && p.total > 0 && p.total <= 20000 && Number.isInteger(p.verified) && p.verified >= 0 && p.verified <= p.total &&
+      (!command.progress || (p.total === command.progress.total && p.unit === command.progress.unit && p.verified >= command.progress.verified))) {
+    command.progress = { phase:p.phase, unit:p.unit, verified:p.verified, total:p.total, updatedAt:command.lastHeartbeatAt };
+  }
   return { commandId: command.commandId, status: command.status, lastHeartbeatAt: command.lastHeartbeatAt };
 }
 

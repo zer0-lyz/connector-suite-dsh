@@ -1,3 +1,4 @@
+import { incrementalCapabilities } from "./capabilities.js";
 // 对话侧绑定：让用户不用回到 WPS/Office 面板，直接在 DSH 对话里选文档并绑定。
 //
 // 原版要求"先在面板里点保存项目绑定"，对新人是一道看不见的门槛。
@@ -9,7 +10,7 @@
 //   · 插件不用再转发 HTTP，也就不会因为原版后台没开而绑不上
 //   · 绑完之后文档工具走 runTool()，会话和绑定是同一份数据，不会两边打架
 import { ensureLoaded, _store as store } from './routes.js';
-import { pruneOfflineSessions } from './sessionStore.js';
+import { pruneOfflineSessions, commandPumpStatus } from './sessionStore.js';
 import {
   upsertBinding, removeBinding, persistBindings, persistAgentProviderState,
   saveAgentThread, deleteAgentThread, savedAgentThread, findBindingForSession,
@@ -60,6 +61,7 @@ function toBrief(session) {
     documentName: session.documentName || '（未命名）',
     documentKey: session.documentKey || '',
     status: session.status,
+    capabilities: incrementalCapabilities(session, commandPumpStatus(store,session)),
     boundToThisThread: false,
   };
 }
@@ -110,6 +112,8 @@ export async function listDocuments({ threadId, identity, claimedProjectId, cata
     return withLabel({
       ...toBrief(session),
       boundToThisThread: ownership === 'this-thread',
+      ...(ownership === 'this-thread' && store.commands.get(session.inFlightCommandId)?.progress
+        ? { incrementalProgress: { ...store.commands.get(session.inFlightCommandId).progress } } : {}),
       ownership,
       ...(canDiagnoseLegacy && ownership === 'legacy'
         ? { bindingDiagnostic: {
@@ -531,7 +535,7 @@ export function registerBindTools(ctx, state = {}) {
   add({
     name: 'connector_suite_list_documents',
     isConcurrencySafe: () => true,
-    description: '列出当前打开着的 WPS / Office 文档，并标出哪些已经绑定到本对话。用户想绑定文档、操作文档、或问"现在打开了什么"时先用它。',
+    description: '列出当前打开着的 WPS / Office 文档，并标出哪些已经绑定到本对话。返回实际 host、sessionId、绑定、客户端版本/build、能力与当前命令通道状态。身份和能力未知时使用一次；已知当前绑定与能力时无需重复列表。',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: { schema: { type: 'object' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
     async execute(_args, exec, call = {}) {
@@ -540,7 +544,7 @@ export function registerBindTools(ctx, state = {}) {
       if (!result.count) {
         result.hint = '没有检测到打开的文档。请先在 WPS 或 Office 里打开一个表格或文档，再回来绑定。';
       } else {
-        result.hint = '用 connector_suite_bind_document 绑定其中一个；sessionId 省略时，只有恰好一个文档在开着才会自动选中。';
+        result.hint = '已绑定且能力就绪的目标直接使用对应 host 工具；只有明确授权绑定时调用 connector_suite_bind_document。多个候选必须指定 sessionId。';
       }
       return result;
     },

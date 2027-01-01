@@ -239,6 +239,8 @@ window.__ModuleLoader__.load({
           h(DocIcon, { host: doc.host }),
           h('div', { style: S.docContent },
             h('div', { style: S.docName, title: doc.documentKey || doc.documentName || label }, label),
+            doc.incrementalProgress && h('div', { role: 'status', style: { color: MUTED, fontSize: 12, marginTop: 4 } },
+              (doc.incrementalProgress.phase === 'stopped' ? '已暂停 · ' : doc.incrementalProgress.phase === 'preflight' ? '预检中 · ' : '已核验 · ') + doc.incrementalProgress.verified + '/' + doc.incrementalProgress.total + (doc.incrementalProgress.unit === 'targets' ? ' 处' : ' 格')),
             h('div', { style: S.docBottom },
               h('div', { style: S.docMeta }, h('span', { style: S.tag }, doc.hostLabel || hostLabel(doc.host)), statusTag),
               action && h('div', { style: S.docActions }, action)))));
@@ -593,10 +595,12 @@ window.__ModuleLoader__.load({
       // 总览也要跟着刷：旧会话离线后，总览里的「已打开」和按钮走法都会变。
       useEffect(() => {
         let active = true;
-        let inFlight = false;
-        const pollNow = async () => {
+        let inFlight = false, progressing = false, lastPollAt = 0;
+        const pollNow = async (force = false) => {
           if (!active || inFlight || !threadId || refreshingSeq.current) return;
           if (typeof document !== 'undefined' && document.hidden) return;
+          if (!force && !progressing && Date.now() - lastPollAt < 8000) return;
+          lastPollAt = Date.now();
           inFlight = true;
           const targetThreadId = threadId;
           const seq = refreshSeq.current;
@@ -606,6 +610,7 @@ window.__ModuleLoader__.load({
             if (docsRes.status === 'fulfilled' && docsRes.value) {
               const list = docsRes.value;
               setDocuments(Array.isArray(list.documents) ? list.documents : []);
+              progressing = Array.isArray(list.documents) && list.documents.some(d=>Boolean(d.incrementalProgress));
               setIdentity(list.identity || null);
               // 上一次失败留下的红字不会自己消失：轮询一旦成功就清掉，否则修好后面板仍显示旧错误。
               setError('');
@@ -618,9 +623,9 @@ window.__ModuleLoader__.load({
             }
           } finally { inFlight = false; }
         };
-        const timer = setInterval(pollNow, 8000);
+        const timer = setInterval(pollNow, 2500);
         const onVisibilityChange = () => {
-          if (typeof document !== 'undefined' && !document.hidden) pollNow();
+          if (typeof document !== 'undefined' && !document.hidden) pollNow(true);
         };
         if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
           document.addEventListener('visibilitychange', onVisibilityChange);
